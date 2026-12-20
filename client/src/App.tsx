@@ -6338,11 +6338,33 @@ function AttachmentCard({
   );
 }
 
-// 视频/音频附件在线预览：消息内嵌原生播放器点播，不必先下载；
-// 下载链接保留在播放器下方。类型按 mimeType 判，mime 缺失时
-// 按扩展名兜底（Hub 附件偶尔只给文件名）。
+// 视频/音频附件在线预览：消息内嵌播放器点播，不必先下载；下载
+// 链接保留在播放器下方。类型按 mimeType 判，mime 缺失时按扩展名
+// 兜底（Hub 附件偶尔只给文件名）。
+//
+// 播放走页面内分段 fetch 拼 Blob，不把 blob 直链直接喂给 <video>：
+// 附件字节本身完好（H.264/AAC、moov 前置），但直链在 iOS
+// Safari/WKWebView 里被 AVFoundation 拒绝（Range 不支持、MIME 或
+// 响应头任一不合规都会让真机播不了，桌面 Chrome 却能播——
+// 2026-12-20 Wang 真机实证）。fetch 拿字节不受这些限制，拼成本地
+// Blob 后播放与拖动都顺畅。海报先行（时长/画幅从文件头 moov 解析，
+// 解析不到用默认画幅），滚入视口自动预取（省流量模式不预取），
+// 点播放时通常已缓存好、首帧即播；加载中显示真实进度。fetch
+// 失败自动退回直链播放兜底，不把用户堵死。
 const VIDEO_EXTENSIONS = new Set(["mp4", "mov", "webm", "m4v"]);
 const AUDIO_EXTENSIONS = new Set(["mp3", "wav", "m4a", "ogg", "aac", "flac"]);
+const MEDIA_MIME_BY_EXTENSION: Record<string, string> = {
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  m4v: "video/x-m4v",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  aac: "audio/aac",
+  flac: "audio/flac",
+};
 function mediaKindOf(attachment: Attachment): "video" | "audio" | null {
   const mime = attachment.mimeType.toLowerCase();
   if (mime.startsWith("video/")) return "video";
@@ -6352,40 +6374,414 @@ function mediaKindOf(attachment: Attachment): "video" | "audio" | null {
   if (AUDIO_EXTENSIONS.has(ext)) return "audio";
   return null;
 }
+function mediaMimeOf(attachment: Attachment): string {
+  const mime = attachment.mimeType.toLowerCase();
+  if (mime.startsWith("video/") || mime.startsWith("audio/")) return mime;
+  const ext = attachment.filename.split(".").pop()?.toLowerCase() ?? "";
+  return MEDIA_MIME_BY_EXTENSION[ext] ?? "application/octet-stream";
+}
+
+type MediaMeta = { durationSeconds: number | null; aspect: number | null };
+// 已拼好的 Blob objectURL 按附件 id 缓存：轮询重渲染、切会话回来、
+// 点开附件弹窗都不重新下载，播放进度也不会被重置。
+const mediaBlobCache = new Map<number, string>();
+const mediaMetaCache = new Map<number, MediaMeta>();
+const mediaInflight = new Map<
+  number,
+  { promise: Promise<string>; listeners: Set<(ratio: number) => void> }
+>();
+
+function parseMp4Head(bytes: Uint8Array): MediaMeta {
+  const meta: MediaMeta = { durationSeconds: null, aspect: null };
+  try {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const containers = new Set(["moov", "trak", "mdia", "minf", "stbl", "edts"]);
+    const walk = (start: number, end: number, depth: number): void => {
+      let offset = start;
+      while (offset + 8 <= end && depth < 6) {
+        let size = view.getUint32(offset);
+        const type = String.fromCharCode(
+          bytes[offset + 4] ?? 0,
+          bytes[offset + 5] ?? 0,
+          bytes[offset + 6] ?? 0,
+          bytes[offset + 7] ?? 0,
+        );
+        let header = 8;
+        if (size === 1) {
+          if (offset + 16 > end) return;
+          size = Number(view.getBigUint64(offset + 8));
+          header = 16;
+        } else if (size === 0) {
+          size = end - offset;
+        }
+        if (size < header) return;
+        const boxEnd = Math.min(offset + size, end);
+        if (type === "mvhd" && offset + 32 <= boxEnd) {
+          const version = bytes[offset + 8] ?? 0;
+          if (version === 1 && offset + 40 <= boxEnd) {
+            const timescale = view.getUint32(offset + 28);
+            const duration = Number(view.getBigUint64(offset + 32));
+            if (timescale > 0 && duration > 0) {
+              meta.durationSeconds = duration / timescale;
+            }
+          } else if (version === 0) {
+            const timescale = view.getUint32(offset + 20);
+            const duration = view.getUint32(offset + 24);
+            if (timescale > 0 && duration > 0) {
+              meta.durationSeconds = duration / timescale;
+            }
+          }
+        } else if (type === "tkhd" && boxEnd - offset >= 16) {
+          const width = view.getUint32(boxEnd - 8) / 65536;
+          const height = view.getUint32(boxEnd - 4) / 65536;
+          if (width > 0 && height > 0 && meta.aspect === null) {
+            meta.aspect = width / height;
+          }
+        } else if (containers.has(type)) {
+          walk(offset + header, boxEnd, depth + 1);
+        }
+        offset += size;
+      }
+    };
+    walk(0, bytes.length, 0);
+  } catch {
+    // 文件头解析失败只影响海报画幅/时长，不影响播放。
+  }
+  return meta;
+}
+
+async function fetchMediaMeta(attachment: Attachment): Promise<MediaMeta> {
+  const cached = mediaMetaCache.get(attachment.id);
+  if (cached) return cached;
+  let meta: MediaMeta = { durationSeconds: null, aspect: null };
+  try {
+    const response = await fetch(attachment.url, {
+      credentials: "same-origin",
+      headers: { Range: "bytes=0-524287" },
+    });
+    if (response.ok && response.body) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      while (received < 524288) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.length;
+        }
+      }
+      await reader.cancel().catch(() => undefined);
+      const head = new Uint8Array(Math.min(received, 524288));
+      let at = 0;
+      for (const chunk of chunks) {
+        const take = Math.min(chunk.length, head.length - at);
+        if (take <= 0) break;
+        head.set(chunk.subarray(0, take), at);
+        at += take;
+      }
+      meta = parseMp4Head(head);
+    }
+  } catch {
+    // 拿不到文件头就用默认海报，播放时再显示真实画幅。
+  }
+  mediaMetaCache.set(attachment.id, meta);
+  return meta;
+}
+
+function loadMediaBlob(
+  attachment: Attachment,
+  onProgress: (ratio: number) => void,
+): Promise<string> {
+  const cached = mediaBlobCache.get(attachment.id);
+  if (cached) {
+    onProgress(1);
+    return Promise.resolve(cached);
+  }
+  const existing = mediaInflight.get(attachment.id);
+  if (existing) {
+    existing.listeners.add(onProgress);
+    return existing.promise;
+  }
+  const listeners = new Set<(ratio: number) => void>([onProgress]);
+  const promise = (async (): Promise<string> => {
+    const response = await fetch(attachment.url, {
+      credentials: "same-origin",
+    });
+    if (!response.ok || !response.body) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const total =
+      Number(response.headers.get("content-length") ?? "0") ||
+      attachment.sizeBytes;
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    let lastReported = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.length;
+        if (total > 0 && received - lastReported >= 131072) {
+          lastReported = received;
+          const ratio = Math.min(received / total, 1);
+          listeners.forEach((listener) => listener(ratio));
+        }
+      }
+    }
+    if (received === 0) throw new Error("空文件");
+    const blob = new Blob(chunks as BlobPart[], {
+      type: mediaMimeOf(attachment),
+    });
+    const url = URL.createObjectURL(blob);
+    mediaBlobCache.set(attachment.id, url);
+    listeners.forEach((listener) => listener(1));
+    return url;
+  })();
+  mediaInflight.set(attachment.id, { promise, listeners });
+  promise
+    .catch(() => undefined)
+    .finally(() => {
+      mediaInflight.delete(attachment.id);
+    });
+  return promise;
+}
+
+function formatDuration(seconds: number): string {
+  const total = Math.round(seconds);
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `${minutes}:${String(rest).padStart(2, "0")}`;
+}
 
 function MediaAttachment({ attachment }: { attachment: Attachment }) {
-  const [failed, setFailed] = useState(false);
   const mediaKind = mediaKindOf(attachment);
-  if (!mediaKind || !attachment.url) return null;
+  const [objectUrl, setObjectUrl] = useState<string | null>(
+    () => mediaBlobCache.get(attachment.id) ?? null,
+  );
+  const [meta, setMeta] = useState<MediaMeta | null>(
+    () => mediaMetaCache.get(attachment.id) ?? null,
+  );
+  const [phase, setPhase] = useState<"idle" | "loading" | "ready" | "error">(
+    () => (mediaBlobCache.has(attachment.id) ? "ready" : "idle"),
+  );
+  const [progress, setProgress] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [nativeFallback, setNativeFallback] = useState(false);
+  const [decodeFailed, setDecodeFailed] = useState(false);
+  const wantPlayRef = useRef(false);
+  const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
+  const rootRef = useRef<HTMLSpanElement | null>(null);
   const label = mediaKind === "video" ? "视频" : "音频";
+
+  const startLoad = (playWhenReady: boolean) => {
+    if (playWhenReady) wantPlayRef.current = true;
+    if (objectUrl) {
+      setPhase("ready");
+      return;
+    }
+    setPhase((current) => (current === "ready" ? current : "loading"));
+    loadMediaBlob(attachment, (ratio) => setProgress(ratio))
+      .then((url) => {
+        setObjectUrl(url);
+        setPhase("ready");
+      })
+      .catch(() => {
+        // fetch 拼 Blob 失败（网络/通道问题）退回直链播放兜底。
+        setNativeFallback(true);
+        setPhase("ready");
+      });
+  };
+
+  // 海报信息（时长/画幅）+ 滚入视口预取：点播放时通常已缓存好。
+  useEffect(() => {
+    if (!mediaKind || !attachment.url) return;
+    let cancelled = false;
+    if (mediaKind === "video" && !mediaMetaCache.has(attachment.id)) {
+      void fetchMediaMeta(attachment).then((result) => {
+        if (!cancelled) setMeta(result);
+      });
+    }
+    const root = rootRef.current;
+    if (!root || mediaBlobCache.has(attachment.id)) return;
+    const connection = (
+      navigator as Navigator & {
+        connection?: { saveData?: boolean; effectiveType?: string };
+      }
+    ).connection;
+    const frugal =
+      connection?.saveData === true ||
+      connection?.effectiveType === "2g" ||
+      connection?.effectiveType === "slow-2g";
+    if (frugal || attachment.sizeBytes > 48 * 1024 * 1024) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          if (!cancelled) startLoad(false);
+        }
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(root);
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attachment.id]);
+
+  // 加载完成后若用户已点过播放，立即播；手势链断了被系统拦下时
+  // 保留海报上的播放按钮，再点一次即播（此时已缓存，零等待）。
+  useEffect(() => {
+    if (phase !== "ready" || !wantPlayRef.current) return;
+    const media = mediaRef.current;
+    if (!media) return;
+    wantPlayRef.current = false;
+    media.play().catch(() => setPlaying(false));
+  }, [phase, objectUrl, nativeFallback]);
+
+  if (!mediaKind || !attachment.url) return null;
+
+  const aspect = meta?.aspect ?? 9 / 16;
+  const posterWidthClass =
+    aspect >= 1 ? "w-full max-w-[420px]" : "w-[min(300px,100%)]";
+  const src = nativeFallback ? attachment.url : objectUrl;
+
+  const playNow = () => {
+    const media = mediaRef.current;
+    if (media && src) {
+      media.play().catch(() => setPlaying(false));
+    } else {
+      startLoad(true);
+    }
+  };
+
   return (
-    <span className="block w-full max-w-[420px]">
-      {mediaKind === "video" ? (
-        <video
-          src={attachment.url}
-          controls
-          playsInline
-          preload="metadata"
-          aria-label={`播放视频 ${attachment.filename}`}
-          onError={() => setFailed(true)}
-          className="block max-h-[520px] w-full rounded-2xl border border-[var(--border)] bg-black object-contain"
-        />
-      ) : (
+    <span ref={rootRef} className="block w-full max-w-[420px]">
+      {mediaKind === "audio" ? (
         <span className="block rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3">
           <span className="mb-2 block truncate text-[13px] font-medium">
             {attachment.filename}
           </span>
-          <audio
-            src={attachment.url}
-            controls
-            preload="metadata"
-            aria-label={`播放音频 ${attachment.filename}`}
-            onError={() => setFailed(true)}
-            className="w-full"
-          />
+          {phase === "ready" && src ? (
+            <audio
+              ref={(node) => {
+                mediaRef.current = node;
+              }}
+              src={src}
+              controls
+              preload="auto"
+              aria-label={`播放音频 ${attachment.filename}`}
+              onPlay={() => setPlaying(true)}
+              onPause={() => setPlaying(false)}
+              onError={() => setDecodeFailed(true)}
+              className="w-full"
+            />
+          ) : (
+            <button
+              type="button"
+              aria-label={`播放音频 ${attachment.filename}`}
+              onClick={playNow}
+              className="flex w-full items-center gap-3 rounded-xl bg-[var(--surface-alt)] px-3 py-2.5 text-left text-[13px]"
+            >
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--text)] text-[var(--bg)]">
+                <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M4 2.5v11l9-5.5z" fill="currentColor" />
+                </svg>
+              </span>
+              <span className="min-w-0 flex-1">
+                {phase === "loading"
+                  ? `加载中 ${Math.round(progress * 100)}%`
+                  : "点按播放"}
+                <span className="mt-1 block h-1 overflow-hidden rounded-full bg-[var(--border)]">
+                  <span
+                    className="block h-full rounded-full bg-[var(--accent)] transition-[width] duration-200"
+                    style={{ width: `${Math.round(progress * 100)}%` }}
+                  />
+                </span>
+              </span>
+            </button>
+          )}
+        </span>
+      ) : (
+        <span
+          className={`relative block overflow-hidden rounded-2xl border border-[var(--border)] bg-black ${posterWidthClass}`}
+          style={{ aspectRatio: String(aspect), maxHeight: 520 }}
+        >
+          {phase === "ready" && src ? (
+            <video
+              ref={(node) => {
+                mediaRef.current = node;
+              }}
+              src={src}
+              controls={playing}
+              playsInline
+              preload="auto"
+              aria-label={`播放视频 ${attachment.filename}`}
+              onPlay={() => setPlaying(true)}
+              onPause={() => setPlaying(false)}
+              onLoadedMetadata={(event) => {
+                const video = event.currentTarget;
+                if (video.paused && video.currentTime === 0) {
+                  try {
+                    video.currentTime = 0.08;
+                  } catch {
+                    // 首帧定位失败不影响播放。
+                  }
+                }
+                if (video.videoWidth > 0 && video.videoHeight > 0) {
+                  setMeta((current) => ({
+                    durationSeconds:
+                      current?.durationSeconds ??
+                      (Number.isFinite(video.duration) ? video.duration : null),
+                    aspect: video.videoWidth / video.videoHeight,
+                  }));
+                }
+              }}
+              onError={() => setDecodeFailed(true)}
+              className="absolute inset-0 h-full w-full object-contain"
+            />
+          ) : null}
+          {!playing && (
+            <button
+              type="button"
+              aria-label={`播放视频 ${attachment.filename}`}
+              onClick={playNow}
+              className="absolute inset-0 flex h-full w-full flex-col items-center justify-center gap-2 text-white"
+            >
+              <span className="flex h-14 w-14 items-center justify-center rounded-full bg-white/90 text-black shadow-lg transition-transform active:scale-95">
+                <svg width="20" height="20" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M4 2.5v11l9-5.5z" fill="currentColor" />
+                </svg>
+              </span>
+              <span className="text-xs text-white/85">
+                {phase === "loading"
+                  ? `加载中 ${Math.round(progress * 100)}%`
+                  : phase === "ready"
+                    ? "点按播放"
+                    : "点按加载并播放"}
+              </span>
+              {phase === "loading" && (
+                <span className="block h-1 w-32 overflow-hidden rounded-full bg-white/25">
+                  <span
+                    className="block h-full rounded-full bg-white transition-[width] duration-200"
+                    style={{ width: `${Math.round(progress * 100)}%` }}
+                  />
+                </span>
+              )}
+            </button>
+          )}
+          {meta?.durationSeconds ? (
+            <span className="pointer-events-none absolute right-2 bottom-2 rounded-md bg-black/60 px-1.5 py-0.5 text-[11px] font-medium text-white">
+              {formatDuration(meta.durationSeconds)}
+            </span>
+          ) : null}
         </span>
       )}
-      <span className="mt-1.5 flex items-center gap-3">
+      <span className="mt-1.5 flex flex-wrap items-center gap-3">
         <a
           href={attachment.url}
           download={attachment.filename}
@@ -6399,9 +6795,9 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
             {attachment.filename}
           </span>
         )}
-        {failed && (
+        {decodeFailed && (
           <span className="text-xs text-[var(--warn)]">
-            在线播不了（文件可能已损坏或格式不支持），可下载查看；Hub 同步会自动修复损坏文件
+            这个文件在线解码不了（格式可能不受支持），可下载查看
           </span>
         )}
       </span>
@@ -11398,7 +11794,7 @@ return true;
           }}
         >
           <main
-            className={`mx-auto w-full px-4 pt-6 pb-8 transition-[max-width] duration-300 ease-in-out motion-reduce:transition-none sm:px-6 ${
+            className={`mx-auto w-full px-4 pt-6 pb-20 transition-[max-width] duration-300 ease-in-out motion-reduce:transition-none sm:px-6 ${
               leftCollapsed && rightCollapsed
                 ? "max-w-[960px]"
                 : leftCollapsed || rightCollapsed
@@ -14680,23 +15076,10 @@ return true;
                 alt={openAttachment.filename}
                 className="mt-4 max-h-[68dvh] w-full rounded-2xl object-contain"
               />
-            ) : mediaKindOf(openAttachment) === "video" && openAttachment.url ? (
-              <video
-                src={openAttachment.url}
-                controls
-                playsInline
-                preload="metadata"
-                aria-label={`播放视频 ${openAttachment.filename}`}
-                className="mt-4 max-h-[68dvh] w-full rounded-2xl bg-black object-contain"
-              />
-            ) : mediaKindOf(openAttachment) === "audio" && openAttachment.url ? (
-              <audio
-                src={openAttachment.url}
-                controls
-                preload="metadata"
-                aria-label={`播放音频 ${openAttachment.filename}`}
-                className="mt-4 w-full"
-              />
+            ) : mediaKindOf(openAttachment) && openAttachment.url ? (
+              <div className="mt-4 flex justify-center">
+                <MediaAttachment attachment={openAttachment} />
+              </div>
             ) : openAttachment.mimeType === "application/pdf" &&
               openAttachment.url ? (
               <div className="mt-4 h-[68dvh] overflow-hidden rounded-2xl border border-[var(--border)]">
