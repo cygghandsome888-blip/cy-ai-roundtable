@@ -355,7 +355,7 @@ return () => window.clearTimeout(timer);
 const search = useQuery({
 queryKey: ["roundtable-search", debounced],
 queryFn: () => api.searchMessages({ query: debounced, limit: 30}),
-enabled: debounced.length >= 2,
+enabled: debounced.length >= 1,
 });
 const needle = query.trim().toLowerCase();
 const matchedSessions = useMemo(
@@ -519,7 +519,7 @@ className={rowClass(matchedActions.length + index)}
 ))}
 </>
 )}
-{debounced.length >= 2 && (
+{debounced.length >= 1 && (
 <>
 <p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
 消息{search.isPending? "（搜索中…）": ""}

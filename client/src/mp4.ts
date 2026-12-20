@@ -21,6 +21,17 @@ export type Fmp4Stream = {
 
 type Box = { type: string; start: number; size: number; header: number };
 
+// 样本数硬上限：文件里的 count 都是不可信 u32，没有边界校验时
+// 合成 stts count=1、n=0xFFFFFFFF 能让展开循环卡死主线程并
+// 打爆内存。每个变长表另按盒子物理剩余字节校验条目数上限。
+const MAX_SAMPLES = 2_000_000;
+
+function tableCountFits(box: Box, count: number, entryBytes: number, prefixBytes = 8): boolean {
+  const boxEnd = box.start + box.size;
+  const capacity = Math.floor((boxEnd - box.start - box.header - prefixBytes) / entryBytes);
+  return count <= capacity;
+}
+
 function readBoxes(
   data: Uint8Array,
   start: number,
@@ -125,6 +136,9 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
     data[hdlr.start + hdlr.header + 10] ?? 0,
     data[hdlr.start + hdlr.header + 11] ?? 0,
   );
+  // 字幕/时间码/元数据等附加轨直接跳过（主循环 continue），
+  // 不因一条不支持的轨放弃整个转封装。
+  if (handler !== "vide" && handler !== "soun") return null;
 
   const minfEnd = minf.start + minf.size;
   const stbl = findBox(data, minf.start + minf.header, minfEnd, "stbl");
@@ -144,10 +158,19 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
   const stss = findBox(data, stbl.start + stbl.header, stblEnd, "stss");
   if (!stsd || !stts || !stsc || !stsz || !stco) return null;
 
+  // 先预读 stsz 头定样本数上限：后续每个表的展开都不能超过它。
+  if (stsz.start + stsz.header + 12 > stsz.start + stsz.size) return null;
+  const stszSampleSize = u32(data, stsz.start + stsz.header + 4);
+  const stszCount = u32(data, stsz.start + stsz.header + 8);
+  if (stszCount === 0 || stszCount > MAX_SAMPLES) return null;
+  if (stszSampleSize === 0 && !tableCountFits(stsz, stszCount, 4, 12)) return null;
+
   // stsd 第一条 entry 决定 codec 字符串。
+  if (stsd.start + stsd.header + 8 > stsd.start + stsd.size) return null;
   const entryCount = u32(data, stsd.start + stsd.header + 4);
   if (entryCount < 1) return null;
   const entryStart = stsd.start + stsd.header + 8;
+  if (entryStart + 8 > stsd.start + stsd.size || entryStart + 8 > data.length) return null;
   const entryType = String.fromCharCode(
     data[entryStart + 4] ?? 0,
     data[entryStart + 5] ?? 0,
@@ -155,7 +178,9 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
     data[entryStart + 7] ?? 0,
   );
   let codec = "";
-  const entryEnd = entryStart + u32(data, entryStart);
+  const entrySize = u32(data, entryStart);
+  if (entrySize < 8) return null;
+  const entryEnd = Math.min(entryStart + entrySize, stsd.start + stsd.size, data.length);
   if (entryType === "avc1" || entryType === "avc3") {
     for (let i = entryStart; i + 8 <= entryEnd; i += 1) {
       if (
@@ -222,10 +247,14 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
   const durations: number[] = [];
   {
     const count = u32(data, stts.start + stts.header + 4);
+    if (!tableCountFits(stts, count, 8)) return null;
+    const boxEnd = stts.start + stts.size;
     let p = stts.start + stts.header + 8;
     for (let i = 0; i < count; i += 1) {
+      if (p + 8 > boxEnd) return null;
       const n = u32(data, p);
       const delta = u32(data, p + 4);
+      if (durations.length + n > stszCount) return null;
       for (let j = 0; j < n; j += 1) durations.push(delta);
       p += 8;
     }
@@ -234,11 +263,18 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
   if (ctts) {
     const version = data[ctts.start + ctts.header] ?? 0;
     const count = u32(data, ctts.start + ctts.header + 4);
+    if (!tableCountFits(ctts, count, 8)) return null;
+    const boxEnd = ctts.start + ctts.size;
     let p = ctts.start + ctts.header + 8;
     let index = 0;
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     for (let i = 0; i < count; i += 1) {
+      if (p + 8 > boxEnd) return null;
       const n = u32(data, p);
+      if (index + n > stszCount && index < ctos.length) {
+        // cto 展开同样不能超过样本数；超出部分截断前先判畸形。
+        if (n > stszCount) return null;
+      }
       const offset =
         version === 1 ? view.getInt32(p + 4) : u32(data, p + 4);
       for (let j = 0; j < n && index < ctos.length; j += 1) {
@@ -250,13 +286,13 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
   }
   const sizes: number[] = [];
   {
-    const sampleSize = u32(data, stsz.start + stsz.header + 4);
-    const count = u32(data, stsz.start + stsz.header + 8);
-    if (sampleSize > 0) {
-      for (let i = 0; i < count; i += 1) sizes.push(sampleSize);
+    if (stszSampleSize > 0) {
+      for (let i = 0; i < stszCount; i += 1) sizes.push(stszSampleSize);
     } else {
+      const boxEnd = stsz.start + stsz.size;
       let p = stsz.start + stsz.header + 12;
-      for (let i = 0; i < count; i += 1) {
+      for (let i = 0; i < stszCount; i += 1) {
+        if (p + 4 > boxEnd) return null;
         sizes.push(u32(data, p));
         p += 4;
       }
@@ -265,9 +301,13 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
   const chunkOffsets: number[] = [];
   {
     const count = u32(data, stco.start + stco.header + 4);
+    const entryBytes = stco.type === "co64" ? 8 : 4;
+    if (count > MAX_SAMPLES || !tableCountFits(stco, count, entryBytes)) return null;
+    const boxEnd = stco.start + stco.size;
     let p = stco.start + stco.header + 8;
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     for (let i = 0; i < count; i += 1) {
+      if (p + entryBytes > boxEnd) return null;
       if (stco.type === "co64") {
         chunkOffsets.push(Number(view.getBigUint64(p)));
         p += 8;
@@ -280,8 +320,11 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
   const stscEntries: { firstChunk: number; samplesPerChunk: number }[] = [];
   {
     const count = u32(data, stsc.start + stsc.header + 4);
+    if (count > MAX_SAMPLES || !tableCountFits(stsc, count, 12)) return null;
+    const boxEnd = stsc.start + stsc.size;
     let p = stsc.start + stsc.header + 8;
     for (let i = 0; i < count; i += 1) {
+      if (p + 12 > boxEnd) return null;
       stscEntries.push({
         firstChunk: u32(data, p),
         samplesPerChunk: u32(data, p + 4),
@@ -292,8 +335,11 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
   const syncSet = new Set<number>();
   if (stss) {
     const count = u32(data, stss.start + stss.header + 4);
+    if (count > stszCount || !tableCountFits(stss, count, 4)) return null;
+    const boxEnd = stss.start + stss.size;
     let p = stss.start + stss.header + 8;
     for (let i = 0; i < count; i += 1) {
+      if (p + 4 > boxEnd) return null;
       syncSet.add(u32(data, p));
       p += 4;
     }
@@ -687,7 +733,10 @@ export function transmuxMp4ToFmp4(data: Uint8Array): Fmp4Stream | null {
     for (const box of readBoxes(data, moov.start + moov.header, moovEnd)) {
       if (box.type !== "trak") continue;
       const track = parseTrack(data, box);
-      if (!track) return null;
+      // 不支持/附加轨（字幕、时间码、HEVC 等）跳过：只要有一条
+      // 受支持的 H.264 视频轨（和可选 AAC）就能拼 fMP4；主轨
+      // 不受支持时下面 video 为空仍返回 null 走降级。
+      if (!track) continue;
       if (track.handler === "vide" || track.handler === "soun") {
         tracks.push(track);
       }

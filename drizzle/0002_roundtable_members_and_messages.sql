@@ -2,7 +2,7 @@ DROP TABLE IF EXISTS entry_details;
 --> statement-breakpoint
 DROP TABLE IF EXISTS entries;
 --> statement-breakpoint
-CREATE TABLE members (
+CREATE TABLE IF NOT EXISTS members (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT '',
@@ -21,7 +21,7 @@ CREATE TABLE members (
   updated_at INTEGER NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE messages (
+CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sender_type TEXT NOT NULL,
   member_id INTEGER,

@@ -393,7 +393,7 @@ export const approvals = sqliteTable("approvals", {
     .default("pending"),
   decisionNote: text("decision_note").notNull().default(""),
   decisionId: text("decision_id"),
-  decisionSyncStatus: text("decision_sync_status", { enum: ["none", "pending", "synced", "failed"] }).notNull().default("none"),
+  decisionSyncStatus: text("decision_sync_status", { enum: ["none", "pending", "syncing", "synced", "failed"] }).notNull().default("none"),
   decisionSyncError: text("decision_sync_error"),
   relayStatus: text("relay_status", { enum: ["none", "pending", "relayed"] })
     .notNull()

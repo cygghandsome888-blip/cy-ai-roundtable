@@ -1,4 +1,4 @@
-CREATE TABLE member_session_context (
+CREATE TABLE IF NOT EXISTS member_session_context (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   member_id INTEGER NOT NULL,
   session_id INTEGER NOT NULL,
@@ -24,9 +24,9 @@ CREATE TABLE member_session_context (
   updated_at INTEGER NOT NULL
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX member_session_context_member_session_idx ON member_session_context (member_id, session_id);
+CREATE UNIQUE INDEX IF NOT EXISTS member_session_context_member_session_idx ON member_session_context (member_id, session_id);
 --> statement-breakpoint
-CREATE TABLE context_dispatch_snapshots (
+CREATE TABLE IF NOT EXISTS context_dispatch_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   member_id INTEGER NOT NULL,
   session_id INTEGER NOT NULL,
@@ -48,6 +48,6 @@ CREATE TABLE context_dispatch_snapshots (
   created_at INTEGER NOT NULL
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX context_dispatch_snapshots_unique_idx ON context_dispatch_snapshots (user_message_id, member_id, assembly_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS context_dispatch_snapshots_unique_idx ON context_dispatch_snapshots (user_message_id, member_id, assembly_hash);
 --> statement-breakpoint
-CREATE INDEX context_dispatch_snapshots_member_session_idx ON context_dispatch_snapshots (member_id, session_id, id);
+CREATE INDEX IF NOT EXISTS context_dispatch_snapshots_member_session_idx ON context_dispatch_snapshots (member_id, session_id, id);

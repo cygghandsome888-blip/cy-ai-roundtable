@@ -4821,9 +4821,9 @@ function RightPanel({
                           {formatDateTime(
                             approval.decidedAt ?? approval.createdAt,
                           )}
-                          {approval.decisionSyncStatus === "failed" ? ` · 决定已保存，同步 Hub 失败：${approval.decisionSyncError ?? ""}` : approval.decisionSyncStatus === "pending" ? " · 决定已保存，待同步 Hub" : ""}
+                          {approval.decisionSyncStatus === "failed" ? ` · 决定已保存，同步 Hub 失败：${approval.decisionSyncError ?? ""}` : approval.decisionSyncStatus === "syncing" ? " · 决定已保存，正在同步 Hub" : approval.decisionSyncStatus === "pending" ? " · 决定已保存，待同步 Hub" : ""}
                         </span>
-                        {approval.decisionSyncStatus === "failed" && (
+                        {(approval.decisionSyncStatus === "failed" || approval.decisionSyncStatus === "pending" || approval.decisionSyncStatus === "syncing") && (
                           <button type="button" aria-label={`重试同步审批决定 ${approval.title}`} disabled={retryDecisionSync.isPending} onClick={() => retryDecisionSync.mutate(approval.id)} className="mt-1 rounded-full border border-[var(--border)] px-3 py-1 text-[13px] font-medium disabled:opacity-50">重试同步 Hub</button>
                         )}
                       </span>
@@ -6393,10 +6393,81 @@ const mediaBlobCache = new Map<number, string>();
 const mediaBytesCache = new Map<number, Uint8Array>();
 const mediaMetaCache = new Map<number, MediaMeta>();
 const mediaPosterCache = new Map<number, string>();
+const mediaDataUrlCache = new Map<number, string>();
 const mediaInflight = new Map<
   number,
-  { promise: Promise<string>; listeners: Set<(ratio: number) => void> }
+  {
+    promise: Promise<string>;
+    listeners: Set<(ratio: number) => void>;
+    controller: AbortController;
+  }
 >();
+// 媒体缓存上限：字节 / objectURL / base64 data URL / 海报是同一份
+// 媒体的不同表示，必须按字节预算 LRU 淘汰并 revoke objectURL，
+// 否则切会话/滚动只增不减（64MB 视频的 data URL 约 85MB 字符串）。
+const MEDIA_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+const MEDIA_CACHE_MAX_ITEMS = 4;
+const mediaCacheLru = new Map<number, true>();
+const mediaActiveIds = new Map<number, number>();
+function mediaCacheBytes(): number {
+  let total = 0;
+  for (const bytes of mediaBytesCache.values()) total += bytes.length;
+  for (const url of mediaDataUrlCache.values()) total += url.length;
+  for (const poster of mediaPosterCache.values()) total += poster.length;
+  return total;
+}
+function touchMediaCache(id: number): void {
+  mediaCacheLru.delete(id);
+  mediaCacheLru.set(id, true);
+}
+function dropMediaCache(id: number): void {
+  const blobUrl = mediaBlobCache.get(id);
+  if (blobUrl) URL.revokeObjectURL(blobUrl);
+  mediaBlobCache.delete(id);
+  mediaBytesCache.delete(id);
+  mediaDataUrlCache.delete(id);
+  mediaPosterCache.delete(id);
+  mediaMetaCache.delete(id);
+  mediaCacheLru.delete(id);
+}
+function enforceMediaCacheBudget(keepId: number): void {
+  while (
+    mediaCacheBytes() > MEDIA_CACHE_MAX_BYTES ||
+    mediaCacheLru.size > MEDIA_CACHE_MAX_ITEMS
+  ) {
+    let victim: number | null = null;
+    for (const id of mediaCacheLru.keys()) {
+      if (id === keepId) continue;
+      if ((mediaActiveIds.get(id) ?? 0) > 0) continue;
+      victim = id;
+      break;
+    }
+    if (victim === null) break;
+    dropMediaCache(victim);
+  }
+}
+function releaseMediaListener(
+  id: number,
+  listener: (ratio: number) => void,
+): void {
+  const entry = mediaInflight.get(id);
+  if (!entry) return;
+  entry.listeners.delete(listener);
+  if (entry.listeners.size === 0) entry.controller.abort();
+}
+function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" || error.message === "AbortError")
+  );
+}
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const error = new Error("AbortError");
+    error.name = "AbortError";
+    throw error;
+  }
+}
 
 function parseMp4Head(bytes: Uint8Array): MediaMeta {
   const meta: MediaMeta = { durationSeconds: null, aspect: null };
@@ -6457,45 +6528,6 @@ function parseMp4Head(bytes: Uint8Array): MediaMeta {
   return meta;
 }
 
-async function fetchMediaMeta(attachment: Attachment): Promise<MediaMeta> {
-  const cached = mediaMetaCache.get(attachment.id);
-  if (cached) return cached;
-  let meta: MediaMeta = { durationSeconds: null, aspect: null };
-  try {
-    const response = await fetch(attachment.url, {
-      credentials: "same-origin",
-      headers: { Range: "bytes=0-524287" },
-    });
-    if (response.ok && response.body) {
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let received = 0;
-      while (received < 524288) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          received += value.length;
-        }
-      }
-      await reader.cancel().catch(() => undefined);
-      const head = new Uint8Array(Math.min(received, 524288));
-      let at = 0;
-      for (const chunk of chunks) {
-        const take = Math.min(chunk.length, head.length - at);
-        if (take <= 0) break;
-        head.set(chunk.subarray(0, take), at);
-        at += take;
-      }
-      meta = parseMp4Head(head);
-    }
-  } catch {
-    // 拿不到文件头就用默认海报，播放时再显示真实画幅。
-  }
-  mediaMetaCache.set(attachment.id, meta);
-  return meta;
-}
-
 function base64ToMediaBytes(dataBase64: string): Uint8Array {
   const binary = atob(dataBase64);
   const bytes = new Uint8Array(binary.length);
@@ -6513,6 +6545,7 @@ function base64ToMediaBytes(dataBase64: string): Uint8Array {
 async function fetchMediaBytesViaAction(
   attachment: Attachment,
   onProgress: (ratio: number) => void,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const total = attachment.sizeBytes;
   if (total <= 0 || total > 64 * 1024 * 1024) {
@@ -6522,12 +6555,14 @@ async function fetchMediaBytesViaAction(
   const chunkSize = 1_500_000;
   let offset = 0;
   while (offset < total) {
+    throwIfAborted(signal);
     const length = Math.min(chunkSize, total - offset);
     const result = await api.getAttachmentMediaChunk({
       attachmentId: attachment.id,
       offset,
       length,
     });
+    throwIfAborted(signal);
     if (!result.ok || !result.dataBase64) {
       throw new Error(result.error ?? "服务端没读到附件字节");
     }
@@ -6543,9 +6578,12 @@ async function fetchMediaBytesViaAction(
 async function fetchMediaBytesViaUrl(
   attachment: Attachment,
   onProgress: (ratio: number) => void,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
+  throwIfAborted(signal);
   const response = await fetch(attachment.url, {
     credentials: "same-origin",
+    signal,
   });
   if (!response.ok || !response.body) {
     throw new Error(`HTTP ${response.status}`);
@@ -6558,7 +6596,9 @@ async function fetchMediaBytesViaUrl(
   let received = 0;
   let lastReported = 0;
   for (;;) {
+    throwIfAborted(signal);
     const { done, value } = await reader.read();
+    throwIfAborted(signal);
     if (done) break;
     if (value) {
       chunks.push(value);
@@ -6585,6 +6625,7 @@ function loadMediaBlob(
 ): Promise<string> {
   const cached = mediaBlobCache.get(attachment.id);
   if (cached) {
+    touchMediaCache(attachment.id);
     onProgress(1);
     return Promise.resolve(cached);
   }
@@ -6594,16 +6635,19 @@ function loadMediaBlob(
     return existing.promise;
   }
   const listeners = new Set<(ratio: number) => void>([onProgress]);
+  const controller = new AbortController();
   const report = (ratio: number) =>
     listeners.forEach((listener) => listener(ratio));
   const promise = (async (): Promise<string> => {
     let bytes: Uint8Array;
     try {
-      bytes = await fetchMediaBytesViaAction(attachment, report);
+      bytes = await fetchMediaBytesViaAction(attachment, report, controller.signal);
     } catch (actionError) {
+      if (isAbortError(actionError)) throw actionError;
       try {
-        bytes = await fetchMediaBytesViaUrl(attachment, report);
+        bytes = await fetchMediaBytesViaUrl(attachment, report, controller.signal);
       } catch (urlError) {
+        if (isAbortError(urlError)) throw urlError;
         const actionText =
           actionError instanceof Error ? actionError.message : "失败";
         const urlText =
@@ -6623,10 +6667,12 @@ function loadMediaBlob(
     });
     const url = URL.createObjectURL(blob);
     mediaBlobCache.set(attachment.id, url);
+    touchMediaCache(attachment.id);
+    enforceMediaCacheBudget(attachment.id);
     report(1);
     return url;
   })();
-  mediaInflight.set(attachment.id, { promise, listeners });
+  mediaInflight.set(attachment.id, { promise, listeners, controller });
   promise
     .catch(() => undefined)
     .finally(() => {
@@ -6635,10 +6681,12 @@ function loadMediaBlob(
   return promise;
 }
 
-const mediaDataUrlCache = new Map<number, string>();
 function mediaDataUrl(attachment: Attachment): string | null {
   const cached = mediaDataUrlCache.get(attachment.id);
-  if (cached) return cached;
+  if (cached) {
+    touchMediaCache(attachment.id);
+    return cached;
+  }
   const bytes = mediaBytesCache.get(attachment.id);
   if (!bytes) return null;
   let binary = "";
@@ -6648,6 +6696,8 @@ function mediaDataUrl(attachment: Attachment): string | null {
   }
   const url = `data:${mediaMimeOf(attachment)};base64,${btoa(binary)}`;
   mediaDataUrlCache.set(attachment.id, url);
+  touchMediaCache(attachment.id);
+  enforceMediaCacheBudget(attachment.id);
   return url;
 }
 
@@ -6659,14 +6709,20 @@ function mediaDataUrl(attachment: Attachment): string | null {
 function isAppleWebKitDevice(): boolean {
   if (typeof navigator === "undefined") return false;
   const ua = navigator.userAgent;
-  if (/Chrome|Chromium|CriOS|Firefox|FxiOS|Edg|OPR|Android/.test(ua)) {
+  // iOS/iPadOS 上所有浏览器都是 WKWebView（Chrome/Firefox/Edge
+  // 也不例外），同样需要 MSE 喂流，直接判 true。
+  if (
+    /iPhone|iPad|iPod/.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  ) {
+    return true;
+  }
+  // Mac 桌面：仅 Safari/WKWebView 走 MSE；Chrome/Firefox/Edge
+  // 等 Chromium/Gecko 内核 blob 能播，按 UA 排除。
+  if (/Chrome|Chromium|Firefox|Edg\/|EdgiOS|OPR\/|Android/.test(ua)) {
     return false;
   }
-  return (
-    /iPhone|iPad|iPod/.test(ua) ||
-    navigator.platform === "MacIntel" ||
-    /Macintosh/.test(ua)
-  );
+  return navigator.platform === "MacIntel" || /Macintosh/.test(ua);
 }
 
 type MediaSourceLike = {
@@ -6705,6 +6761,7 @@ function mediaSourceConstructor(): {
 async function attachMediaSource(
   video: HTMLVideoElement,
   bytes: Uint8Array,
+  onObjectUrl?: (url: string) => void,
 ): Promise<void> {
   const found = mediaSourceConstructor();
   if (!found) throw new Error("不支持 MediaSource");
@@ -6727,7 +6784,9 @@ async function attachMediaSource(
   } else {
     // 经典 MediaSource（Mac Safari/WKWebView）走 objectURL，
     // 这是它在 WebKit 上的正规喂流方式。
-    video.src = URL.createObjectURL(mediaSource as unknown as Blob);
+    const objectUrl = URL.createObjectURL(mediaSource as unknown as Blob);
+    onObjectUrl?.(objectUrl);
+    video.src = objectUrl;
   }
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(
@@ -6811,6 +6870,7 @@ function formatDuration(seconds: number): string {
 }
 
 function MediaAttachment({ attachment }: { attachment: Attachment }) {
+  const queryClient = useQueryClient();
   const mediaKind = mediaKindOf(attachment);
   const [objectUrl, setObjectUrl] = useState<string | null>(
     () => mediaBlobCache.get(attachment.id) ?? null,
@@ -6879,6 +6939,16 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
   const wantPlayRef = useRef(false);
   const posterSavedRef = useRef(false);
   const mseAttachingRef = useRef(false);
+  const mseObjectUrlRef = useRef<string | null>(null);
+  const progressListenerRef = useRef<(ratio: number) => void>((ratio) =>
+    setProgress(ratio),
+  );
+  const revokeMseObjectUrl = () => {
+    if (mseObjectUrlRef.current) {
+      URL.revokeObjectURL(mseObjectUrlRef.current);
+      mseObjectUrlRef.current = null;
+    }
+  };
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const rootRef = useRef<HTMLSpanElement | null>(null);
   const label = mediaKind === "video" ? "视频" : "音频";
@@ -6893,7 +6963,7 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
       return;
     }
     setPhase((current) => (current === "ready" ? current : "loading"));
-    loadMediaBlob(attachment, (ratio) => setProgress(ratio))
+    loadMediaBlob(attachment, progressListenerRef.current)
       .then((url) => {
         setObjectUrl(url);
         const parsed = mediaMetaCache.get(attachment.id);
@@ -6901,6 +6971,8 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
         setPhase("ready");
       })
       .catch((error: unknown) => {
+        // 卸载取消：不切直链、不写 routeErrors、不 setState 折腾。
+        if (isAbortError(error)) return;
         // 取字节全失败才退直链，且把失败原因留痕——此前静默
         // 切直链，错误只剩 direct:4，看不出 MSE 为何没跑。
         setRouteErrors((current) => [
@@ -6915,6 +6987,31 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
       });
   };
 
+  // 挂载期间标记 active（LRU 不淘汰正在屏幕上的媒体）；卸载时
+  // 释放进度订阅（无人订阅即取消取字节）并 revoke MSE objectURL。
+  useEffect(() => {
+    const id = attachment.id;
+    const listener = progressListenerRef.current;
+    mediaActiveIds.set(id, (mediaActiveIds.get(id) ?? 0) + 1);
+    if (mediaBlobCache.has(id) || mediaBytesCache.has(id)) touchMediaCache(id);
+    return () => {
+      const count = (mediaActiveIds.get(id) ?? 1) - 1;
+      if (count <= 0) mediaActiveIds.delete(id);
+      else mediaActiveIds.set(id, count);
+      releaseMediaListener(id, listener);
+      revokeMseObjectUrl();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attachment.id]);
+
+  // 切离 MSE 路线时 revoke 经典 MediaSource 的 objectURL。
+  // 不能放在 MSE effect 的常规 cleanup：mseReady 变 true 会触发
+  // cleanup，把仍在播放的 URL revoke 掉。
+  useEffect(() => {
+    if (route !== "mse") revokeMseObjectUrl();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route]);
+
   // 首帧海报字节经 action 取回拼 data URL：不依赖 blob URL
   // 图片加载，Mac 端打开即见首帧而不是黑屏。
   useEffect(() => {
@@ -6927,6 +7024,8 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
         if (cancelled || !result.ok || !result.dataBase64) return;
         const dataUrl = `data:image/jpeg;base64,${result.dataBase64}`;
         mediaPosterCache.set(attachment.id, dataUrl);
+        touchMediaCache(attachment.id);
+        enforceMediaCacheBudget(attachment.id);
         setLocalPoster(dataUrl);
       })
       .catch(() => undefined);
@@ -6935,15 +7034,13 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
     };
   }, [attachment.id, attachment.posterUrl, mediaKind]);
 
-  // 海报信息（时长/画幅）+ 滚入视口预取：点播放时通常已缓存好。
+  // 滚入视口预取（仅小文件）：点播放时通常已缓存好。元数据不再
+  // 挂载时发 512KB Range fetch（Mac WKWebView 该路径会失败且
+  // 失败结果被永久缓存）；时长/画幅由取回字节的 parseMp4Head
+  // 与 video.onLoadedMetadata 提供，加载前用默认 9/16 或海报。
   useEffect(() => {
     if (!mediaKind || !attachment.url) return;
     let cancelled = false;
-    if (mediaKind === "video" && !mediaMetaCache.has(attachment.id)) {
-      void fetchMediaMeta(attachment).then((result) => {
-        if (!cancelled) setMeta(result);
-      });
-    }
     const root = rootRef.current;
     if (!root || mediaBlobCache.has(attachment.id)) return;
     const connection = (
@@ -6955,7 +7052,7 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
       connection?.saveData === true ||
       connection?.effectiveType === "2g" ||
       connection?.effectiveType === "slow-2g";
-    if (frugal || attachment.sizeBytes > 48 * 1024 * 1024) return;
+    if (frugal || attachment.sizeBytes > 8 * 1024 * 1024) return;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
@@ -6985,7 +7082,10 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
     if (!video || !bytes || mseAttachingRef.current) return;
     mseAttachingRef.current = true;
     let cancelled = false;
-    attachMediaSource(video, bytes)
+    attachMediaSource(video, bytes, (url) => {
+      revokeMseObjectUrl();
+      mseObjectUrlRef.current = url;
+    })
       .then(() => {
         if (!cancelled) setMseReady(true);
       })
@@ -6997,9 +7097,11 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
         ]);
         try {
           video.srcObject = null;
+          video.removeAttribute("src");
         } catch {
           // 清理失败不影响降级，src 属性会覆盖。
         }
+        revokeMseObjectUrl();
         const next = nextRouteAfter("mse");
         if (next) {
           setRoute(next);
@@ -7100,12 +7202,20 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
       const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
       if (dataUrl.length < 2048) return;
       posterSavedRef.current = true;
+      mediaPosterCache.set(attachment.id, dataUrl);
+      touchMediaCache(attachment.id);
+      enforceMediaCacheBudget(attachment.id);
       setLocalPoster(dataUrl);
       if (!attachment.posterUrl) {
         void api
           .saveAttachmentPoster({
             attachmentId: attachment.id,
             dataBase64: dataUrl.split(",")[1] ?? "",
+          })
+          .then(() => {
+            // 海报已落库：失效 state 让其它视图拿到 posterUrl，
+            // 本地缓存被 LRU 淘汰后也不丢海报。
+            void queryClient.invalidateQueries({ queryKey: ["roundtable"] });
           })
           .catch(() => undefined);
       }
@@ -10732,11 +10842,39 @@ export function App() {
       (quote) => quote.sessionId === displayedSessionId,
     );
     if (activeSession?.planModeEnabled && content && currentAttachments.length === 0) {
-      createPlan.mutate({ sessionId: displayedSessionId, content, targetMemberIds: selectedIds });
-      suppressMentionSync(displayedSessionId, "");
-      setDraft("");
-      setSendError("");
-      refocusComposer();
+      // 计划模式暂不支持引用：明确报错，不静默丢弃引用、也不让
+      // 引用残留到下一次普通发送。
+      if (submittedQuotes.length > 0) {
+        setSendError("计划模式暂不支持引用消息：请先移除引用再生成计划，或关闭计划模式后发送。");
+        return;
+      }
+      // 草稿清空以服务端成功为准：失败不丢用户输入，等待期间
+      // 新输入不被覆盖。
+      const draftSnapshot = draft;
+      const quotesSnapshot = quoteDrafts;
+      const planSessionId = displayedSessionId;
+      createPlan.mutate(
+        { sessionId: planSessionId, content, targetMemberIds: selectedIds },
+        {
+          onSuccess: () => {
+            suppressMentionSync(planSessionId, "");
+            setDrafts((prev) => ({
+              ...prev,
+              [planSessionId]: (prev[planSessionId] ?? "") === draftSnapshot ? "" : (prev[planSessionId] ?? ""),
+            }));
+            setQuoteDrafts((prev) => prev.filter((quote) => quote.sessionId !== planSessionId));
+            setSendError("");
+            refocusComposer();
+          },
+          onError: () => {
+            setDrafts((prev) => ({
+              ...prev,
+              [planSessionId]: (prev[planSessionId] ?? "") ? (prev[planSessionId] ?? "") : draftSnapshot,
+            }));
+            setQuoteDrafts((current) => (current.length > 0 ? current : quotesSnapshot));
+          },
+        },
+      );
       return;
     }
     // 等待生成（或上一条还在发送）时发送 = 排队下一条，回复齐了
@@ -14032,7 +14170,7 @@ return true;
               {displayedSessionId !== null && draftSaveStatus[displayedSessionId] && <span role="status">{draftSaveStatus[displayedSessionId]}</span>}
               {state.data?.cost && <span>成本 已用约 {Math.round(state.data.cost.usedTokens / 100) / 10}k{state.data.cost.reservedTokens > 0 ? ` · 预留约 ${Math.round(state.data.cost.reservedTokens / 100) / 10}k` : ""}{state.data.cost.budgetTokens !== null ? ` / 预算 ${Math.round(state.data.cost.budgetTokens / 1000)}k` : ""}</span>}
               <button type="button" aria-label="创建检查点" disabled={displayedSessionId === null || createCheckpoint.isPending} onClick={() => createCheckpoint.mutate()} className="underline-offset-2 hover:underline disabled:opacity-50">创建检查点</button>
-              {(state.data?.checkpoints ?? []).slice(0, 1).map((cp) => (
+              {(state.data?.checkpoints ?? []).filter((cp) => cp.hasSummary).slice(0, 1).map((cp) => (
                 <button key={cp.id} type="button" aria-label={`回滚摘要到检查点 ${cp.title}`} disabled={restoreCheckpoint.isPending} onClick={() => restoreCheckpoint.mutate(cp.id)} className="underline-offset-2 hover:underline disabled:opacity-50">回滚摘要到最近检查点</button>
               ))}
               <button type="button" aria-label="返回原阅读位置" onClick={returnToReadingPosition} className="underline-offset-2 hover:underline">返回原位置</button>
