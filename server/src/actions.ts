@@ -2051,6 +2051,31 @@ function sniffMimeType(bytes: Uint8Array): string | null {
   return null;
 }
 
+// 视频/音频按扩展名补 mime：Hub 或成员回发偶尔只给文件名、
+// mime 为空或 octet-stream，blob 若按 octet-stream 存，浏览器
+// 播放器会拒播。补齐后消息内可直接在线播放，下载不变。
+const MEDIA_MIME_BY_EXTENSION: Record<string, string> = {
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  m4v: "video/x-m4v",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  aac: "audio/aac",
+  flac: "audio/flac",
+};
+function mediaMimeOf(filename: string, mimeType: string): string {
+  const declared = (mimeType || "").toLowerCase();
+  if (declared.startsWith("video/") || declared.startsWith("audio/")) {
+    return mimeType;
+  }
+  if (declared && declared !== "application/octet-stream") return mimeType;
+  const ext = filename.split(".").pop()?.toLowerCase() ?? "";
+  return MEDIA_MIME_BY_EXTENSION[ext] ?? mimeType;
+}
+
 function attachmentKind(
   filename: string,
   mimeType: string,
@@ -2145,6 +2170,13 @@ function attachmentBlock(
   }
   if (attachment.textContent) {
     return `【附件正文：${attachment.filename}（已提取进上下文）】\n${attachment.textContent}`;
+  }
+  if (
+    attachment.mimeType.startsWith("video/") ||
+    attachment.mimeType.startsWith("audio/")
+  ) {
+    const mediaLabel = attachment.mimeType.startsWith("video/") ? "视频" : "音频";
+    return `【${mediaLabel}附件：${attachment.filename}（${attachment.mimeType}，${mediaLabel}本体没有发给你，你看不到/听不到内容；请明确说明，不要根据文件名猜测内容。可以请总管或能处理${mediaLabel}的成员转述要点）】`;
   }
   return `【文件附件：${attachment.filename}（${attachment.mimeType}，正文未能提取进上下文，可能是扫描件或加密文件；若你无法读取该文件，请明确说明，不要假装读过）】`;
 }
@@ -5185,7 +5217,7 @@ async function storeReplyAttachment(
   },
 ): Promise<number> {
   const db = ctx.db<typeof schema>();
-  const mimeType = args.mimeType || "application/octet-stream";
+  const mimeType = mediaMimeOf(args.filename, args.mimeType || "application/octet-stream");
   let bytes: Uint8Array;
   try {
     const binary = atob(args.dataBase64);
@@ -6470,6 +6502,145 @@ async function downloadHubAttachments(
     }
   }
   return { files, failures };
+}
+
+// 已损坏的 Hub 媒体附件自愈：旧版 apiHttp 只对 image/* 走二进制，
+// video/audio/pdf 等被 TextDecoder 解码后存入，字节里遍布
+// U+FFFD（EF BF BD），在线播不了、下载下来也是坏的。同步时
+// 扫描这类附件，验出损坏就按原消息的 Hub 引用重新下载原文件，
+// 原地替换同一 blobKey（消息与链接不变）；验过没问题的打标记
+// 不再重复读。找不到 Hub 原文件时一小时后才重试，不刷屏。
+function countReplacementChars(bytes: Uint8Array): number {
+  let count = 0;
+  for (let i = 0; i + 2 < bytes.length; i += 1) {
+    if (bytes[i] === 0xef && bytes[i + 1] === 0xbf && bytes[i + 2] === 0xbd) {
+      count += 1;
+      i += 2;
+    }
+  }
+  return count;
+}
+
+function base64ToBytes(dataBase64: string): Uint8Array {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function repairCorruptedHubMediaAttachments(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.attachments)
+    .where(eq(schema.attachments.kind, "file"))
+    .orderBy(desc(schema.attachments.id))
+    .limit(60);
+  const candidates = rows.filter(
+    (row) =>
+      row.messageId !== null &&
+      row.sizeBytes <= 12 * 1024 * 1024 &&
+      (row.mimeType.startsWith("video/") ||
+        row.mimeType.startsWith("audio/") ||
+        row.mimeType === "application/pdf"),
+  );
+  let repaired = 0;
+  for (const row of candidates) {
+    const metaKey = `media-integrity-v1:${row.id}`;
+    const [meta] = await db
+      .select()
+      .from(schema.appMeta)
+      .where(eq(schema.appMeta.key, metaKey))
+      .limit(1);
+    if (meta?.value === "ok" || meta?.value === "repaired") continue;
+    if (meta?.value.startsWith("failed:")) {
+      const failedAt = Number(meta.value.slice("failed:".length));
+      if (Number.isFinite(failedAt) && Date.now() - failedAt < 60 * 60_000) {
+        continue;
+      }
+    }
+    const mark = async (value: string) => {
+      await db
+        .insert(schema.appMeta)
+        .values({ key: metaKey, value })
+        .onConflictDoUpdate({ target: schema.appMeta.key, set: { value } })
+        .catch(() => undefined);
+    };
+    let bytes: Uint8Array | null = null;
+    try {
+      const result = await ctx.executePrivileged(privileged.blobRead, {
+        spaceDir: ctx.spaceDir,
+        blobKey: row.blobKey,
+        expectedSize: row.sizeBytes,
+        expectedMtimeMs: row.createdAt.getTime(),
+        maxBytes: 16_000_000,
+      });
+      if (result.ok && result.dataBase64) {
+        bytes = base64ToBytes(result.dataBase64);
+      }
+    } catch {
+      bytes = null;
+    }
+    if (!bytes) continue;
+    if (countReplacementChars(bytes) <= 64) {
+      await mark("ok");
+      continue;
+    }
+    // 已损坏：按原消息 sourceKey 回 Hub 找同一文件重新下载。
+    const [message] = await db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, row.messageId as number))
+      .limit(1);
+    const sourceMatch = message?.sourceKey?.match(/^hub:(\d+):(\d+)$/);
+    if (!sourceMatch) {
+      await mark(`failed:${Date.now()}`);
+      continue;
+    }
+    const channelId = Number(sourceMatch[1]);
+    const hubMessageId = Number(sourceMatch[2]);
+    const items = await fetchHubChannelMessages(
+      ctx,
+      channelId,
+      Math.max(0, hubMessageId - 1),
+      2,
+    ).catch(() => [] as HubMessage[]);
+    const item = items.find((entry) => entry.id === hubMessageId);
+    const ref = item
+      ? hubAttachmentRefs(item).find(
+          (entry) => entry.filename === row.filename,
+        )
+      : undefined;
+    if (!ref) {
+      await mark(`failed:${Date.now()}`);
+      continue;
+    }
+    const downloaded = await downloadHubAttachments(ctx, [ref]);
+    const file = downloaded.files[0];
+    if (!file) {
+      await mark(`failed:${Date.now()}`);
+      continue;
+    }
+    const freshBytes = base64ToBytes(file.dataBase64);
+    if (
+      freshBytes.length === 0 ||
+      countReplacementChars(freshBytes) > 64
+    ) {
+      await mark(`failed:${Date.now()}`);
+      continue;
+    }
+    const mimeType = mediaMimeOf(row.filename, file.mimeType || row.mimeType);
+    await ctx.blobs.put(row.blobKey, freshBytes, { contentType: mimeType });
+    await db
+      .update(schema.attachments)
+      .set({ sizeBytes: freshBytes.length, mimeType })
+      .where(eq(schema.attachments.id, row.id));
+    await mark("repaired");
+    repaired += 1;
+  }
+  return repaired;
 }
 
 // Backfill attachments for Hub replies that landed before attachment
@@ -19493,11 +19664,13 @@ export const Actions = {
       ) {
         throw new Error("这个文件不是有效的 PDF，已拒绝上传");
       }
-      const mimeType =
+      const mimeType = mediaMimeOf(
+        args.filename,
         sniffed ??
-        (declared.startsWith("image/") || declared === "text/html"
-          ? "application/octet-stream"
-          : args.mimeType || "application/octet-stream");
+          (declared.startsWith("image/") || declared === "text/html"
+            ? "application/octet-stream"
+            : args.mimeType || "application/octet-stream"),
+      );
       const kind = attachmentKind(args.filename, mimeType);
       let textContent = "";
       if (kind === "text") {
@@ -22388,6 +22561,7 @@ export const Actions = {
         };
       }
       let repliesLanded = 0;
+      let mediaRepaired = 0;
       let error: string | null = null;
       try {
         repliesLanded = await syncHubReplies(ctx);
@@ -22397,6 +22571,10 @@ export const Actions = {
         repliesLanded += await syncHubInbound(ctx).catch(backgroundError("Hub 入站同步", 0));
         // 历史回复丢的附件补拉（已检查过的派发不会反复扫）。
         await backfillHubAttachments(ctx).catch(() => 0);
+        // 旧版文本解码损坏的视频/音频/PDF 附件自愈重拉。
+        mediaRepaired = await repairCorruptedHubMediaAttachments(ctx).catch(
+          backgroundError("损坏媒体附件自愈", 0),
+        );
         // Hub 回复齐了的会话，把服务端排队的下一条发出去（关页
         // 面时靠每分钟定时 syncHub/syncDirect 兜底）。
         const queuedSent = await flushQueuedSends(ctx).catch(backgroundError("排队发送发出", 0));
@@ -22414,7 +22592,7 @@ export const Actions = {
       } catch (syncError) {
         error = await noteHubError(ctx, syncError);
       }
-      if (repliesLanded > 0) ctx.invalidateQueries();
+      if (repliesLanded > 0 || mediaRepaired > 0) ctx.invalidateQueries();
       return {
         configured: true,
         repliesLanded,

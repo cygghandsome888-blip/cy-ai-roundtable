@@ -6320,7 +6320,7 @@ function AttachmentCard({
           </span>
           <span className="block text-xs text-[var(--faint)]">
             {formatBytes(attachment.sizeBytes)}
-            {attachment.kind === "text" ? " · 正文进上下文" : attachment.kind === "image" ? " · 图片" : ""}
+            {attachment.kind === "text" ? " · 正文进上下文" : attachment.kind === "image" ? " · 图片" : mediaKindOf(attachment) === "video" ? " · 视频，可在线播放" : mediaKindOf(attachment) === "audio" ? " · 音频，可在线播放" : ""}
           </span>
         </span>
       </button>
@@ -6334,6 +6334,77 @@ function AttachmentCard({
           <CloseIcon />
         </button>
       )}
+    </span>
+  );
+}
+
+// 视频/音频附件在线预览：消息内嵌原生播放器点播，不必先下载；
+// 下载链接保留在播放器下方。类型按 mimeType 判，mime 缺失时
+// 按扩展名兜底（Hub 附件偶尔只给文件名）。
+const VIDEO_EXTENSIONS = new Set(["mp4", "mov", "webm", "m4v"]);
+const AUDIO_EXTENSIONS = new Set(["mp3", "wav", "m4a", "ogg", "aac", "flac"]);
+function mediaKindOf(attachment: Attachment): "video" | "audio" | null {
+  const mime = attachment.mimeType.toLowerCase();
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  const ext = attachment.filename.split(".").pop()?.toLowerCase() ?? "";
+  if (VIDEO_EXTENSIONS.has(ext)) return "video";
+  if (AUDIO_EXTENSIONS.has(ext)) return "audio";
+  return null;
+}
+
+function MediaAttachment({ attachment }: { attachment: Attachment }) {
+  const [failed, setFailed] = useState(false);
+  const mediaKind = mediaKindOf(attachment);
+  if (!mediaKind || !attachment.url) return null;
+  const label = mediaKind === "video" ? "视频" : "音频";
+  return (
+    <span className="block w-full max-w-[420px]">
+      {mediaKind === "video" ? (
+        <video
+          src={attachment.url}
+          controls
+          playsInline
+          preload="metadata"
+          aria-label={`播放视频 ${attachment.filename}`}
+          onError={() => setFailed(true)}
+          className="block max-h-[520px] w-full rounded-2xl border border-[var(--border)] bg-black object-contain"
+        />
+      ) : (
+        <span className="block rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3">
+          <span className="mb-2 block truncate text-[13px] font-medium">
+            {attachment.filename}
+          </span>
+          <audio
+            src={attachment.url}
+            controls
+            preload="metadata"
+            aria-label={`播放音频 ${attachment.filename}`}
+            onError={() => setFailed(true)}
+            className="w-full"
+          />
+        </span>
+      )}
+      <span className="mt-1.5 flex items-center gap-3">
+        <a
+          href={attachment.url}
+          download={attachment.filename}
+          aria-label={`下载${label} ${attachment.filename}`}
+          className="text-xs text-[var(--faint)] transition-colors hover:text-[var(--text)]"
+        >
+          下载{label} · {formatBytes(attachment.sizeBytes)}
+        </a>
+        {mediaKind === "video" && (
+          <span className="max-w-[240px] truncate text-xs text-[var(--faint)]">
+            {attachment.filename}
+          </span>
+        )}
+        {failed && (
+          <span className="text-xs text-[var(--warn)]">
+            在线播不了（文件可能已损坏或格式不支持），可下载查看；Hub 同步会自动修复损坏文件
+          </span>
+        )}
+      </span>
     </span>
   );
 }
@@ -11988,7 +12059,9 @@ return true;
                                       </button>
                                     </span>
                                   </span>
-                                ) : (
+                                ) : mediaKindOf(attachment) && attachment.url ? (
+                                    <MediaAttachment key={attachment.id} attachment={attachment} />
+                                  ) : (
                                   <AttachmentCard
                                     key={attachment.id}
                                     attachment={attachment}
@@ -12131,7 +12204,9 @@ return true;
                                     className="block max-h-[320px] w-auto max-w-[240px] object-contain"
                                   />
                                 </button>
-                              ) : (
+                              ) : mediaKindOf(attachment) && attachment.url ? (
+                                  <MediaAttachment key={attachment.id} attachment={attachment} />
+                                ) : (
                                 <AttachmentCard
                                   key={attachment.id}
                                   attachment={attachment}
@@ -12575,7 +12650,9 @@ return true;
                                 className="block max-h-[320px] w-auto max-w-[240px] object-contain"
                               />
                             </span>
-                          ) : (
+                          ) : mediaKindOf(attachment) && attachment.url ? (
+                              <MediaAttachment key={attachment.id} attachment={attachment} />
+                            ) : (
                             <AttachmentCard
                               key={attachment.id}
                               attachment={attachment}
@@ -14538,6 +14615,13 @@ return true;
                         className="mt-2 w-full rounded-xl border border-[var(--border)] object-cover"
                       />
                     ))}
+                  {message.attachments
+                    .filter((attachment) => mediaKindOf(attachment))
+                    .map((attachment) => (
+                      <div key={attachment.id} className="mt-2">
+                        <MediaAttachment attachment={attachment} />
+                      </div>
+                    ))}
                 </div>
               )}
             />
@@ -14576,7 +14660,9 @@ return true;
                     ? " · 正文已提取进上下文"
                     : openAttachment.kind === "image"
                       ? " · 图片随请求多模态发送给支持视觉的模型"
-                      : " · 正文未能提取进上下文（可能是扫描件或加密文件）"}
+                      : mediaKindOf(openAttachment)
+                        ? " · 可在线播放，也可下载"
+                        : " · 正文未能提取进上下文（可能是扫描件或加密文件）"}
                 </p>
               </div>
               <button
@@ -14593,6 +14679,23 @@ return true;
                 src={openAttachment.url}
                 alt={openAttachment.filename}
                 className="mt-4 max-h-[68dvh] w-full rounded-2xl object-contain"
+              />
+            ) : mediaKindOf(openAttachment) === "video" && openAttachment.url ? (
+              <video
+                src={openAttachment.url}
+                controls
+                playsInline
+                preload="metadata"
+                aria-label={`播放视频 ${openAttachment.filename}`}
+                className="mt-4 max-h-[68dvh] w-full rounded-2xl bg-black object-contain"
+              />
+            ) : mediaKindOf(openAttachment) === "audio" && openAttachment.url ? (
+              <audio
+                src={openAttachment.url}
+                controls
+                preload="metadata"
+                aria-label={`播放音频 ${openAttachment.filename}`}
+                className="mt-4 w-full"
               />
             ) : openAttachment.mimeType === "application/pdf" &&
               openAttachment.url ? (

@@ -125,7 +125,7 @@ export const privileged = definePrivilegedContracts({
       blobKey: z.string().max(1000),
       expectedSize: z.number().int().min(0).max(64_000_000),
       expectedMtimeMs: z.number().int().min(0).default(0),
-      maxBytes: z.number().int().min(1).max(8_000_000),
+      maxBytes: z.number().int().min(1).max(16_000_000),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -533,10 +533,24 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     }
     if (!response) throw new Error("接口没有响应");
     const contentType = response.headers.get("content-type") ?? "";
-    if (
-      contentType.startsWith("image/") ||
-      contentType.startsWith("application/octet-stream")
-    ) {
+    // 二进制安全：只有明确的文本类型才按文本解码，其余（图片/
+    // 视频/音频/PDF/压缩包等）一律 base64 回传。旧实现只认
+    // image/* 与 octet-stream，video/mp4 被 TextDecoder 解码，
+    // 无效字节全变 U+FFFD，存下来的视频彻底损坏、播不了也
+    // 下载不了（2026-12-20 xiaoli-dynamic-test.mp4 实证）。
+    const mime = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+    const textLike =
+      mime === "" ||
+      mime.startsWith("text/") ||
+      mime === "application/json" ||
+      mime.endsWith("+json") ||
+      mime === "application/xml" ||
+      mime.endsWith("+xml") ||
+      mime === "application/javascript" ||
+      mime === "application/x-javascript" ||
+      mime === "application/x-ndjson" ||
+      mime === "application/x-www-form-urlencoded";
+    if (!textLike) {
       const bytes = await readLimited(response, 12_000_000);
       let binary = "";
       const chunk = 0x8000;

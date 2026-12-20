@@ -584,6 +584,18 @@ export async function fetchHubMedia(
   if (result.bodyBase64) {
     return { contentType: result.contentType, bodyBase64: result.bodyBase64 };
   }
+  // 二进制类型却只拿到文本：字节已被解码损坏，宁可报错重试，
+  // 也不能把坏文件存进空间冒充附件。
+  const mediaMime = result.contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (
+    mediaMime.startsWith("video/") ||
+    mediaMime.startsWith("audio/") ||
+    mediaMime.startsWith("image/") ||
+    mediaMime === "application/pdf" ||
+    mediaMime === "application/octet-stream"
+  ) {
+    throw new HubError("Hub 附件下载通道返回了损坏的字节，已拒绝保存，请稍后重试同步");
+  }
   // Text-ish files come back as bodyText; re-encode to base64 bytes.
   const bytes = enc.encode(result.bodyText);
   let binary = "";
