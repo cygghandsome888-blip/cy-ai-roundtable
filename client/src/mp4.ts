@@ -699,7 +699,7 @@ export function transmuxMp4ToFmp4(data: Uint8Array): Fmp4Stream | null {
       ...tracks.filter((t) => t !== video && t.handler === "soun"),
     ].slice(0, 2);
 
-    // 按 ~2 秒切段（优先落在同步帧上，单 GOP 长片则按时间硬切，
+    // 按 ~1 秒切段（优先落在同步帧上，单 GOP 长片则按时间硬切，
     // 顺序 append 不受影响）；音频按解码时间归段。切段避免一次
     // appendBuffer 塞十几 MB 撞 ManagedMediaSource 缓冲上限。
     const boundaries: number[] = [0];
@@ -708,7 +708,7 @@ export function transmuxMp4ToFmp4(data: Uint8Array): Fmp4Stream | null {
       const sample = video.samples[i];
       if (!sample) continue;
       const time = sample.decodeTime / video.timescale;
-      if (time - lastBoundaryTime >= 2) {
+      if (time - lastBoundaryTime >= 1) {
         boundaries.push(i);
         lastBoundaryTime = time;
       }

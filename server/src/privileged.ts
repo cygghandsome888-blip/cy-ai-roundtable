@@ -119,18 +119,25 @@ export const privileged = definePrivilegedContracts({
   // said they could not see it. The host handler resolves the key
   // through blobs/index.sqlite (falling back to a unique-size match
   // under blobs/objects) inside the space's own directory only.
+  // offset/length read one slice (video playback fetches chunks
+  // through an action because Mac WKWebView cannot fetch the blob
+  // URL itself — proven 2026-12-20: only direct:4 ever logged);
+  // length 0 keeps the original whole-object read.
   blobRead: {
     request: z.object({
       spaceDir: z.string().max(1000),
       blobKey: z.string().max(1000),
-      expectedSize: z.number().int().min(0).max(64_000_000),
+      expectedSize: z.number().int().min(0).max(256_000_000),
       expectedMtimeMs: z.number().int().min(0).default(0),
       maxBytes: z.number().int().min(1).max(16_000_000),
+      offset: z.number().int().min(0).max(256_000_000).default(0),
+      length: z.number().int().min(0).max(16_000_000).default(0),
     }),
     response: z.object({
       ok: z.boolean(),
       dataBase64: z.string(),
       sizeBytes: z.number(),
+      totalSizeBytes: z.number(),
       error: z.string().nullable(),
       debug: z.string(),
     }),
@@ -649,6 +656,7 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
       ok: false,
       dataBase64: "",
       sizeBytes: 0,
+      totalSizeBytes: 0,
       error,
       debug: debug.join("; ").slice(0, 900),
     });
@@ -676,7 +684,7 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
       const blobsReal = await fs.realpath(blobsDir).catch(() => blobsDir);
       const readCandidate = async (
         candidate: string,
-      ): Promise<Uint8Array | null> => {
+      ): Promise<{ bytes: Uint8Array; totalSizeBytes: number } | null> => {
         const resolved = path.resolve(candidate);
         if (!resolved.startsWith(blobsDir + path.sep)) return null;
         try {
@@ -686,23 +694,59 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
           if (!real.startsWith(blobsReal + path.sep)) return null;
           const stat = await fs.stat(real);
           if (!stat.isFile() || stat.size === 0) return null;
-          if (stat.size > args.maxBytes) {
-            debug.push(`candidate too large: ${stat.size}`);
-            return null;
-          }
           if (args.expectedSize > 0 && stat.size !== args.expectedSize) {
             debug.push(
               `candidate size ${stat.size} != expected ${args.expectedSize}`,
             );
             return null;
           }
-          return new Uint8Array(await fs.readFile(real));
+          if (args.length === 0) {
+            if (stat.size > args.maxBytes) {
+              debug.push(`candidate too large: ${stat.size}`);
+              return null;
+            }
+            return {
+              bytes: new Uint8Array(await fs.readFile(real)),
+              totalSizeBytes: stat.size,
+            };
+          }
+          // Slice read for chunked media playback: never pull the
+          // whole object into memory for one chunk.
+          if (args.offset >= stat.size) {
+            debug.push(`offset ${args.offset} beyond size ${stat.size}`);
+            return null;
+          }
+          const sliceLength = Math.min(
+            args.length,
+            stat.size - args.offset,
+          );
+          if (sliceLength > args.maxBytes) {
+            debug.push(`slice too large: ${sliceLength}`);
+            return null;
+          }
+          const handle = await fs.open(real, "r");
+          try {
+            const buffer = new Uint8Array(sliceLength);
+            const { bytesRead } = await handle.read(
+              buffer,
+              0,
+              sliceLength,
+              args.offset,
+            );
+            return {
+              bytes: buffer.subarray(0, bytesRead),
+              totalSizeBytes: stat.size,
+            };
+          } finally {
+            await handle.close();
+          }
         } catch {
           return null;
         }
       };
 
-      let bytes: Uint8Array | null = null;
+      let found: { bytes: Uint8Array; totalSizeBytes: number } | null =
+        null;
 
       // 1) Resolve key -> object through blobs/index.sqlite.
       try {
@@ -730,7 +774,7 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
             .map((row) => String(row.name));
           debug.push(`index tables: ${tables.join(",")}`);
           for (const table of tables) {
-            if (bytes) break;
+            if (found) break;
             const columns = db
               .prepare(`PRAGMA table_info("${table.replace(/"/g, "")}")`)
               .all()
@@ -756,7 +800,7 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
               )
               .filter((value) => value !== args.blobKey);
             for (const value of values) {
-              if (bytes) break;
+              if (found) break;
               const candidates = [
                 path.join(blobsDir, value),
                 path.join(objectsDir, value),
@@ -764,8 +808,8 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
                 path.join(objectsDir, value.slice(0, 2), value.slice(2)),
               ];
               for (const candidate of candidates) {
-                bytes = await readCandidate(candidate);
-                if (bytes) {
+                found = await readCandidate(candidate);
+                if (found) {
                   debug.push(`resolved via index value shape ${value.length} chars`);
                   break;
                 }
@@ -782,7 +826,7 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
       }
 
       // 2) Fallback: unique exact-size object under blobs/objects.
-      if (!bytes && args.expectedSize > 0) {
+      if (!found && args.expectedSize > 0) {
         const matches: string[] = [];
         const walk = async (dir: string, depth: number): Promise<void> => {
           if (depth > 3 || matches.length > 4) return;
@@ -809,8 +853,8 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
         debug.push(`size-match candidates: ${matches.length}`);
         if (matches.length === 1 && args.expectedMtimeMs === 0) {
           // 唯一精确尺寸匹配且没有 mtime 可比：就是它，不必放弃。
-          bytes = await readCandidate(matches[0] ?? "");
-          if (bytes) debug.push("resolved via unique size match");
+          found = await readCandidate(matches[0] ?? "");
+          if (found) debug.push("resolved via unique size match");
         } else if (matches.length >= 1 && args.expectedMtimeMs > 0) {
           // 同尺寸多候选：按附件落库时间与文件 mtime 最近消歧，
           // 差太远（>10 分钟）不猜，诚实失败。
@@ -825,8 +869,8 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
             }
           }
           if (best && best.delta <= 10 * 60_000) {
-            bytes = await readCandidate(best.file);
-            if (bytes) {
+            found = await readCandidate(best.file);
+            if (found) {
               debug.push(
                 `resolved via size+mtime match (delta ${Math.round(best.delta / 1000)}s)`,
               );
@@ -837,9 +881,10 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
         }
       }
 
-      if (!bytes) {
-        return fail("没能从空间存储里读到这张图片的字节");
+      if (!found) {
+        return fail("没能从空间存储里读到这份附件的字节");
       }
+      const bytes = found.bytes;
       let binary = "";
       const chunk = 0x8000;
       for (let i = 0; i < bytes.length; i += chunk) {
@@ -849,6 +894,7 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
         ok: true,
         dataBase64: btoa(binary),
         sizeBytes: bytes.length,
+        totalSizeBytes: found.totalSizeBytes,
         error: null,
         debug: debug.join("; ").slice(0, 900),
       };

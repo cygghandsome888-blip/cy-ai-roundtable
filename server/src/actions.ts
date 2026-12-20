@@ -6593,6 +6593,8 @@ async function repairCorruptedHubMediaAttachments(ctx: Ctx): Promise<number> {
         expectedSize: row.sizeBytes,
         expectedMtimeMs: row.createdAt.getTime(),
         maxBytes: 16_000_000,
+        offset: 0,
+        length: 0,
       });
       if (result.ok && result.dataBase64) {
         bytes = base64ToBytes(result.dataBase64);
@@ -8823,6 +8825,8 @@ async function fetchAttachmentImage(
         ? new Date(attachment.createdAt).getTime()
         : 0,
       maxBytes: 6 * 1024 * 1024,
+      offset: 0,
+      length: 0,
     });
     if (result.ok && result.dataBase64) {
       return {
@@ -18882,6 +18886,8 @@ export const Actions = {
             spaceDir: ctx.spaceDir,
             blobKey: row.blobKey,
             expectedSize: row.sizeBytes,
+            offset: 0,
+            length: 0,
             expectedMtimeMs: row.createdAt.getTime(),
             maxBytes: 6 * 1024 * 1024,
           });
@@ -19734,6 +19740,157 @@ export const Actions = {
         throw new Error("附件没存下来，请再试一次");
       }
       return { attachment: await toAttachment(ctx, created, false) };
+    },
+  }),
+
+  getAttachmentMediaChunk: defineAction({
+    description:
+      "分块读取视频/音频附件的字节（base64）供消息内在线播放：客户端逐块拼回完整字节后走 MSE/Blob 播放。Mac WKWebView 里 fetch 附件 blob URL 会失败（2026-12-20 实证只剩 direct:4），action 通道是唯一可靠的取字节路径；下载链接仍保留。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+      offset: z.number().int().min(0).max(256_000_000),
+      length: z.number().int().min(1).max(2_000_000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      mimeType: z.string(),
+      sizeBytes: z.number(),
+      offset: z.number(),
+      dataBase64: z.string(),
+      error: z.string().nullable(),
+    }),
+    privileged: [privileged.blobRead],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, args.attachmentId))
+        .limit(1);
+      const mimeType = row ? mediaMimeOf(row.filename, row.mimeType) : "";
+      if (
+        !row ||
+        (!mimeType.startsWith("video/") && !mimeType.startsWith("audio/"))
+      ) {
+        return {
+          ok: false,
+          mimeType,
+          sizeBytes: row?.sizeBytes ?? 0,
+          offset: args.offset,
+          dataBase64: "",
+          error: "这个附件不是可在线播放的视频/音频",
+        };
+      }
+      if (row.sizeBytes > 64 * 1024 * 1024) {
+        return {
+          ok: false,
+          mimeType,
+          sizeBytes: row.sizeBytes,
+          offset: args.offset,
+          dataBase64: "",
+          error: "文件超过 64MB，在线播放不拼字节，请下载查看",
+        };
+      }
+      if (args.offset >= row.sizeBytes) {
+        return {
+          ok: false,
+          mimeType,
+          sizeBytes: row.sizeBytes,
+          offset: args.offset,
+          dataBase64: "",
+          error: "读取位置超出文件大小",
+        };
+      }
+      try {
+        const result = await ctx.executePrivileged(privileged.blobRead, {
+          spaceDir: ctx.spaceDir,
+          blobKey: row.blobKey,
+          expectedSize: row.sizeBytes,
+          expectedMtimeMs: row.createdAt ? row.createdAt.getTime() : 0,
+          maxBytes: 2_000_000,
+          offset: args.offset,
+          length: args.length,
+        });
+        if (!result.ok || !result.dataBase64) {
+          return {
+            ok: false,
+            mimeType,
+            sizeBytes: row.sizeBytes,
+            offset: args.offset,
+            dataBase64: "",
+            error: result.error ?? "没能读到附件字节",
+          };
+        }
+        return {
+          ok: true,
+          mimeType,
+          sizeBytes: result.totalSizeBytes || row.sizeBytes,
+          offset: args.offset,
+          dataBase64: result.dataBase64,
+          error: null,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          mimeType,
+          sizeBytes: row.sizeBytes,
+          offset: args.offset,
+          dataBase64: "",
+          error:
+            error instanceof Error ? error.message.slice(0, 200) : "读取失败",
+        };
+      }
+    },
+  }),
+
+  getAttachmentPoster: defineAction({
+    description:
+      "读取视频附件首帧海报的 JPEG 字节（base64）：客户端拼成 data URL 直接展示，不依赖 blob URL 图片加载，Mac 端打开即见首帧缩略图而不是黑屏。没有海报时 ok=false。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      dataBase64: z.string(),
+      error: z.string().nullable(),
+    }),
+    privileged: [privileged.blobRead],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, args.attachmentId))
+        .limit(1);
+      if (!row?.posterBlobKey) {
+        return { ok: false, dataBase64: "", error: "这个视频还没有首帧海报" };
+      }
+      try {
+        const result = await ctx.executePrivileged(privileged.blobRead, {
+          spaceDir: ctx.spaceDir,
+          blobKey: row.posterBlobKey,
+          expectedSize: 0,
+          expectedMtimeMs: 0,
+          maxBytes: 2 * 1024 * 1024,
+          offset: 0,
+          length: 0,
+        });
+        if (!result.ok || !result.dataBase64) {
+          return {
+            ok: false,
+            dataBase64: "",
+            error: result.error ?? "没能读到海报字节",
+          };
+        }
+        return { ok: true, dataBase64: result.dataBase64, error: null };
+      } catch (error) {
+        return {
+          ok: false,
+          dataBase64: "",
+          error:
+            error instanceof Error ? error.message.slice(0, 200) : "读取失败",
+        };
+      }
     },
   }),
 

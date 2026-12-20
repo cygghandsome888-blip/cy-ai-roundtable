@@ -6347,10 +6347,11 @@ function AttachmentCard({
 // （H.264/AAC、moov 前置，Muse 原生流畅），但 iOS WKWebView 里
 // blob 直链与 blob: objectURL 都被 AVFoundation 拒绝（黑屏 +
 // 解码失败），桌面 Chrome 却能播。所以：
-// - iOS：ManagedMediaSource（17.1+）喂流，普通 MP4 先在页面内
-//   转封装为 fragmented MP4（./mp4.ts，只重排容器不重编码）；
+// - Apple WebKit（iOS + Mac Safari/WKWebView）：MSE 喂流（Mac
+//   经典 MediaSource、iPhone ManagedMediaSource），普通 MP4 先
+//   在页面内转封装为 fragmented MP4（./mp4.ts，只重排容器）；
 // - 其他端：fetch 拼本地 Blob 播放（拖动顺畅）；
-// - 任一路线解码失败自动降级下一条（MSE→Blob→直链），全失败
+// - 任一路线解码失败自动降级下一条（MSE→Blob→data→直链），全失败
 //   才如实提示下载。
 // 首帧海报：任一端解码出一帧就回存服务端，之后所有端打开即见
 // 首帧缩略图 + 时长角标（Muse 原生效果），不必等本体下载。
@@ -6391,6 +6392,7 @@ type MediaMeta = { durationSeconds: number | null; aspect: number | null };
 const mediaBlobCache = new Map<number, string>();
 const mediaBytesCache = new Map<number, Uint8Array>();
 const mediaMetaCache = new Map<number, MediaMeta>();
+const mediaPosterCache = new Map<number, string>();
 const mediaInflight = new Map<
   number,
   { promise: Promise<string>; listeners: Set<(ratio: number) => void> }
@@ -6494,6 +6496,89 @@ async function fetchMediaMeta(attachment: Attachment): Promise<MediaMeta> {
   return meta;
 }
 
+function base64ToMediaBytes(dataBase64: string): Uint8Array {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+// 取媒体字节的第一通道：服务端 action 分块读 blob。Mac
+// WKWebView 里 fetch 附件 blob URL 会失败、直链又被
+// AVFoundation 拒绝（2026-12-20 实证错误只剩 direct:4，
+// MSE/Blob/data 根本没机会跑）；action 通道与 getState 同路，
+// 是唯一在所有端都通的取字节路径。fetch 只作兜底。
+async function fetchMediaBytesViaAction(
+  attachment: Attachment,
+  onProgress: (ratio: number) => void,
+): Promise<Uint8Array> {
+  const total = attachment.sizeBytes;
+  if (total <= 0 || total > 64 * 1024 * 1024) {
+    throw new Error("文件大小不适合在线拼字节");
+  }
+  const bytes = new Uint8Array(total);
+  const chunkSize = 1_500_000;
+  let offset = 0;
+  while (offset < total) {
+    const length = Math.min(chunkSize, total - offset);
+    const result = await api.getAttachmentMediaChunk({
+      attachmentId: attachment.id,
+      offset,
+      length,
+    });
+    if (!result.ok || !result.dataBase64) {
+      throw new Error(result.error ?? "服务端没读到附件字节");
+    }
+    const chunk = base64ToMediaBytes(result.dataBase64);
+    if (chunk.length === 0) throw new Error("服务端返回空分块");
+    bytes.set(chunk.subarray(0, Math.min(chunk.length, total - offset)), offset);
+    offset += chunk.length;
+    onProgress(Math.min(offset / total, 1));
+  }
+  return bytes;
+}
+
+async function fetchMediaBytesViaUrl(
+  attachment: Attachment,
+  onProgress: (ratio: number) => void,
+): Promise<Uint8Array> {
+  const response = await fetch(attachment.url, {
+    credentials: "same-origin",
+  });
+  if (!response.ok || !response.body) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const total =
+    Number(response.headers.get("content-length") ?? "0") ||
+    attachment.sizeBytes;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let lastReported = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      received += value.length;
+      if (total > 0 && received - lastReported >= 131072) {
+        lastReported = received;
+        onProgress(Math.min(received / total, 1));
+      }
+    }
+  }
+  if (received === 0) throw new Error("空文件");
+  const bytes = new Uint8Array(received);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  return bytes;
+}
+
 function loadMediaBlob(
   attachment: Attachment,
   onProgress: (ratio: number) => void,
@@ -6509,47 +6594,36 @@ function loadMediaBlob(
     return existing.promise;
   }
   const listeners = new Set<(ratio: number) => void>([onProgress]);
+  const report = (ratio: number) =>
+    listeners.forEach((listener) => listener(ratio));
   const promise = (async (): Promise<string> => {
-    const response = await fetch(attachment.url, {
-      credentials: "same-origin",
-    });
-    if (!response.ok || !response.body) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-    const total =
-      Number(response.headers.get("content-length") ?? "0") ||
-      attachment.sizeBytes;
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let received = 0;
-    let lastReported = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        received += value.length;
-        if (total > 0 && received - lastReported >= 131072) {
-          lastReported = received;
-          const ratio = Math.min(received / total, 1);
-          listeners.forEach((listener) => listener(ratio));
-        }
+    let bytes: Uint8Array;
+    try {
+      bytes = await fetchMediaBytesViaAction(attachment, report);
+    } catch (actionError) {
+      try {
+        bytes = await fetchMediaBytesViaUrl(attachment, report);
+      } catch (urlError) {
+        const actionText =
+          actionError instanceof Error ? actionError.message : "失败";
+        const urlText =
+          urlError instanceof Error ? urlError.message : "失败";
+        throw new Error(`action取字节失败(${actionText})；fetch失败(${urlText})`);
       }
     }
-    if (received === 0) throw new Error("空文件");
-    const bytes = new Uint8Array(received);
-    let at = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, at);
-      at += chunk.length;
-    }
     mediaBytesCache.set(attachment.id, bytes);
+    if (mediaKindOf(attachment) === "video") {
+      const parsed = parseMp4Head(bytes);
+      if (parsed.durationSeconds || parsed.aspect) {
+        mediaMetaCache.set(attachment.id, parsed);
+      }
+    }
     const blob = new Blob([bytes.buffer as ArrayBuffer], {
       type: mediaMimeOf(attachment),
     });
     const url = URL.createObjectURL(blob);
     mediaBlobCache.set(attachment.id, url);
-    listeners.forEach((listener) => listener(1));
+    report(1);
     return url;
   })();
   mediaInflight.set(attachment.id, { promise, listeners });
@@ -6561,12 +6635,37 @@ function loadMediaBlob(
   return promise;
 }
 
-// iOS（含 iPadOS 桌面 UA）判定：这类端 blob 路线必挂，优先 MSE。
-function isAppleTouchDevice(): boolean {
+const mediaDataUrlCache = new Map<number, string>();
+function mediaDataUrl(attachment: Attachment): string | null {
+  const cached = mediaDataUrlCache.get(attachment.id);
+  if (cached) return cached;
+  const bytes = mediaBytesCache.get(attachment.id);
+  if (!bytes) return null;
+  let binary = "";
+  const chunk = 32768;
+  for (let at = 0; at < bytes.length; at += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(at, at + chunk));
+  }
+  const url = `data:${mediaMimeOf(attachment)};base64,${btoa(binary)}`;
+  mediaDataUrlCache.set(attachment.id, url);
+  return url;
+}
+
+// Apple WebKit 判定（iOS/iPadOS + Mac Safari/WKWebView）：这类端
+// blob: objectURL 与 blob 直链都被 AVFoundation 拒绝（Mac 端
+// 2026-12-20 实证：只给触屏 iOS 走 MSE 时 Mac 仍黑屏解码失败），
+// 必须优先 MSE 喂流。Chrome/Firefox/Edge 的 Mac 版 blob 能播，
+// 不走 MSE（原生拖动更好），按 UA 排除。
+function isAppleWebKitDevice(): boolean {
   if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent;
+  if (/Chrome|Chromium|CriOS|Firefox|FxiOS|Edg|OPR|Android/.test(ua)) {
+    return false;
+  }
   return (
-    /iPhone|iPad|iPod/.test(navigator.userAgent) ||
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+    /iPhone|iPad|iPod/.test(ua) ||
+    navigator.platform === "MacIntel" ||
+    /Macintosh/.test(ua)
   );
 }
 
@@ -6583,12 +6682,22 @@ type MediaSourceLike = {
   addEventListener: (type: string, listener: () => void) => void;
 };
 
-function mediaSourceConstructor(): (new () => MediaSourceLike) | null {
+function mediaSourceConstructor(): {
+  Ctor: new () => MediaSourceLike;
+  managed: boolean;
+} | null {
   const scope = window as unknown as {
     ManagedMediaSource?: new () => MediaSourceLike;
     MediaSource?: new () => MediaSourceLike;
   };
-  return scope.ManagedMediaSource ?? scope.MediaSource ?? null;
+  // Mac Safari/WKWebView 有经典 MediaSource（缓冲宽松、objectURL
+  // 喂流）；ManagedMediaSource 是 iPhone 的唯一选择（srcObject +
+  // disableRemotePlayback，缓冲受系统托管）。经典优先、托管兜底。
+  if (scope.MediaSource) return { Ctor: scope.MediaSource, managed: false };
+  if (scope.ManagedMediaSource) {
+    return { Ctor: scope.ManagedMediaSource, managed: true };
+  }
+  return null;
 }
 
 // 把 MP4 字节转封装后经 MSE/ManagedMediaSource 喂给 <video>。
@@ -6597,8 +6706,9 @@ async function attachMediaSource(
   video: HTMLVideoElement,
   bytes: Uint8Array,
 ): Promise<void> {
-  const Ctor = mediaSourceConstructor();
-  if (!Ctor) throw new Error("不支持 MediaSource");
+  const found = mediaSourceConstructor();
+  if (!found) throw new Error("不支持 MediaSource");
+  const { Ctor, managed } = found;
   const stream = transmuxMp4ToFmp4(bytes);
   if (!stream) throw new Error("不是可转封装的 MP4");
   const isTypeSupported = (
@@ -6608,11 +6718,17 @@ async function attachMediaSource(
     throw new Error("系统不支持这个编码组合");
   }
   const mediaSource = new Ctor();
-  // ManagedMediaSource 要求 disableRemotePlayback，否则
-  // sourceopen 可能永不触发（iOS 实证坑）。
-  (video as HTMLVideoElement & { disableRemotePlayback?: boolean }).disableRemotePlayback =
-    true;
-  video.srcObject = mediaSource as unknown as MediaProvider;
+  if (managed) {
+    // ManagedMediaSource 要求 disableRemotePlayback，否则
+    // sourceopen 可能永不触发（iOS 实证坑）；且只能 srcObject。
+    (video as HTMLVideoElement & { disableRemotePlayback?: boolean }).disableRemotePlayback =
+      true;
+    video.srcObject = mediaSource as unknown as MediaProvider;
+  } else {
+    // 经典 MediaSource（Mac Safari/WKWebView）走 objectURL，
+    // 这是它在 WebKit 上的正规喂流方式。
+    video.src = URL.createObjectURL(mediaSource as unknown as Blob);
+  }
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(
       () => reject(new Error("MediaSource 打开超时")),
@@ -6641,7 +6757,7 @@ async function attachMediaSource(
       sourceBuffer.addEventListener("updateend", onUpdateEnd);
       sourceBuffer.addEventListener("error", onError);
       try {
-        sourceBuffer.appendBuffer(data.buffer as ArrayBuffer);
+        sourceBuffer.appendBuffer(data);
       } catch (error) {
         cleanup();
         reject(error instanceof Error ? error : new Error("喂流失败"));
@@ -6709,23 +6825,66 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
   const [playing, setPlaying] = useState(false);
   // 播放路线阶梯：iOS 先 MSE 喂流，其余先 Blob；解码失败逐级
   // 降级到直链，全失败才提示下载。音频只走 Blob→直链。
-  const [route, setRoute] = useState<"mse" | "blob" | "direct">(() =>
+  type MediaRoute = "mse" | "blob" | "data" | "direct";
+  const preferredRoute: MediaRoute =
     mediaKind === "video" &&
-    isAppleTouchDevice() &&
+    isAppleWebKitDevice() &&
     mediaSourceConstructor() !== null
       ? "mse"
-      : "blob",
-  );
+      : "blob";
+  const [route, setRoute] = useState<MediaRoute>(preferredRoute);
+  // 已试过的路线：UA 判定错了（Mac 桌面端到底是 WKWebView
+  // 还是 Chromium 不可靠）时，Blob 失败后仍必须补试 MSE，
+  // 不能跳过它直接 data/direct（2026-12-20 Mac 实证）。
+  const triedRoutesRef = useRef<Set<MediaRoute>>(new Set());
+  const nextRouteAfter = (failed: MediaRoute): MediaRoute | null => {
+    triedRoutesRef.current.add(failed);
+    const bytes = mediaBytesCache.get(attachment.id);
+    const order: MediaRoute[] =
+      failed === "mse"
+        ? ["blob", "data", "direct"]
+        : ["mse", "blob", "data", "direct"];
+    for (const candidate of order) {
+      if (triedRoutesRef.current.has(candidate)) continue;
+      if (candidate === "mse") {
+        if (
+          mediaKind !== "video" ||
+          !bytes ||
+          mediaSourceConstructor() === null
+        ) {
+          continue;
+        }
+      }
+      if (
+        candidate === "data" &&
+        (!bytes || bytes.length > 32 * 1024 * 1024)
+      ) {
+        continue;
+      }
+      if (candidate === "blob" && !bytes) continue;
+      return candidate;
+    }
+    return null;
+  };
   const [mseReady, setMseReady] = useState(false);
   const [decodeFailed, setDecodeFailed] = useState(false);
-  const [localPoster, setLocalPoster] = useState<string | null>(null);
+  // 首帧是否已真正解码出来：没出来之前海报图盖在播放器上，
+  // 解码失败也绝不黑屏（海报在库里却被黑屏 video 盖住是
+  // 2026-12-20 Mac 实证的坑）。
+  const [frameReady, setFrameReady] = useState(false);
+  const [routeErrors, setRouteErrors] = useState<string[]>([]);
+  const [localPoster, setLocalPoster] = useState<string | null>(
+    () => mediaPosterCache.get(attachment.id) ?? null,
+  );
   const wantPlayRef = useRef(false);
   const posterSavedRef = useRef(false);
   const mseAttachingRef = useRef(false);
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const rootRef = useRef<HTMLSpanElement | null>(null);
   const label = mediaKind === "video" ? "视频" : "音频";
-  const posterUrl = attachment.posterUrl || localPoster || "";
+  // 海报优先 data URL（action 取字节拼的，不依赖 blob URL
+  // 图片加载）；blob URL 只作还没取到字节时的兜底。
+  const posterUrl = localPoster || attachment.posterUrl || "";
 
   const startLoad = (playWhenReady: boolean) => {
     if (playWhenReady) wantPlayRef.current = true;
@@ -6737,14 +6896,44 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
     loadMediaBlob(attachment, (ratio) => setProgress(ratio))
       .then((url) => {
         setObjectUrl(url);
+        const parsed = mediaMetaCache.get(attachment.id);
+        if (parsed) setMeta(parsed);
         setPhase("ready");
       })
-      .catch(() => {
-        // fetch 拿字节失败（网络/通道问题）退回直链播放兜底。
+      .catch((error: unknown) => {
+        // 取字节全失败才退直链，且把失败原因留痕——此前静默
+        // 切直链，错误只剩 direct:4，看不出 MSE 为何没跑。
+        setRouteErrors((current) => [
+          ...current,
+          `取字节:${error instanceof Error ? error.message : "失败"}`,
+        ]);
+        triedRoutesRef.current.add("mse");
+        triedRoutesRef.current.add("blob");
+        triedRoutesRef.current.add("data");
         setRoute("direct");
         setPhase("ready");
       });
   };
+
+  // 首帧海报字节经 action 取回拼 data URL：不依赖 blob URL
+  // 图片加载，Mac 端打开即见首帧而不是黑屏。
+  useEffect(() => {
+    if (mediaKind !== "video" || !attachment.posterUrl) return;
+    if (mediaPosterCache.has(attachment.id)) return;
+    let cancelled = false;
+    void api
+      .getAttachmentPoster({ attachmentId: attachment.id })
+      .then((result) => {
+        if (cancelled || !result.ok || !result.dataBase64) return;
+        const dataUrl = `data:image/jpeg;base64,${result.dataBase64}`;
+        mediaPosterCache.set(attachment.id, dataUrl);
+        setLocalPoster(dataUrl);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [attachment.id, attachment.posterUrl, mediaKind]);
 
   // 海报信息（时长/画幅）+ 滚入视口预取：点播放时通常已缓存好。
   useEffect(() => {
@@ -6784,6 +6973,10 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attachment.id]);
 
+  useEffect(() => {
+    setFrameReady(false);
+  }, [route]);
+
   // MSE 路线：字节到齐后转封装喂流；失败降级 Blob 路线。
   useEffect(() => {
     if (route !== "mse" || phase !== "ready" || mseReady) return;
@@ -6796,14 +6989,25 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
       .then(() => {
         if (!cancelled) setMseReady(true);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return;
+        setRouteErrors((current) => [
+          ...current,
+          `MSE:${error instanceof Error ? error.message : "失败"}`,
+        ]);
         try {
           video.srcObject = null;
         } catch {
           // 清理失败不影响降级，src 属性会覆盖。
         }
-        setRoute("blob");
+        const next = nextRouteAfter("mse");
+        if (next) {
+          setRoute(next);
+        } else {
+          setFrameReady(false);
+          setPlaying(false);
+          setDecodeFailed(true);
+        }
       })
       .finally(() => {
         mseAttachingRef.current = false;
@@ -6835,9 +7039,24 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
       ? attachment.url
       : route === "blob"
         ? objectUrl
-        : null;
+        : route === "data"
+          ? mediaDataUrl(attachment)
+          : null;
 
   const playNow = () => {
+    if (decodeFailed) {
+      // 全路线失败后点按重试：重置阶梯从首选路线重新走，
+      // 不在已失败的直链元素上原地再播。
+      triedRoutesRef.current.clear();
+      setRouteErrors([]);
+      setDecodeFailed(false);
+      setFrameReady(false);
+      setMseReady(false);
+      setRoute(preferredRoute);
+      wantPlayRef.current = true;
+      if (!mediaBytesCache.has(attachment.id)) startLoad(true);
+      return;
+    }
     const media = mediaRef.current;
     if (media && playable) {
       media.play().catch(() => setPlaying(false));
@@ -6846,13 +7065,22 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
     }
   };
 
-  // 解码失败逐级降级：MSE→Blob→直链→如实提示。
+  // 解码失败逐级降级：每条路线只试一次，顺序按首选路线
+  // 展开（MSE 首选：MSE→Blob→data→直链；Blob 首选：
+  // Blob→MSE→data→直链，保证 MSE 必被试到）。每条路线的
+  // MediaError 码留痕；全失败恢复海报盖住黑屏。
   const handleMediaError = () => {
-    if (mediaKind === "video" && route === "mse") {
-      setRoute("blob");
-    } else if (route === "blob") {
-      setRoute("direct");
+    const code = mediaRef.current?.error?.code;
+    setRouteErrors((current) => [
+      ...current,
+      `${route}:${code ?? "?"}`,
+    ]);
+    const next = nextRouteAfter(route);
+    if (next) {
+      setRoute(next);
     } else {
+      setFrameReady(false);
+      setPlaying(false);
       setDecodeFailed(true);
     }
   };
@@ -6953,6 +7181,20 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
               preload="auto"
               aria-label={`播放视频 ${attachment.filename}`}
               onPlay={() => setPlaying(true)}
+              onPlaying={(event) => {
+                setPlaying(true);
+                if (event.currentTarget.readyState >= 3) {
+                  setFrameReady(true);
+                }
+              }}
+              onTimeUpdate={(event) => {
+                if (
+                  event.currentTarget.currentTime > 0.15 &&
+                  event.currentTarget.readyState >= 3
+                ) {
+                  setFrameReady(true);
+                }
+              }}
               onPause={() => setPlaying(false)}
               onLoadedMetadata={(event) => {
                 const video = event.currentTarget;
@@ -6972,8 +7214,24 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
                   }));
                 }
               }}
-              onSeeked={(event) => capturePoster(event.currentTarget)}
+              onSeeked={(event) => {
+                // 只有真有帧可呈现才撤海报：videoWidth>0 但
+                // 黑屏是 Mac 实证坑，不能凭尺寸撤海报。
+                if (
+                  event.currentTarget.readyState >= 3 &&
+                  event.currentTarget.currentTime > 0
+                ) {
+                  setFrameReady(true);
+                }
+                capturePoster(event.currentTarget);
+              }}
               onLoadedData={(event) => {
+                if (
+                  event.currentTarget.readyState >= 3 &&
+                  event.currentTarget.currentTime > 0
+                ) {
+                  setFrameReady(true);
+                }
                 if (event.currentTarget.currentTime > 0) {
                   capturePoster(event.currentTarget);
                 }
@@ -6981,11 +7239,12 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
               onError={handleMediaError}
               className="absolute inset-0 h-full w-full object-contain"
             />
-          ) : posterUrl ? (
+          ) : null}
+          {posterUrl && (decodeFailed || (!frameReady && !playing)) ? (
             <img
               src={posterUrl}
               alt={`视频 ${attachment.filename} 首帧`}
-              className="absolute inset-0 h-full w-full object-cover"
+              className="pointer-events-none absolute inset-0 h-full w-full object-cover"
             />
           ) : null}
           {!playing && (
@@ -7040,7 +7299,7 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
         )}
         {decodeFailed && (
           <span className="text-xs text-[var(--warn)]">
-            这个文件在线解码不了（格式可能不受支持），可下载查看
+            在线播放失败（{routeErrors.join("；") || "解码错误"}），可下载查看
           </span>
         )}
       </span>
