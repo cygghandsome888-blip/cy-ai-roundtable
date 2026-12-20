@@ -20,12 +20,12 @@
 // through the published actions.
 
 import {
-  index,
-  integer,
-  real,
-  sqliteTable,
-  text,
-  uniqueIndex,
+index,
+integer,
+real,
+sqliteTable,
+text,
+uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 

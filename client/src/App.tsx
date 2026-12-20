@@ -1612,6 +1612,7 @@ function SidebarContent({
   onRename,
   onDelete,
   onEditMember,
+  onDirectMember,
   onAddMember,
   onCollapse,
   onTogglePin,
@@ -1634,6 +1635,7 @@ function SidebarContent({
   onRename: (session: Session) => void;
   onDelete: (session: Session) => void;
   onEditMember: (member: Member) => void;
+  onDirectMember: (member: Member) => void;
   onAddMember: () => void;
   onCollapse?: () => void;
   onTogglePin: (session: Session) => void;
@@ -2297,13 +2299,17 @@ function SidebarContent({
               .map((member) => {
               const status = statusOf(member, HUB_CONNECTED);
               const health = healthLabel(member);
+              const directUnread = directUnreadMemberIds.has(member.id);
               return (
-                <button
+                <div
                   key={member.id}
+                  className="group relative flex w-full items-center gap-1 rounded-xl pr-1.5 transition-colors hover:bg-[var(--surface-alt)]"
+                >
+                <button
                   type="button"
-                  aria-label={`成员 ${vendorName(member)}，${member.role || "成员"}，${status.label}${health ? `，${health}` : ""}${directUnreadMemberIds.has(member.id) ? "，单聊有新消息" : ""}，点开编辑`}
+                  aria-label={`成员 ${vendorName(member)}，${member.role || "成员"}，${status.label}${health ? `，${health}` : ""}${directUnread ? "，单聊有新消息" : ""}，点开编辑`}
                   onClick={() => onEditMember(member)}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--surface-alt)]"
+                  className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left"
                 >
                   <Avatar member={member} size={26} showStatus={false} />
                   <span className="min-w-0 flex-1">
@@ -2313,7 +2319,7 @@ function SidebarContent({
                       {directUnreadMemberIds.has(member.id) && (
                         <span
                           className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
-                          title="单聊有新消息，点开成员进「1v1 单聊」查看"
+                          title="单聊有新消息，点右侧「单聊」直达查看"
                           aria-hidden="true"
                         />
                       )}
@@ -2331,6 +2337,23 @@ function SidebarContent({
                     {status.label}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  aria-label={`与 ${vendorName(member)} 1v1 单聊${directUnread ? "，有新消息" : ""}`}
+                  title={directUnread ? "单聊有新消息，点开查看" : "直达 1v1 单聊"}
+                  onClick={() => onDirectMember(member)}
+                  className={`rounded-full px-2 py-1 text-xs font-medium transition-all ${
+                    directUnread
+                      ? "shrink-0 bg-[var(--accent)] text-white"
+                      : touch
+                        ? "shrink-0 text-[var(--dim)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+                        : // 桌面悬停覆盖显示、不占布局宽度，成员名不被截断
+                          "absolute top-1/2 right-1.5 -translate-y-1/2 bg-[var(--surface)] text-[var(--dim)] opacity-0 shadow-sm hover:text-[var(--text)] group-hover:opacity-100 focus-visible:opacity-100"
+                  }`}
+                >
+                  单聊
+                </button>
+                </div>
               );
               })}
             {loading && members.length === 0 && (
@@ -7260,6 +7283,7 @@ export function App() {
   const [paletteQuery, setPaletteQuery] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
   const [galleryOpen, setGalleryOpen] = useState(false);
+  const [roundtableToolsOpen, setRoundtableToolsOpen] = useState(false);
   // 自主讨论：设置面板（带初始话题）与状态条插话输入。
   const [discussionSheetTopic, setDiscussionSheetTopic] = useState<
     string | null
@@ -7968,6 +7992,24 @@ export function App() {
     onError: (error) =>
       setSendError(humanizeError(error, "排队消息没取消掉，请再试一次")),
   });
+  // 排队消息撤回编辑：先服务端取消成功才把内容放回输入框
+  // （已发出的取消会失败、内容不重复出现）；输入框已有字时
+  // 排队内容放前面拼接不覆盖；回复者勾选一并恢复。
+  const recallQueuedSend = (queued: (typeof sessionQueuedSends)[number]) => {
+    if (cancelQueuedSend.isPending) return;
+    cancelQueuedSend.mutate(queued.id, {
+      onSuccess: () => {
+        setDraft((prev) =>
+          prev.trim() ? `${queued.content}\n${prev}` : queued.content,
+        );
+        if (queued.targetMemberIds.length > 0) {
+          setSelectedIds(queued.targetMemberIds);
+        }
+        setSendNotice("已撤回排队消息到输入框，改好再发送。");
+        window.setTimeout(() => textareaRef.current?.focus(), 0);
+      },
+    });
+  };
   const toggleRecall = useMutation({
     mutationFn: (message: Message) => {
       const pinned = (state.data?.context.recallMessageIds ?? []).includes(
@@ -9234,7 +9276,7 @@ setSendError(humanizeError(error, "更早的消息没加载出来"));
 setLoadingOlder(false);
 }
 };
-const useAsReference = async (attachmentId: number) => {
+const useAsReference = async (attachmentId: number, memberId?: number | null) => {
 if (displayedSessionId === null) return;
 try {
 const result = await api.cloneAttachment({
@@ -9250,6 +9292,12 @@ result.attachment,
 }));
 setGalleryOpen(false);
 setSendError("");
+// 以此图继续改图：原生成成员一并勾选（不直接发送），写完
+// 修改要求就能发，不用再去选回复者。
+if (memberId) {
+const member = memberById.get(memberId);
+if (member && member.enabled) setSelectedIds([member.id]);
+}
 textareaRef.current?.focus();
 } catch (error) {
 setSendError(humanizeError(error, "参考图没添加成功"));
@@ -9316,12 +9364,18 @@ console.error("[roundtable] 本地排队数据损坏，已保留原样待人工�
 return;
 }
 if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+// 只迁仍存在的会话：已删会话的旧排队直接丢弃，不让永久失败
+// 条目每轮轮询重试轰炸服务端。
+const existingSessionIds = new Set(
+(state.data?.sessions ?? []).map((session) => session.id),
+);
 const entries: { sessionId: number; content: string }[] = [];
 for (const [sessionKey, contents] of Object.entries(
 parsed as Record<string, unknown>,
 )) {
 const sessionId = Number(sessionKey);
 if (!Number.isInteger(sessionId) || sessionId <= 0) continue;
+if (!existingSessionIds.has(sessionId)) continue;
 if (!Array.isArray(contents)) continue;
 for (const content of contents) {
 if (typeof content === "string" && content.trim().length > 0) {
@@ -9369,9 +9423,10 @@ localStorage.setItem(
 JSON.stringify(remaining),
 );
 console.error(
-`[roundtable] 本地排队迁移 ${failedCount}/${entries.length} 条失败，失败条目已保留本地下次重试`,
+`[roundtable] 本地排队迁移 ${failedCount}/${entries.length} 条失败，失败条目已保留本地，下次打开页面再重试`,
 );
-migratedLocalQueueRef.current = false;
+// 本次打开只迁移一次：不重置标记，否则 state.data 每 1–2 秒
+// 轮询刷新会让永久失败条目无限重试。下次刷新页面再试。
 }
 } catch (error) {
 console.error("[roundtable] 本地排队迁移后清理本地数据失败", error);
@@ -9807,6 +9862,33 @@ return true;
 
   let lastDay = "";
 
+  // 当前会话名 + 模式徽标：窄屏顶栏与桌面折叠左栏时显示，
+  // 不再「不知道自己在哪」。
+  const currentSessionTitle = directMember
+    ? `和 ${vendorName(directMember)} 单聊`
+    : (activeSession?.title ?? "CY与AI伙伴们");
+  const currentSessionBadges = [
+    directMember ? "1v1" : "圆桌群聊",
+    ...(activeSession?.debateEnabled ? ["自动互评"] : []),
+    ...(activeSession?.forkedFromSessionId !== null &&
+    activeSession?.forkedFromSessionId !== undefined
+      ? ["分支"]
+      : []),
+    ...(activeSession?.toolsEnabled ? ["联网"] : []),
+  ];
+  const sessionTitleBadges = (
+    <>
+      {currentSessionBadges.map((badge) => (
+        <span
+          key={badge}
+          className="shrink-0 rounded-full bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dim)]"
+        >
+          {badge}
+        </span>
+      ))}
+    </>
+  );
+
   const sidebar = (touch: boolean) => (
     <SidebarContent
       onCollapse={touch ? undefined : () => setLeftCollapsed(true)}
@@ -9826,6 +9908,7 @@ return true;
       onRename={openRenameSession}
       onDelete={(session) => setDeleteTarget(session)}
       onEditMember={(member) => openMemberEditor(member)}
+      onDirectMember={(member) => openDirect.mutate(member)}
       onAddMember={() => openMemberEditor(null)}
       onTogglePin={(session) =>
         sessionFlags.mutate({ sessionId: session.id, pinned: !session.pinned })
@@ -9930,6 +10013,18 @@ return true;
             )}
           </button>
         )}
+        {leftCollapsed && view === "chat" && activeSession && (
+          <button
+            type="button"
+            aria-label={`当前会话 ${currentSessionTitle}（${currentSessionBadges.join("、")}），点击重命名`}
+            title="点击重命名当前会话"
+            onClick={() => openRenameSession(activeSession)}
+            className="absolute top-2 left-14 z-30 hidden h-10 max-w-[46vw] items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg)]/80 px-3 text-sm font-medium backdrop-blur transition-colors hover:bg-[var(--surface-alt)] lg:flex"
+          >
+            <span className="truncate">{currentSessionTitle}</span>
+            {sessionTitleBadges}
+          </button>
+        )}
         {rightCollapsed && (
           <button
             type="button"
@@ -9973,7 +10068,27 @@ return true;
                 <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[var(--accent)]" aria-hidden="true" />
               )}
             </button>
-            <div className="min-w-0 flex-1 lg:hidden" />
+            <button
+              type="button"
+              aria-label={`当前会话 ${currentSessionTitle}（${currentSessionBadges.join("、")}），点击打开会话列表切换`}
+              onClick={() => setDrawerOpen(true)}
+              className="flex min-w-0 flex-1 items-center gap-1.5 px-1 text-left lg:hidden"
+            >
+              <span className="truncate text-sm font-medium">
+                {view === "console" ? "指挥台" : currentSessionTitle}
+              </span>
+              {view === "chat" &&
+                currentSessionBadges
+                  .filter((badge) => badge !== "圆桌群聊")
+                  .map((badge) => (
+                    <span
+                      key={badge}
+                      className="shrink-0 rounded-full bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dim)]"
+                    >
+                      {badge}
+                    </span>
+                  ))}
+            </button>
             {/* 窄屏审批入口：宽屏时右侧面板常驻，这个按钮隐藏 */}
             <button
               type="button"
@@ -10033,6 +10148,9 @@ return true;
                       aria-label="会话操作"
                       className="panel-in absolute top-full right-0 z-50 mt-1.5 max-h-[76dvh] w-64 overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-pop)]"
                     >
+                      <div className="px-3 pt-1.5 pb-1 text-xs font-medium text-[var(--faint)]">
+                        当前会话
+                      </div>
                       {directMember && hasModelPicker(directMember) && (
                         <button
                           type="button"
@@ -10096,16 +10214,19 @@ return true;
                       </button>
                       {[
                         {
+                          group: "协作动作",
                           label: "第二轮互评",
                           hint: "成员看彼此回复后反驳补充",
                           run: () => startReview(),
                         },
                         {
+                          group: "协作动作",
                           label: "总管一键综合",
                           hint: "共识 / 分歧 / 建议结论",
                           run: () => startSynthesis(),
                         },
                         {
+                          group: "协作动作",
                           label: activeSession?.debateEnabled
                             ? "关闭自动互评"
                             : "开启自动互评",
@@ -10120,21 +10241,25 @@ return true;
                           },
                         },
                         {
+                          group: "协作动作",
                           label: "生成图画廊",
                           hint: "查看与复用生成图",
                           run: () => setGalleryOpen(true),
                         },
                         {
+                          group: "导出与上下文",
                           label: "导出 Markdown",
                           hint: "含模型、用量与附件清单",
                           run: () => void exportCurrentSession("markdown"),
                         },
                         {
+                          group: "导出与上下文",
                           label: "导出 JSON",
                           hint: "结构化导出",
                           run: () => void exportCurrentSession("json"),
                         },
                         {
+                          group: "会话管理",
                           label: activeSession?.pinned ? "取消置顶会话" : "置顶会话",
                           hint: "",
                           run: () => {
@@ -10147,6 +10272,7 @@ return true;
                           },
                         },
                         {
+                          group: "会话管理",
                           label: activeSession?.archived ? "恢复会话" : "归档会话",
                           hint: activeSession?.archived
                             ? ""
@@ -10158,6 +10284,7 @@ return true;
                           },
                         },
                         {
+                          group: "工具",
                           label: "命令面板（⌘K）",
                           hint: "搜会话、消息、成员",
                           run: () => {
@@ -10166,13 +10293,20 @@ return true;
                           },
                         },
                         {
+                          group: "工具",
                           label: "快捷键与命令帮助",
                           hint: "/help",
                           run: () => setHelpOpen(true),
                         },
-                      ].map((item) => (
+                      ].map((item, itemIndex, items) => (
+                        <div key={item.label}>
+                          {(itemIndex === 0 ||
+                            items[itemIndex - 1]?.group !== item.group) && (
+                            <div className="mx-2 mt-1.5 border-t border-[var(--border)] px-1 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
+                              {item.group}
+                            </div>
+                          )}
                         <button
-                          key={item.label}
                           type="button"
                           role="menuitem"
                           aria-label={item.hint ? `${item.label}：${item.hint}` : item.label}
@@ -10191,8 +10325,9 @@ return true;
                             )}
                           </span>
                         </button>
+                        </div>
                       ))}
-                      <div className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
+                      <div className="mx-2 mt-1.5 border-t border-[var(--border)] px-1 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
                         讨论模板
                       </div>
                       {TEMPLATES.map((template) => (
@@ -10223,6 +10358,7 @@ return true;
                             {activeSession.usageOutputTokens} token
                           </p>
                         )}
+                      <div className="mx-2 mt-1.5 border-t border-[var(--border)]" aria-hidden="true" />
                       <button
                         type="button"
                         role="menuitem"
@@ -10935,11 +11071,16 @@ return true;
                                       </a>
                                       <button
                                         type="button"
-                                        aria-label={`把图片 ${attachment.filename} 作参考图再改`}
-                                        onClick={() => void useAsReference(attachment.id)}
+                                        aria-label={`以图片 ${attachment.filename} 继续改图：作参考图并勾选原成员`}
+                                        onClick={() =>
+                                          void useAsReference(
+                                            attachment.id,
+                                            message.memberId,
+                                          )
+                                        }
                                         className="text-xs font-medium text-[var(--accent-deep)]"
                                       >
-                                        作参考图再改
+                                        以此图继续改图
                                       </button>
                                     </span>
                                   </span>
@@ -11144,7 +11285,7 @@ return true;
                                 if (
                                   event.key === "Enter" &&
                                   (event.metaKey || event.ctrlKey) &&
-                                  !event.nativeEvent.isComposing
+                                  !event.nativeEvent.isComposing && event.keyCode !== 229
                                 ) {
                                   event.preventDefault();
                                   if (editing.content.trim()) {
@@ -11659,6 +11800,107 @@ return true;
               />
             )}
 
+            {roundtableToolsOpen && (
+              <div
+                role="menu"
+                aria-label="圆桌工具：自主讨论、流水线模板、技能与生成图画廊"
+                className="panel-in mb-2 max-h-80 overflow-y-auto overscroll-contain rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-pop)]"
+              >
+                <div className="px-3 pt-1.5 pb-1 text-xs font-medium text-[var(--faint)]">
+                  协作
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-label="开启自主讨论：总管主持多轮交锋"
+                  disabled={displayedSessionId === null}
+                  onClick={() => {
+                    setRoundtableToolsOpen(false);
+                    setDiscussionSheetTopic("");
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">自主讨论</span>
+                    <span className="block truncate text-xs text-[var(--faint)]">
+                      总管主持 · 多轮交锋 · 总结表态
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-label="打开生成图画廊，查看与复用作参考图"
+                  onClick={() => {
+                    setRoundtableToolsOpen(false);
+                    setGalleryOpen(true);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm transition-colors hover:bg-[var(--surface-alt)]"
+                >
+                  生成图画廊
+                </button>
+                <div className="mx-2 mt-1.5 border-t border-[var(--border)] px-1 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
+                  流水线模板
+                </div>
+                {skills.filter((skill) => skill.kind === "pipeline" && skill.enabled)
+                  .length === 0 ? (
+                  <p className="px-3 py-1.5 text-[13px] text-[var(--dim)]">
+                    还没有模板：接力预览处可把当前句式存为模板，或去指挥台技能包添加。
+                  </p>
+                ) : (
+                  skills
+                    .filter((skill) => skill.kind === "pipeline" && skill.enabled)
+                    .map((skill) => (
+                      <button
+                        key={skill.id}
+                        type="button"
+                        role="menuitem"
+                        aria-label={`套用流水线模板 ${skill.name}，填回输入框`}
+                        onClick={() => {
+                          setRoundtableToolsOpen(false);
+                          usePipelineTemplate(skill);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition-colors hover:bg-[var(--surface-alt)]"
+                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate">{skill.name}</span>
+                          <span className="block truncate text-xs text-[var(--faint)]">
+                            {skill.pipelineTemplate.slice(0, 60)}
+                          </span>
+                        </span>
+                      </button>
+                    ))
+                )}
+                <div className="mx-2 mt-1.5 border-t border-[var(--border)] px-1 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
+                  技能（下一条消息加载）
+                </div>
+                {skills
+                  .filter((skill) => skill.kind === "skill" && skill.enabled)
+                  .map((skill) => (
+                    <button
+                      key={skill.id}
+                      type="button"
+                      role="menuitem"
+                      aria-label={`为下一条消息加载技能 ${skill.name}`}
+                      onClick={() => {
+                        setRoundtableToolsOpen(false);
+                        pickSkill(skill);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition-colors hover:bg-[var(--surface-alt)]"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate">{skill.name}</span>
+                        {skill.description && (
+                          <span className="block truncate text-xs text-[var(--faint)]">
+                            {skill.description}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            )}
+
             {mentionMatch && !mentionClosed && mentionCandidates.length > 0 && (
               <div
                 role="listbox"
@@ -11761,10 +12003,17 @@ return true;
                         : undefined
                     }
                   >
-                    <span className="truncate">
+                    <button
+                      type="button"
+                      aria-label={`撤回排队消息回输入框编辑：${queued.content}`}
+                      title="点一下撤回进输入框修改"
+                      disabled={cancelQueuedSend.isPending || queued.status === "sending"}
+                      onClick={() => recallQueuedSend(queued)}
+                      className="min-w-0 truncate text-left disabled:opacity-50"
+                    >
                       {queued.content}
                       {queued.status === "failed" ? "（发送失败）" : ""}
-                    </span>
+                    </button>
                     <button
                       type="button"
                       aria-label={`取消排队的消息：${queued.content}`}
@@ -11777,7 +12026,7 @@ return true;
                   </span>
                 ))}
                 <span className="text-xs text-[var(--faint)]">
-                  这轮回复齐了自动发出
+                  这轮回复齐了自动发出 · 点消息可撤回编辑
                 </span>
               </div>
             )}
@@ -12425,7 +12674,7 @@ return true;
                   if (
                     slashOpen &&
                     (event.key === "Enter" || event.key === "Tab") &&
-                    !event.nativeEvent.isComposing
+                    !event.nativeEvent.isComposing && event.keyCode !== 229
                   ) {
                     const command = slashCandidates[slashIndex];
                     if (command) {
@@ -12464,7 +12713,7 @@ return true;
                   if (
                     mentionOpen &&
                     (event.key === "Enter" || event.key === "Tab") &&
-                    !event.nativeEvent.isComposing
+                    !event.nativeEvent.isComposing && event.keyCode !== 229
                   ) {
                     const candidate = mentionCandidates[mentionIndex];
                     if (candidate) {
@@ -12476,7 +12725,7 @@ return true;
                   if (
                     event.key === "ArrowUp" &&
                     !draft &&
-                    !event.nativeEvent.isComposing
+                    !event.nativeEvent.isComposing && event.keyCode !== 229
                   ) {
                     const lastUser = [...messages]
                       .reverse()
@@ -12496,7 +12745,7 @@ return true;
                       return;
                     }
                   }
-                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                     if (window.matchMedia("(pointer: coarse)").matches) return;
                     event.preventDefault();
                     submit();
@@ -12505,7 +12754,7 @@ return true;
                 className="max-h-[160px] min-h-[44px] w-full resize-none bg-transparent px-2.5 py-2 text-base leading-relaxed outline-none placeholder:text-[var(--faint)]"
               />
 
-              <div className="flex items-center gap-1.5 px-1 pt-0.5">
+              <div className="flex items-center gap-1 px-1 pt-0.5 sm:gap-1.5">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -12523,7 +12772,7 @@ return true;
                   aria-label="添加附件：图片、PDF 或文本文件，单个上限 8MB"
                   disabled={uploading}
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] text-[var(--dim)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)] disabled:cursor-default disabled:opacity-50"
+                  className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] text-[var(--dim)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)] disabled:cursor-default disabled:opacity-50 sm:h-10 sm:w-10"
                 >
                   <PlusIcon size={17} />
                 </button>
@@ -12584,19 +12833,29 @@ return true;
                   onClick={() => {
                     if (displayedSessionId === null) return;
                     const next = !(activeSession?.toolsEnabled ?? false);
-                    sessionFlags.mutate({
-                      sessionId: displayedSessionId,
-                      toolsEnabled: next,
-                    });
-                    if (next && !state.data?.toolConfig.searchKeySaved) {
-                      setSendNotice(
-                        "联网/工具已开，但还没填搜索 Key：联网搜索暂不可用，去指挥台「联网搜索」填 Tavily/Brave Key；读网页与天气/汇率/计算等工具可用。",
-                      );
-                    } else if (next) {
-                      setSendNotice(
-                        "联网/工具已开：外部模型会自己决定搜什么、读什么，上限 6 步，轨迹在回复里可展开。",
-                      );
-                    }
+                    // 提示等服务端确认后再出：失败时只见报错，
+                    // 不会出现「已开」与报错同屏对不上。
+                    sessionFlags.mutate(
+                      {
+                        sessionId: displayedSessionId,
+                        toolsEnabled: next,
+                      },
+                      {
+                        onSuccess: () => {
+                          if (!next) {
+                            setSendNotice("联网/工具已关。");
+                          } else if (!state.data?.toolConfig.searchKeySaved) {
+                            setSendNotice(
+                              "联网/工具已开，但还没填搜索 Key：联网搜索暂不可用，去指挥台「联网搜索」填 Tavily/Brave Key；读网页与天气/汇率/计算等工具可用。",
+                            );
+                          } else {
+                            setSendNotice(
+                              "联网/工具已开：外部模型会自己决定搜什么、读什么，上限 6 步，轨迹在回复里可展开。",
+                            );
+                          }
+                        },
+                      },
+                    );
                   }}
                   className={
                     activeSession?.toolsEnabled
@@ -12606,6 +12865,20 @@ return true;
                 >
                   <GlobeIcon size={14} />
                   <span className="hidden min-[420px]:inline">联网</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="圆桌工具：自主讨论、流水线模板、技能、生成图画廊"
+                  aria-expanded={roundtableToolsOpen}
+                  title="圆桌工具"
+                  onClick={() => setRoundtableToolsOpen((open) => !open)}
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors sm:h-10 sm:w-10 ${
+                    roundtableToolsOpen
+                      ? "border-[var(--border-strong)] bg-[var(--surface-alt)] text-[var(--text)]"
+                      : "border-[var(--border)] text-[var(--dim)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  <BoltIcon size={16} />
                 </button>
                 <span className="min-w-0 flex-1" />
                 {state.data?.context && (

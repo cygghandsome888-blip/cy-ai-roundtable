@@ -4520,52 +4520,36 @@ async function deleteSessionOperations(
   sessionId: number,
 ): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const [chainRows, discussionRows, messageRows] = await Promise.all([
-    db
-      .select({ id: schema.chainRuns.id })
-      .from(schema.chainRuns)
-      .where(eq(schema.chainRuns.sessionId, sessionId)),
-    db
-      .select({ id: schema.discussionRuns.id })
-      .from(schema.discussionRuns)
-      .where(eq(schema.discussionRuns.sessionId, sessionId)),
-    db
-      .select({ id: schema.messages.id })
-      .from(schema.messages)
-      .where(eq(schema.messages.sessionId, sessionId)),
-  ]);
-  const chainIds = chainRows.map((row) => row.id);
-  const discussionIds = discussionRows.map((row) => row.id);
-  const messageIds = messageRows.map((row) => row.id);
+  // 子查询代替 id 数组拼 inArray：超长会话（几千条消息）不再
+  // 撞 SQLite 绑定参数上限，也不先把全部 id 拉进内存。
+  const chainIdQuery = db
+    .select({ id: schema.chainRuns.id })
+    .from(schema.chainRuns)
+    .where(eq(schema.chainRuns.sessionId, sessionId));
+  const discussionIdQuery = db
+    .select({ id: schema.discussionRuns.id })
+    .from(schema.discussionRuns)
+    .where(eq(schema.discussionRuns.sessionId, sessionId));
+  const messageIdQuery = db
+    .select({ id: schema.messages.id })
+    .from(schema.messages)
+    .where(eq(schema.messages.sessionId, sessionId));
   // 一批原子删除（batch = 单事务）：中途失败不留删一半的运营表；
-  // 子表用 inArray 一次删，不逐条 N+1。生图重生任务与幂等账本
-  // 按锚点消息一并清理，不留孤儿行。
-  const statements: BatchItem<"sqlite">[] = [];
-  if (chainIds.length > 0) {
-    statements.push(
-      db.delete(schema.chainSteps).where(inArray(schema.chainSteps.chainId, chainIds)),
-    );
-  }
-  if (discussionIds.length > 0) {
-    statements.push(
-      db
-        .delete(schema.discussionTurns)
-        .where(inArray(schema.discussionTurns.discussionId, discussionIds)),
-    );
-  }
-  if (messageIds.length > 0) {
-    statements.push(
-      db
-        .delete(schema.imageRegenJobs)
-        .where(inArray(schema.imageRegenJobs.messageId, messageIds)),
-      db
-        .delete(schema.imageGenerationClaims)
-        .where(
-          inArray(schema.imageGenerationClaims.anchorMessageId, messageIds),
-        ),
-    );
-  }
-  statements.push(
+  // 子表用 inArray(子查询) 一次删，不逐条 N+1。生图重生任务与
+  // 幂等账本按锚点消息一并清理，不留孤儿行。
+  const statements: BatchItem<"sqlite">[] = [
+    db.delete(schema.chainSteps).where(inArray(schema.chainSteps.chainId, chainIdQuery)),
+    db
+      .delete(schema.discussionTurns)
+      .where(inArray(schema.discussionTurns.discussionId, discussionIdQuery)),
+    db
+      .delete(schema.imageRegenJobs)
+      .where(inArray(schema.imageRegenJobs.messageId, messageIdQuery)),
+    db
+      .delete(schema.imageGenerationClaims)
+      .where(
+        inArray(schema.imageGenerationClaims.anchorMessageId, messageIdQuery),
+      ),
     db.delete(schema.chainRuns).where(eq(schema.chainRuns.sessionId, sessionId)),
     db
       .delete(schema.discussionRuns)
@@ -4586,7 +4570,7 @@ async function deleteSessionOperations(
     db
       .delete(schema.contextDispatchSnapshots)
       .where(eq(schema.contextDispatchSnapshots.sessionId, sessionId)),
-  );
+  ];
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
 }
@@ -9432,7 +9416,13 @@ async function paidImageCall(
         "同一次生图上次执行中断、结果未知，服务端可能已生成并计费；为防重复计费没有自动重调，请确认后台账单后手动点「重新生成」",
       );
     }
-    if (existing?.status === "succeeded" && existing.resultBlobKey) {
+    // succeeded，或 failed 但结果图已落 blob（付费生成后账本
+    // 更新恰好失败留下的）：都直接复用已付费的结果图，绝不
+    // 让它成孤儿 blob、更不重复付费重调。
+    if (
+      (existing?.status === "succeeded" || existing?.status === "failed") &&
+      existing.resultBlobKey
+    ) {
       let meta: { usage?: UsageInfo | null; sizeBytes?: number; storedAt?: string } = {};
       try {
         meta = JSON.parse(existing.resultUsage || "{}") as typeof meta;
@@ -9480,6 +9470,40 @@ async function paidImageCall(
       "同一次生图正在生成或结果待确认，为防重复计费没有再次调用生图 API；稍后刷新查看，仍没有图再手动点「重新生成」",
     );
   }
+  // 已付费结果的落账信息：blob 写好后若账本更新失败，catch
+  // 里据此重试落账/保留 blob 键，不留孤儿。
+  let storedResult: {
+    generated: GeneratedImage;
+    resultBlobKey: string | null;
+    first: GeneratedImage["images"][number] | undefined;
+    sizeBytes: number;
+  } | null = null;
+  const persistSucceeded = async () => {
+    if (!storedResult) return;
+    const { generated, resultBlobKey, first, sizeBytes } = storedResult;
+    await db
+      .update(schema.imageGenerationClaims)
+      .set({
+        status: "succeeded",
+        resultBlobKey,
+        resultFilename: first?.filename ?? "",
+        resultMimeType: first?.mimeType ?? "",
+        resultContent: generated.content,
+        resultUsage: JSON.stringify({
+          usage: generated.usage,
+          sizeBytes,
+          storedAt: new Date().toISOString(),
+        }),
+        error: "",
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(schema.imageGenerationClaims.claimKey, claimKey),
+          eq(schema.imageGenerationClaims.status, "claimed"),
+        ),
+      );
+  };
   try {
     const generated = await directImageCall(
       ctx,
@@ -9504,30 +9528,68 @@ async function paidImageCall(
         contentType: first.mimeType,
       });
     }
-    await db
-      .update(schema.imageGenerationClaims)
-      .set({
-        status: "succeeded",
-        resultBlobKey,
-        resultFilename: first?.filename ?? "",
-        resultMimeType: first?.mimeType ?? "",
-        resultContent: generated.content,
-        resultUsage: JSON.stringify({
-          usage: generated.usage,
-          sizeBytes,
-          storedAt: new Date().toISOString(),
-        }),
-        error: "",
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(schema.imageGenerationClaims.claimKey, claimKey),
-          eq(schema.imageGenerationClaims.status, "claimed"),
-        ),
-      );
+    storedResult = { generated, resultBlobKey, first, sizeBytes };
+    // 账本落账重试 3 次：图已付费生成、blob 已存，偶发 DB
+    // 抖动不该把成功打成 failed 留孤儿 blob。
+    let persistError: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await persistSucceeded();
+        persistError = null;
+        break;
+      } catch (error) {
+        persistError = error;
+      }
+    }
+    if (persistError) throw persistError;
     return { ...generated, reused: false };
   } catch (error) {
+    // 图已生成且 blob 已存、只是落账失败：再试落账，成了就
+    // 正常返回结果（不让已付费的图丢在孤儿 blob 里）。
+    if (storedResult?.resultBlobKey) {
+      try {
+        await persistSucceeded();
+        return { ...storedResult.generated, reused: false };
+      } catch (persistError) {
+        console.error(
+          "[roundtable] 生图结果落账重试仍失败，保留 blob 键待复用",
+          persistError,
+        );
+        // 落账仍失败：把 blob 键写进 failed 行，下次同键调用
+        // 走上面的复用路径把图读回，不重复付费。
+        await db
+          .update(schema.imageGenerationClaims)
+          .set({
+            status: "failed",
+            resultBlobKey: storedResult.resultBlobKey,
+            resultFilename: storedResult.first?.filename ?? "",
+            resultMimeType: storedResult.first?.mimeType ?? "",
+            resultContent: storedResult.generated.content,
+            resultUsage: JSON.stringify({
+              usage: storedResult.generated.usage,
+              sizeBytes: storedResult.sizeBytes,
+              storedAt: new Date().toISOString(),
+            }),
+            error: "图片已生成并保存，但账本落账失败；同键重试会直接复用这张图",
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.imageGenerationClaims.claimKey, claimKey),
+              eq(schema.imageGenerationClaims.status, "claimed"),
+            ),
+          )
+          .catch((updateError: unknown) => {
+            console.error(
+              "[roundtable] 生图 failed 行保留 blob 键失败",
+              updateError,
+            );
+          });
+        throw new DirectError(
+          "图片已经生成并保存，但账本记录没写上；再点一次「重新生成」会直接复用这张已付费的图，不会重复计费",
+        );
+      }
+    }
     const message = error instanceof Error ? error.message : "未知错误";
     // 明确未计费才释放 claim 允许同键重试：429 限流、4xx 拒绝
     // （参数/安全拒绝没出图）、请求根本没发出去的网络守卫拦截。
@@ -15042,6 +15104,7 @@ export const Actions = {
           id: z.number(),
           sessionId: z.number(),
           content: z.string(),
+          targetMemberIds: z.array(z.number()),
           status: z.enum(["pending", "sending", "failed"]),
           error: z.string().nullable(),
           createdAt: z.string(),
@@ -15744,6 +15807,7 @@ export const Actions = {
           id: row.id,
           sessionId: row.sessionId,
           content: row.content,
+          targetMemberIds: parseTargetIds(row.targetMemberIds),
           status: row.status as "pending" | "sending" | "failed",
           error: row.error,
           createdAt: row.createdAt.toISOString(),
@@ -18722,10 +18786,21 @@ export const Actions = {
       if (row.status === "sent" || row.status === "sending") {
         throw new Error("这条已经发出去了，不能取消");
       }
-      await db
+      // CAS：只取消仍 pending/failed 的行。检查与更新之间若后台
+      // 已认领发出（sending/sent），这里不覆盖，明确报已发出。
+      const cancelled = await db
         .update(schema.queuedSends)
         .set({ status: "cancelled", updatedAt: new Date() })
-        .where(eq(schema.queuedSends.id, args.id));
+        .where(
+          and(
+            eq(schema.queuedSends.id, args.id),
+            inArray(schema.queuedSends.status, ["pending", "failed"]),
+          ),
+        )
+        .returning({ id: schema.queuedSends.id });
+      if (cancelled.length === 0) {
+        throw new Error("这条已经发出去了，不能取消");
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
