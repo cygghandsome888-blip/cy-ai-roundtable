@@ -881,17 +881,20 @@ function MuseAvatarBase({
   size,
   showStatus,
   motion,
+  animated = false,
 }: {
   member: Member;
   size: number;
   showStatus: boolean;
   motion: AvatarMotion;
+  animated?: boolean;
 }) {
   const HUB_CONNECTED = useHubConnected();
   const tone = museTone(member);
   const status = statusOf(member, HUB_CONNECTED);
-  const motionClass =
-    motion === "thinking"
+  const motionClass = !animated
+    ? ""
+    : motion === "thinking"
       ? "muse-avatar muse-avatar-thinking"
       : motion === "active"
         ? "muse-avatar muse-avatar-active"
@@ -931,7 +934,7 @@ function MuseAvatarBase({
           style={imgStyle}
         />
         {/* 眨眼帧：同构图闭眼图，周期性短暂覆盖（theme.css） */}
-        {member.enabled && (
+        {member.enabled && animated && (
           <img
             src={musePlushBlink}
             alt={`${member.name} 头像（眨眼）`}
@@ -980,12 +983,14 @@ function AvatarBase({
   fallbackName,
   showStatus = true,
   motion = "idle",
+  animated,
 }: {
   member?: Member;
   size?: number;
   fallbackName?: string;
   showStatus?: boolean;
   motion?: AvatarMotion;
+  animated?: boolean;
 }) {
   const HUB_CONNECTED = useHubConnected();
   if (member && member.providerType === "muse") {
@@ -995,6 +1000,7 @@ function AvatarBase({
         size={size}
         showStatus={showStatus}
         motion={motion}
+        animated={animated ?? (motion !== "idle" || size >= 56)}
       />
     );
   }
@@ -2344,7 +2350,7 @@ function SidebarContent({
                   onClick={() => onDirectMember(member)}
                   className={`rounded-full px-2 py-1 text-xs font-medium transition-all ${
                     directUnread
-                      ? "shrink-0 bg-[var(--accent)] text-white"
+                      ? "shrink-0 bg-[var(--accent)] text-[var(--on-accent)]"
                       : touch
                         ? "shrink-0 text-[var(--dim)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
                         : // 桌面悬停覆盖显示、不占布局宽度，成员名不被截断
@@ -2434,12 +2440,42 @@ function SheetShell({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const sheetIdRef = useRef(Symbol("sheet"));
   useEffect(() => {
+    const host = globalThis as typeof globalThis & {
+      __roundtableSheetStack?: symbol[];
+    };
+    const stack = (host.__roundtableSheetStack ??= []);
+    const id = sheetIdRef.current;
+    stack.push(id);
+    const previousFocus =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const frame = window.requestAnimationFrame(() => {
+      const panel = panelRef.current;
+      if (panel && !panel.contains(document.activeElement)) {
+        panel.focus({ preventScroll: true });
+      }
+    });
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key !== "Escape") return;
+      if (stack[stack.length - 1] !== id) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", onKey);
+      const index = stack.indexOf(id);
+      if (index >= 0) stack.splice(index, 1);
+      if (previousFocus?.isConnected) {
+        previousFocus.focus({ preventScroll: true });
+      }
+    };
   }, [onClose]);
   return (
     <div
@@ -2454,7 +2490,30 @@ function SheetShell({
         className="absolute inset-0 h-full w-full cursor-default hover:bg-transparent hover:bg-none active:bg-transparent active:bg-none"
         onClick={onClose}
       />
-      <div className="panel-in relative max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 pb-safe shadow-[var(--shadow-pop)] sm:rounded-[24px] sm:pb-6">
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        onKeyDown={(event) => {
+          if (event.key !== "Tab") return;
+          const focusable = Array.from(
+            event.currentTarget.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((node) => node.offsetParent !== null);
+          if (focusable.length === 0) return;
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          if (!first || !last) return;
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        }}
+        className="panel-in relative max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 pb-safe shadow-[var(--shadow-pop)] outline-none sm:rounded-[24px] sm:pb-6"
+      >
         {children}
       </div>
     </div>
@@ -3307,7 +3366,7 @@ function MemberSheet({
                   type="button"
                   disabled={remove.isPending}
                   onClick={() => remove.mutate()}
-                  className="flex-1 rounded-full bg-[var(--danger)] py-2.5 text-sm font-medium text-white disabled:opacity-60"
+                  className="flex-1 rounded-full bg-[var(--danger)] py-2.5 text-sm font-medium text-[var(--bg)] disabled:opacity-60"
                 >
                   {remove.isPending ? "删除中…" : "确定删除"}
                 </button>
@@ -4315,7 +4374,7 @@ function RightPanel({
                 {label}
                 {key === "approvals" && pending.length > 0 && (
                   <span
-                    className={`flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[11px] font-semibold text-white ${
+                    className={`flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[11px] font-semibold text-[var(--on-accent)] ${
                       newApprovalIds.length > 0 ? "badge-attention" : ""
                     }`}
                     aria-hidden="true"
@@ -4548,7 +4607,7 @@ function RightPanel({
                           </span>
                         </span>
                         {newApprovalIds.includes(approval.id) && (
-                          <span className="shrink-0 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-semibold text-white">
+                          <span className="shrink-0 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-semibold text-[var(--on-accent)]">
                             新
                           </span>
                         )}
@@ -5822,6 +5881,171 @@ function SearchKeyCard({
   );
 }
 
+function DbHealthCard() {
+  const [retentionDays, setRetentionDays] = useState("90");
+  const [rebuildFts, setRebuildFts] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const health = useQuery({
+    queryKey: ["db-health"],
+    queryFn: () => api.getDbHealth({}),
+    enabled: false,
+  });
+  const maintenance = useMutation({
+    mutationFn: (dryRun: boolean) =>
+      api.runDbMaintenance({
+        retentionDays: Math.min(
+          3650,
+          Math.max(7, Math.round(Number(retentionDays) || 90)),
+        ),
+        dryRun,
+        rebuildFts,
+      }),
+    onSuccess: (result) => {
+      setError("");
+      setConfirming(false);
+      const total = result.deleted.reduce((sum, row) => sum + row.rows, 0);
+      setNotice(
+        result.dryRun
+          ? `预览：将清理 ${total} 行终态运营记录（${result.deleted.filter((row) => row.rows > 0).map((row) => `${row.name} ${row.rows}`).join("、") || "无"}）。消息与会话不删。`
+          : `清理完成：删除 ${total} 行${result.ftsRebuilt ? "，FTS 已重建" : ""}。`,
+      );
+      if (!result.dryRun) void health.refetch();
+    },
+    onError: (err) =>
+      setError(humanizeError(err, "维护没跑完，请再试一次")),
+  });
+  const exportAll = useMutation({
+    mutationFn: () => api.exportAllData({}),
+    onSuccess: (result) => {
+      setError("");
+      downloadText(result.filename, result.content, result.mimeType);
+      setNotice("全量备份已导出（不含 Key 与密文，附件只含清单）。");
+    },
+    onError: (err) => setError(humanizeError(err, "备份导出失败")),
+  });
+  return (
+    <section
+      aria-label="数据库健康与维护"
+      className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] px-5 py-4"
+    >
+      <h3 className="text-[15px] font-semibold">数据库健康与维护</h3>
+      <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">
+        只读查看各表行数与孤儿附件；清理只删超过保留天数的终态运营记录、超期废稿与旧图，消息与会话本身不删。先预览，确认后才真删。
+      </p>
+      <div className="mt-3 flex flex-wrap items-end gap-2">
+        <button
+          type="button"
+          aria-label="查看数据库健康报告"
+          disabled={health.isFetching}
+          onClick={() => void health.refetch()}
+          className="rounded-full border border-[var(--border)] px-4 py-2 text-sm font-medium transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
+        >
+          {health.isFetching ? "读取中…" : "查看健康报告"}
+        </button>
+        <div>
+          <label htmlFor="db-retention-days" className="mb-1 block text-xs text-[var(--dim)]">
+            保留天数
+          </label>
+          <input
+            id="db-retention-days"
+            {...FIELDS.runDbMaintenance.retentionDays}
+            aria-label="维护清理保留天数"
+            value={retentionDays}
+            onChange={(event) => setRetentionDays(event.target.value)}
+            className={`${inputClass} w-24`}
+          />
+        </div>
+        <label className="flex items-center gap-2 pb-2 text-sm text-[var(--dim)]">
+          <input
+            type="checkbox"
+            aria-label="清理时重建全文搜索索引"
+            checked={rebuildFts}
+            onChange={(event) => setRebuildFts(event.target.checked)}
+          />
+          重建搜索索引
+        </label>
+        <button
+          type="button"
+          aria-label="预览数据库清理，不删除"
+          disabled={maintenance.isPending}
+          onClick={() => maintenance.mutate(true)}
+          className="rounded-full border border-[var(--border)] px-4 py-2 text-sm font-medium transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
+        >
+          预览清理
+        </button>
+        {confirming ? (
+          <>
+            <button
+              type="button"
+              aria-label="确认执行数据库清理"
+              disabled={maintenance.isPending}
+              onClick={() => maintenance.mutate(false)}
+              className="rounded-full bg-[var(--danger)] px-4 py-2 text-sm font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-50"
+            >
+              {maintenance.isPending ? "清理中…" : "确认清理"}
+            </button>
+            <button
+              type="button"
+              aria-label="取消数据库清理"
+              disabled={maintenance.isPending}
+              onClick={() => setConfirming(false)}
+              className="rounded-full px-3 py-2 text-sm font-medium text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
+            >
+              取消
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            aria-label="执行数据库清理，需要再次确认"
+            disabled={maintenance.isPending}
+            onClick={() => setConfirming(true)}
+            className="rounded-full px-3 py-2 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
+          >
+            执行清理…
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label="导出全量备份 JSON，不含密钥"
+          disabled={exportAll.isPending}
+          onClick={() => exportAll.mutate()}
+          className="rounded-full border border-[var(--border)] px-4 py-2 text-sm font-medium transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
+        >
+          {exportAll.isPending ? "导出中…" : "全量备份导出"}
+        </button>
+      </div>
+      {health.isError && (
+        <p role="alert" className="mt-3 text-sm text-[var(--danger)]">
+          健康报告没读出来。
+          <button
+            type="button"
+            aria-label="重试读取数据库健康报告"
+            onClick={() => void health.refetch()}
+            className="ml-2 font-medium underline"
+          >
+            重试
+          </button>
+        </p>
+      )}
+      {health.data && (
+        <div className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+          <p>
+            附件引用约 {formatBytes(health.data.attachmentBytes)} · 废稿附件 {health.data.orphanDraftAttachments} · 被替换旧图 {health.data.supersededAttachments} · 孤儿生图账本 {health.data.orphanClaims} · 全文索引 {health.data.ftsRows === null ? "不可用" : `${health.data.ftsRows} 行`}
+          </p>
+          <p className="mt-1 text-xs">
+            {health.data.tables.map((table) => `${table.name} ${table.rows}`).join(" · ")}
+          </p>
+        </div>
+      )}
+      {notice && <p role="status" className="mt-3 text-sm text-[var(--online)]">{notice}</p>}
+      {error && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{error}</p>}
+    </section>
+  );
+}
+
 function ConsoleView({
   members,
   approvals,
@@ -5899,6 +6123,10 @@ function ConsoleView({
 
         <div className="mt-4">
           <SkillsCard skills={skills} onUsePipeline={onUsePipeline} />
+        </div>
+
+        <div className="mt-4">
+          <DbHealthCard />
         </div>
 
         <section aria-label="军团成员" className="mt-8">
@@ -6002,7 +6230,7 @@ function AttachmentCard({
           type="button"
           aria-label={`移除附件 ${attachment.filename}`}
           onClick={onRemove}
-          className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--text)] text-[var(--bg)] shadow-sm"
+          className="absolute -top-1.5 -right-1.5 flex h-6 w-6 min-h-0 items-center justify-center rounded-full bg-[var(--text)] text-[var(--bg)] shadow-sm"
         >
           <CloseIcon />
         </button>
@@ -6061,23 +6289,31 @@ function ContextRing({
   onOpen,
 }: {
   context: ContextInfo;
-  route: "hub" | "api";
+  route: "hub" | "api" | "image";
   onOpen: () => void;
 }) {
   const budget = contextEffectiveCompact(context);
   const usedTokens = contextUsedTokens(context);
-  const ratio = Math.min(1, budget > 0 ? usedTokens / budget : 0);
+  const ratio =
+    route === "image"
+      ? 0
+      : Math.min(1, budget > 0 ? usedTokens / budget : 0);
   // Hub 裁剪风险：已达单条预算量级，发给 Muse 时早期原文会被
   // 裁剪。与压缩线无关，只影响颜色与提示，不影响弧长。
   const hubTrimRisk =
     route === "hub" && usedTokens >= HUB_RING_BUDGET_TOKENS;
   const color =
-    context.level === "compact"
+    route === "image"
+      ? "var(--faint)"
+      : context.level === "compact"
       ? "var(--danger)"
       : context.level === "warn" || hubTrimRisk
         ? "var(--warn)"
         : "var(--online)";
-  const routeNote = `圆环满格为有效压缩线 ${formatTokens(budget)} token（提醒 ${formatTokens(context.warnTokens)} / 压缩 ${formatTokens(context.compactTokens)}${context.minWindowTokens ? `，${context.minWindowLabel}` : ""}），与上下文面板同一标定${context.calibrationSamples > 0 ? `，估算已用真实用量校准（${context.calibrationSamples} 个样本）` : ""}。${
+  const routeNote =
+    route === "image"
+      ? "当前只选生图座位：生图只带画面描述与参考图，不带会话历史，圆环不显示文本上下文用量。点击仍可管理上下文。"
+      : `圆环满格为有效压缩线 ${formatTokens(budget)} token（提醒 ${formatTokens(context.warnTokens)} / 压缩 ${formatTokens(context.compactTokens)}${context.minWindowTokens ? `，${context.minWindowLabel}` : ""}），与上下文面板同一标定${context.calibrationSamples > 0 ? `，估算已用真实用量校准（${context.calibrationSamples} 个样本）` : ""}。${
     route === "hub"
       ? hubTrimRisk
         ? "当前走 Hub 路线：用量已达单条约 10k 字预算量级，发给 Muse 时早期原文会被裁剪（摘要与最近原文保留）。"
@@ -6089,7 +6325,11 @@ function ContextRing({
   return (
     <button
       type="button"
-      aria-label={`打开上下文管理，估算用量 ${usedTokens} token，占有效压缩线 ${Math.round(ratio * 100)}%。${routeNote}${context.needsCompaction ? "，建议压缩" : ""}${context.summaryStatus === "pending" ? "，摘要生成中" : ""}`}
+      aria-label={
+        route === "image"
+          ? `打开上下文管理。${routeNote}`
+          : `打开上下文管理，估算用量 ${usedTokens} token，占有效压缩线 ${Math.round(ratio * 100)}%。${routeNote}${context.needsCompaction ? "，建议压缩" : ""}${context.summaryStatus === "pending" ? "，摘要生成中" : ""}`
+      }
       title={routeNote}
       onClick={onOpen}
       className="relative flex shrink-0 items-center gap-1.5 rounded-full py-2 pr-2.5 pl-1.5 text-xs text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
@@ -6109,9 +6349,9 @@ function ContextRing({
         />
       </svg>
       <span className="hidden min-[420px]:inline">
-        ~{formatTokens(usedTokens)}
+        {route === "image" ? "生图" : `~${formatTokens(usedTokens)}`}
       </span>
-      {context.needsCompaction && context.summaryStatus !== "pending" ? (
+      {route !== "image" && context.needsCompaction && context.summaryStatus !== "pending" ? (
         <span className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-[var(--danger)]" aria-hidden="true" />
       ) : hubTrimRisk ? (
         <span className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-[var(--warn)]" aria-hidden="true" />
@@ -6504,6 +6744,8 @@ function ContextSheet({
       context.pinnedContext,
       context.globalContext,
       context.recallMessageIds.join(","),
+      context.assemblyMode,
+      context.summaryVersion,
     ],
     queryFn: () =>
       api.getContextPreview({
@@ -6592,6 +6834,7 @@ function ContextSheet({
     mutationFn: (versionId: number) =>
       api.rollbackSummaryVersion({ sessionId: context.sessionId, versionId }),
     onSuccess: (result) => {
+      setSummaryDraft(result.context.contextSummary);
       setError("");
       setNotice(`已回滚摘要（现为 v${result.version}），下一次发送按回滚后的摘要组装。`);
       void invalidate();
@@ -6630,6 +6873,22 @@ function ContextSheet({
     },
     onError: (err) =>
       setError(humanizeError(err, "没清空，请再试一次")),
+  });
+
+  const removeRecall = useMutation({
+    mutationFn: (messageId: number) =>
+      api.setRecallMessages({
+        sessionId: context.sessionId,
+        messageIds: [messageId],
+        mode: "remove",
+      }),
+    onSuccess: () => {
+      setNotice("已移除一条待回读原文。");
+      void invalidate();
+      void preview.refetch();
+    },
+    onError: (err) =>
+      setError(humanizeError(err, "没移除掉，请再试一次")),
   });
 
   const effectiveCompact = contextEffectiveCompact(context);
@@ -6687,6 +6946,9 @@ function ContextSheet({
             <span className="text-sm text-[var(--dim)]">
               原文 {context.assembledMessageCount} 条 ~
               {formatTokens(context.assembledOriginalTokens)}
+              {context.assembledIdentityTokens > 0
+                ? ` + 身份文档 ~${formatTokens(context.assembledIdentityTokens)}`
+                : ""}
               {context.summaryEstimatedTokens > 0
                 ? ` + 摘要 ~${formatTokens(context.summaryEstimatedTokens)}`
                 : ""}
@@ -6881,8 +7143,24 @@ function ContextSheet({
         </div>
         {context.recallMessageIds.length > 0 && (
           <p className="mt-3 flex flex-wrap items-center gap-2 text-sm text-[var(--dim)]">
-            待回读原文：{context.recallMessageIds.map((id) => `#${id}`).join("、")}
-            （下一次发送自动补进上下文）
+            待回读原文（下一次发送自动补进上下文）：
+            {context.recallMessageIds.map((id) => (
+              <span
+                key={id}
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-alt)] py-0.5 pr-1 pl-2.5 text-xs font-medium text-[var(--text)]"
+              >
+                #{id}
+                <button
+                  type="button"
+                  aria-label={`移除待回读原文 #${id}`}
+                  disabled={removeRecall.isPending}
+                  onClick={() => removeRecall.mutate(id)}
+                  className="flex h-5 w-5 min-h-0 items-center justify-center rounded-full text-[var(--dim)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-50"
+                >
+                  <CloseIcon />
+                </button>
+              </span>
+            ))}
             <button
               type="button"
               aria-label="清空待回读原文"
@@ -7360,6 +7638,8 @@ export function App() {
     volatileAcceptRef.current = view === "console" || approvalDrawerOpen;
   }, [view, approvalDrawerOpen]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const displayedSessionIdRef = useRef<number | null>(null);
+  const pendingJumpRef = useRef<{ sessionId: number; messageId: number } | null>(null);
   // 每会话滚动位置记忆：切走再切回恢复到离开处；在底部则保持贴底
   // 跟新消息，不在底部时新回复只计数、显示「回到底部」小按钮。
   const scrollPositionsRef = useRef<
@@ -7495,6 +7775,23 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 打字扣住的状态在 typingUntil 到期后补刷，不等下一轮 20 秒轮询。
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const interaction = interactionRef.current;
+      if (
+        heldStateRef.current &&
+        !interaction.panelOpen &&
+        !interaction.selecting &&
+        Date.now() >= interaction.typingUntil
+      ) {
+        applyHeldState();
+      }
+    }, 400);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const HUB_CONNECTED = state.data?.hub.configured ?? false;
   const members = useMemo(() => state.data?.members ?? [], [state.data]);
   const approvals = useMemo(() => state.data?.approvals ?? [], [state.data]);
@@ -7507,11 +7804,33 @@ export function App() {
       sessionId !== undefined ? (olderMessages[sessionId] ?? []) : [];
     if (older.length === 0) return recentMessages;
     const seen = new Set(recentMessages.map((message) => message.id));
+    const firstRecentId = recentMessages[0]?.id;
     return [
-      ...older.filter((message) => !seen.has(message.id)),
+      ...older.filter(
+        (message) =>
+          !seen.has(message.id) &&
+          (firstRecentId === undefined || message.id < firstRecentId),
+      ),
       ...recentMessages,
     ].sort((a, b) => a.id - b.id);
   }, [olderMessages, recentMessages, state.data?.activeSessionId]);
+  const messageById = useMemo(
+    () => new Map(messages.map((message) => [message.id, message])),
+    [messages],
+  );
+  const messageIndexById = useMemo(
+    () => new Map(messages.map((message, index) => [message.id, index])),
+    [messages],
+  );
+  const latestMemberMessageId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message?.senderType === "member" && !message.superseded) {
+        return message.id;
+      }
+    }
+    return null;
+  }, [messages]);
   // 每条问题的成员回复数预计算一次，避免消息列表 map 里逐条
   // messages.filter 的 O(N²)。
   const replyCountByQuestion = useMemo(() => {
@@ -7529,6 +7848,7 @@ export function App() {
   }, [messages]);
   const sessions = useMemo(() => state.data?.sessions ?? [], [state.data]);
   const displayedSessionId = state.data?.activeSessionId ?? activeSessionId;
+  displayedSessionIdRef.current = displayedSessionId;
   const selectedIds =
     displayedSessionId !== null
       ? (selectedBySession[displayedSessionId] ?? [])
@@ -7600,10 +7920,13 @@ export function App() {
     pendingAttachmentsRef.current = pendingAttachments;
   }, [pendingAttachments]);
   useEffect(() => {
-    const node = textareaRef.current;
-    if (!node) return;
-    node.style.height = "auto";
-    node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
+    const frame = window.requestAnimationFrame(() => {
+      const node = textareaRef.current;
+      if (!node) return;
+      node.style.height = "auto";
+      node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [draft, displayedSessionId]);
   const setDraft = (value: string | ((prev: string) => string)) => {
     if (displayedSessionId === null) return;
@@ -7953,7 +8276,13 @@ export function App() {
         ? effectiveMembers.map((member) => seatShortName(member)).join(" + ")
         : `${effectiveMembers.length} 位成员`;
 
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: ["roundtable"] });
+  const invalidate = () =>
+    displayedSessionId !== null
+      ? queryClient.invalidateQueries({
+          queryKey: ["roundtable", displayedSessionId],
+          exact: true,
+        })
+      : queryClient.invalidateQueries({ queryKey: ["roundtable"] });
   // 服务端排队发送：本会话的排队条目与入队/取消。
   const queuedSends = state.data?.queuedSends ?? [];
   const sessionQueuedSends =
@@ -7997,16 +8326,29 @@ export function App() {
   // 排队内容放前面拼接不覆盖；回复者勾选一并恢复。
   const recallQueuedSend = (queued: (typeof sessionQueuedSends)[number]) => {
     if (cancelQueuedSend.isPending) return;
+    const sessionId = queued.sessionId;
     cancelQueuedSend.mutate(queued.id, {
       onSuccess: () => {
-        setDraft((prev) =>
-          prev.trim() ? `${queued.content}\n${prev}` : queued.content,
-        );
-        if (queued.targetMemberIds.length > 0) {
-          setSelectedIds(queued.targetMemberIds);
+        const validTargetIds = queued.targetMemberIds.filter((id) => {
+          const member = memberById.get(id);
+          return Boolean(member?.enabled);
+        });
+        setDrafts((prev) => {
+          const current = prev[sessionId] ?? "";
+          return {
+            ...prev,
+            [sessionId]: current.trim()
+              ? `${queued.content}\n${current}`
+              : queued.content,
+          };
+        });
+        if (validTargetIds.length > 0) {
+          setSelectedForSession(sessionId, validTargetIds);
         }
-        setSendNotice("已撤回排队消息到输入框，改好再发送。");
-        window.setTimeout(() => textareaRef.current?.focus(), 0);
+        if (displayedSessionIdRef.current === sessionId) {
+          setSendNotice("已撤回排队消息到输入框，改好再发送。");
+          window.setTimeout(() => textareaRef.current?.focus(), 0);
+        }
       },
     });
   };
@@ -8358,11 +8700,14 @@ export function App() {
     (state.data?.totalPendingHostCount ?? 0) +
     (state.data?.pendingImageRegenCount ?? 0);
   const syncInFlight = useRef(false);
+  const lastHubSyncAtRef = useRef(0);
   useEffect(() => {
     if (!hubConfigured) return;
     let cancelled = false;
     const runSync = async (consoleSync: boolean) => {
       if (syncInFlight.current) return;
+      if (Date.now() - lastHubSyncAtRef.current < 1200) return;
+      lastHubSyncAtRef.current = Date.now();
       syncInFlight.current = true;
       try {
         const result = await api.syncHub({ console: consoleSync });
@@ -8370,7 +8715,10 @@ export function App() {
         // 要新鲜）时才刷新整份状态；空闲后台 tick 拉到的额度/审批
         // 由下一轮 getState 轮询带进来，不额外打断会话页。
         if (!cancelled && (result.repliesLanded > 0 || consoleSync)) {
-          void queryClient.invalidateQueries({ queryKey: ["roundtable"] });
+          void queryClient.invalidateQueries({
+            queryKey: ["roundtable", displayedSessionIdRef.current],
+            exact: true,
+          });
         }
       } catch {
         // syncHub reports Hub errors in-band; a transport failure just
@@ -8404,12 +8752,15 @@ export function App() {
     (queued) => queued.status === "pending",
   ).length;
   const directSyncRef = useRef({ running: false, rerun: false });
+  const lastDirectSyncAtRef = useRef(0);
   useEffect(() => {
     if (pendingTotal === 0 && queuedPendingCount === 0) return;
     let cancelled = false;
     // 合并并发触发：已有 syncDirect 在跑时只记一次待重跑，
     // 不叠多条长请求；服务端 lease 仍是防重底线。
     const runDirect = async () => {
+      if (Date.now() - lastDirectSyncAtRef.current < 1200) return;
+      lastDirectSyncAtRef.current = Date.now();
       if (directSyncRef.current.running) {
         directSyncRef.current.rerun = true;
         return;
@@ -8425,7 +8776,10 @@ export function App() {
             !cancelled &&
             (result.executed > 0 || result.queuedSent > 0)
           ) {
-            void queryClient.invalidateQueries({ queryKey: ["roundtable"] });
+            void queryClient.invalidateQueries({
+              queryKey: ["roundtable", displayedSessionIdRef.current],
+              exact: true,
+            });
           }
         } while (directSyncRef.current.rerun && !cancelled);
       } catch {
@@ -8454,6 +8808,43 @@ export function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [approvalDrawerOpen]);
+
+  // Escape 分层关闭：一次只关最上层浮层，不连关下面的 Sheet。
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const closeTop = (): boolean => {
+        if (openAttachment) return setOpenAttachment(null), true;
+        if (contextOpen) return setContextOpen(false), true;
+        if (previewMessageId !== null) return setPreviewMessageId(null), true;
+        if (drawerOpen) return setDrawerOpen(false), true;
+        if (chatMenuOpen) return setChatMenuOpen(false), true;
+        if (openActionMenuId !== null) return setOpenActionMenuId(null), true;
+        if (roundtableToolsOpen) return setRoundtableToolsOpen(false), true;
+        if (responderOpen) return setResponderOpen(false), true;
+        return false;
+      };
+      if (closeTop()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [
+    openAttachment,
+    contextOpen,
+    previewMessageId,
+    drawerOpen,
+    chatMenuOpen,
+    openActionMenuId,
+    roundtableToolsOpen,
+    responderOpen,
+  ]);
+  // 切会话收起圆桌工具浮层，避免它悬在新会话输入框上方。
+  useEffect(() => {
+    setRoundtableToolsOpen(false);
+  }, [displayedSessionId]);
 
   // direct 会话默认只叫该成员；但用户在本会话保存过的回复者选择
   // （draftTargetIds）优先，恢复逻辑在草稿 effect 里，这里不覆盖。
@@ -8517,6 +8908,10 @@ export function App() {
   };
   // 切会话恢复位置（数据真正切到该会话后执行一次）。
   useEffect(() => {
+    if (view !== "chat") {
+      restoredScrollForRef.current = null;
+      return;
+    }
     if (displayedSessionId === null) return;
     if (state.data?.activeSessionId !== displayedSessionId) return;
     if (restoredScrollForRef.current === displayedSessionId) return;
@@ -8548,7 +8943,7 @@ export function App() {
     });
     return () => window.cancelAnimationFrame(frame);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayedSessionId, state.data?.activeSessionId]);
+  }, [displayedSessionId, state.data?.activeSessionId, view]);
   // 新消息到达：贴底自动跟随；不在底部则累计新回复数。
   useEffect(() => {
     if (displayedSessionId === null) return;
@@ -9255,6 +9650,7 @@ const page = await api.getState({
 sessionId,
 beforeMessageId: oldest.id,
 });
+if (displayedSessionIdRef.current !== sessionId) return;
 setOlderMessages((prev) => {
 const existing = prev[sessionId]?? [];
 const seen = new Set(existing.map((row) => row.id));
@@ -9267,6 +9663,7 @@ return {
 };
 });
 window.requestAnimationFrame(() => {
+if (displayedSessionIdRef.current !== sessionId) return;
 const node = scrollRef.current;
 if (node) node.scrollTop = topBefore + (node.scrollHeight - heightBefore);
 });
@@ -9323,23 +9720,39 @@ setSelectedIds([activeSession.directMemberId]);
 }
 // eslint-disable-next-line react-hooks/exhaustive-deps
 }, [displayedSessionId, activeSession?.id]);
+const pendingDraftSaveRef = useRef<{
+sessionId: number;
+draftText: string;
+targetMemberIds: number[];
+} | null>(null);
+const flushDraftSave = () => {
+const pending = pendingDraftSaveRef.current;
+if (!pending) return;
+pendingDraftSaveRef.current = null;
+void api.saveDraft(pending).catch((error: unknown) => {
+console.error("[roundtable] 草稿保存失败", error);
+});
+};
 useEffect(() => {
 if (displayedSessionId === null) return;
 if (!restoredDraftSessionsRef.current.has(displayedSessionId)) return;
 const sessionId = displayedSessionId;
-const timer = window.setTimeout(() => {
-void api
-.saveDraft({
+pendingDraftSaveRef.current = {
 sessionId,
 draftText: drafts[sessionId]?? "",
 targetMemberIds: selectedIds,
-})
-.catch((error: unknown) => {
-console.error("[roundtable] 草稿保存失败", error);
-});
-}, 800);
+};
+const timer = window.setTimeout(flushDraftSave, 800);
 return () => window.clearTimeout(timer);
-}, [draft, drafts, selectedIds, displayedSessionId]);
+// eslint-disable-next-line react-hooks/exhaustive-deps
+}, [draft, selectedIds.join(","), displayedSessionId]);
+// 切会话/卸载前把上一会话最后 800ms 草稿立即落库，不靠防抖尾巴。
+useEffect(() => {
+const pending = pendingDraftSaveRef.current;
+if (pending && pending.sessionId !== displayedSessionId) flushDraftSave();
+// eslint-disable-next-line react-hooks/exhaustive-deps
+}, [displayedSessionId]);
+useEffect(() => flushDraftSave, []);
 
 // 旧版本地排队一次性迁到服务端（之后排队全走服务端，回复齐了
 // 后台自动发出，不再靠前端 effect）。
@@ -9692,17 +10105,27 @@ return true;
       excerpt,
     });
   };
-  const jumpToMessage = async (messageId: number) => {
+  const jumpToMessage = async (
+    messageId: number,
+    targetSessionId?: number,
+  ) => {
+    const sessionId = targetSessionId ?? displayedSessionId;
+    if (sessionId !== null && sessionId !== displayedSessionId) {
+      pendingJumpRef.current = { sessionId, messageId };
+      const session = sessions.find((entry) => entry.id === sessionId);
+      if (session) selectSession(session);
+      else setActiveSessionId(sessionId);
+      return;
+    }
     let node = document.getElementById(`msg-${messageId}`);
     // 目标不在最近一页时逐页往前加载（最多 5 页），不再点不开。
     let beforeId = messages[0]?.id;
     for (
       let page = 0;
-      !node && page < 5 && displayedSessionId !== null && beforeId;
+      !node && page < 5 && sessionId !== null && beforeId;
       page += 1
     ) {
       if (beforeId <= messageId) break;
-      const sessionId = displayedSessionId;
       const result = await api
         .getState({ sessionId, beforeMessageId: beforeId })
         .catch(() => null);
@@ -9734,6 +10157,19 @@ return true;
       2200,
     );
   };
+
+  useEffect(() => {
+    const pending = pendingJumpRef.current;
+    if (!pending) return;
+    if (displayedSessionId !== pending.sessionId) return;
+    if (state.data?.activeSessionId !== pending.sessionId) return;
+    pendingJumpRef.current = null;
+    const frame = window.requestAnimationFrame(() => {
+      void jumpToMessage(pending.messageId, pending.sessionId);
+    });
+    return () => window.cancelAnimationFrame(frame);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [displayedSessionId, state.data?.activeSessionId, messages.length]);
 
   // 选中消息中的一段文字时，在选区上方出现浮动「引用」按钮。
   useEffect(() => {
@@ -9966,7 +10402,7 @@ return true;
         window.addEventListener("pointerup", onUp);
         window.addEventListener("pointercancel", onUp);
       }}
-      className="group relative z-20 hidden w-1.5 shrink-0 cursor-col-resize touch-none outline-none lg:block"
+      className={`group relative z-20 hidden w-1.5 shrink-0 cursor-col-resize touch-none outline-none ${side === "right" ? "xl:block" : "lg:block"}`}
     >
       <span
         aria-hidden="true"
@@ -10014,16 +10450,26 @@ return true;
           </button>
         )}
         {leftCollapsed && view === "chat" && activeSession && (
-          <button
-            type="button"
-            aria-label={`当前会话 ${currentSessionTitle}（${currentSessionBadges.join("、")}），点击重命名`}
-            title="点击重命名当前会话"
-            onClick={() => openRenameSession(activeSession)}
-            className="absolute top-2 left-14 z-30 hidden h-10 max-w-[46vw] items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg)]/80 px-3 text-sm font-medium backdrop-blur transition-colors hover:bg-[var(--surface-alt)] lg:flex"
-          >
-            <span className="truncate">{currentSessionTitle}</span>
-            {sessionTitleBadges}
-          </button>
+          directMember ? (
+            <div
+              aria-label={`当前会话 ${currentSessionTitle}（${currentSessionBadges.join("、")}）`}
+              className="absolute top-2 left-14 z-30 hidden h-10 max-w-[46vw] items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg)]/80 px-3 text-sm font-medium backdrop-blur lg:flex"
+            >
+              <span className="truncate">{currentSessionTitle}</span>
+              {sessionTitleBadges}
+            </div>
+          ) : (
+            <button
+              type="button"
+              aria-label={`当前会话 ${currentSessionTitle}（${currentSessionBadges.join("、")}），点击重命名`}
+              title="点击重命名当前会话"
+              onClick={() => openRenameSession(activeSession)}
+              className="absolute top-2 left-14 z-30 hidden h-10 max-w-[46vw] items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg)]/80 px-3 text-sm font-medium backdrop-blur transition-colors hover:bg-[var(--surface-alt)] lg:flex"
+            >
+              <span className="truncate">{currentSessionTitle}</span>
+              {sessionTitleBadges}
+            </button>
+          )
         )}
         {rightCollapsed && (
           <button
@@ -10036,7 +10482,7 @@ return true;
             <PanelRightIcon />
             {pendingApprovalCount > 0 && (
               <span
-                className={`absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white ${
+                className={`absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-[var(--on-accent)] ${
                   newApprovalIds.length > 0 ? "badge-attention" : ""
                 }`}
               >
@@ -10080,10 +10526,10 @@ return true;
               {view === "chat" &&
                 currentSessionBadges
                   .filter((badge) => badge !== "圆桌群聊")
-                  .map((badge) => (
+                  .map((badge, badgeIndex) => (
                     <span
                       key={badge}
-                      className="shrink-0 rounded-full bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dim)]"
+                      className={`shrink-0 rounded-full bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dim)] ${badgeIndex > 0 ? "hidden min-[420px]:inline" : ""}`}
                     >
                       {badge}
                     </span>
@@ -10100,7 +10546,7 @@ return true;
               <span className="hidden min-[420px]:inline">审批</span>
               {pendingApprovalCount > 0 && (
                 <span
-                  className={`absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white ${
+                  className={`absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-[var(--on-accent)] ${
                     newApprovalIds.length > 0 ? "badge-attention" : ""
                   }`}
                 >
@@ -10180,7 +10626,7 @@ return true;
                       >
                         成员管理
                       </button>
-                      {activeSession && (
+                      {activeSession && !directMember && (
                         <button
                           type="button"
                           role="menuitem"
@@ -10592,7 +11038,7 @@ return true;
                   }
                   const parent =
                     message.replyToId !== null
-                      ? messages.find((row) => row.id === message.replyToId)
+                      ? messageById.get(message.replyToId)
                       : undefined;
                   const parentChain =
                     parent &&
@@ -10697,7 +11143,7 @@ return true;
 
                 const quotedMember =
                   message.quoteMessageId !== null
-                    ? messages.find((m) => m.id === message.quoteMessageId)
+                    ? messageById.get(message.quoteMessageId)
                     : undefined;
                 const quoteSenderMember = quotedMember?.memberId
                   ? memberById.get(quotedMember.memberId)
@@ -10740,9 +11186,7 @@ return true;
                       string,
                       { stepIndex: number; memberId: number; userMessageId: number }
                     >();
-                    const startAt = messages.findIndex(
-                      (row) => row.id === message.id,
-                    );
+                    const startAt = messageIndexById.get(message.id) ?? -1;
                     for (const row of messages.slice(startAt + 1)) {
                       if (row.senderType !== "user") continue;
                       const step =
@@ -10768,9 +11212,7 @@ return true;
                     );
                   }
                   return refs.flatMap((ref) => {
-                    const stepMessage = messages.find(
-                      (row) => row.id === ref.userMessageId,
-                    );
+                    const stepMessage = messageById.get(ref.userMessageId);
                     if (!stepMessage) return [];
                     const canPreview =
                       stepMessage.hasContextPreview ||
@@ -10801,9 +11243,7 @@ return true;
                       : (() => {
                           const parent =
                             message.replyToId !== null
-                              ? messages.find(
-                                  (row) => row.id === message.replyToId,
-                                )
+                              ? messageById.get(message.replyToId)
                               : undefined;
                           const step =
                             parent && parent.roundKind === "chain"
@@ -10873,9 +11313,7 @@ return true;
                         // 保持展开（还要操作）。
                         const parent =
                           message.replyToId !== null
-                            ? messages.find(
-                                (row) => row.id === message.replyToId,
-                              )
+                            ? messageById.get(message.replyToId)
                             : undefined;
                         const isDispatchNote =
                           /^(已直发|已排队|已改走总管中转|已直连调用)/.test(
@@ -10936,6 +11374,7 @@ return true;
                           size={26}
                           fallbackName={message.senderName}
                           showStatus={false}
+                          animated={message.id === latestMemberMessageId}
                         />
                         <div className="min-w-0 flex-1 pt-0.5">
                           <p className="flex flex-wrap items-baseline gap-x-2">
@@ -10985,7 +11424,7 @@ return true;
                               </span>
                             )}
                             {message.picked && (
-                              <span className="rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-medium text-white">
+                              <span className="rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--on-accent)]">
                                 已选优
                               </span>
                             )}
@@ -11050,14 +11489,14 @@ return true;
                                       onClick={() =>
                                         setOpenAttachment(attachment)
                                       }
-                                      className="relative block aspect-[4/3] w-full max-w-[420px] overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface-alt)]"
+                                      className="relative block w-fit max-w-full overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface-alt)]"
                                     >
                                       <img
                                         src={attachment.url}
                                         alt={attachment.filename}
                                         loading="lazy"
                                         decoding="async"
-                                        className="absolute inset-0 h-full w-full object-contain"
+                                        className="block max-h-[520px] w-auto max-w-full object-contain"
                                       />
                                     </button>
                                     <span className="mt-1.5 flex items-center gap-3">
@@ -11217,14 +11656,14 @@ return true;
                                   type="button"
                                   aria-label={`查看大图 ${attachment.filename}`}
                                   onClick={() => setOpenAttachment(attachment)}
-                                  className="relative aspect-[4/3] w-[240px] max-w-full overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface-alt)]"
+                                  className="relative w-fit max-w-full overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface-alt)]"
                                 >
                                   <img
                                     src={attachment.url}
                                     alt={attachment.filename}
                                     loading="lazy"
                                     decoding="async"
-                                    className="absolute inset-0 h-full w-full object-cover"
+                                    className="block max-h-[320px] w-auto max-w-[240px] object-contain"
                                   />
                                 </button>
                               ) : (
@@ -11801,10 +12240,17 @@ return true;
             )}
 
             {roundtableToolsOpen && (
+              <>
+              <button
+                type="button"
+                aria-label="关闭圆桌工具"
+                onClick={() => setRoundtableToolsOpen(false)}
+                className="fixed inset-0 z-30 cursor-default hover:bg-transparent hover:bg-none active:bg-transparent active:bg-none"
+              />
               <div
                 role="menu"
                 aria-label="圆桌工具：自主讨论、流水线模板、技能与生成图画廊"
-                className="panel-in mb-2 max-h-80 overflow-y-auto overscroll-contain rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-pop)]"
+                className="panel-in relative z-40 mb-2 max-h-80 overflow-y-auto overscroll-contain rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-pop)]"
               >
                 <div className="px-3 pt-1.5 pb-1 text-xs font-medium text-[var(--faint)]">
                   协作
@@ -11899,6 +12345,7 @@ return true;
                     </button>
                   ))}
               </div>
+              </>
             )}
 
             {mentionMatch && !mentionClosed && mentionCandidates.length > 0 && (
@@ -12019,7 +12466,7 @@ return true;
                       aria-label={`取消排队的消息：${queued.content}`}
                       disabled={cancelQueuedSend.isPending}
                       onClick={() => cancelQueuedSend.mutate(queued.id)}
-                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[var(--dim)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-50"
+                      className="flex h-6 w-6 min-h-0 shrink-0 items-center justify-center rounded-full text-[var(--dim)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-50"
                     >
                       ×
                     </button>
@@ -12637,9 +13084,6 @@ return true;
                   setMentionIndex(0);
                   setSlashClosed(false);
                   setSlashIndex(0);
-                  const node = event.target;
-                  node.style.height = "auto";
-                  node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
                 }}
                 onPaste={(event) => {
                   const files = Array.from(event.clipboardData.files);
@@ -12780,7 +13224,10 @@ return true;
                   type="button"
                   aria-label={`选择回复者，当前${responderLabel}${effectiveMembers.length === 0 ? "（默认）" : ""}，可多选`}
                   aria-expanded={responderOpen}
-                  onClick={() => setResponderOpen((prev) => !prev)}
+                  onClick={() => {
+                    setRoundtableToolsOpen(false);
+                    setResponderOpen((prev) => !prev);
+                  }}
                   className="flex min-w-0 cursor-pointer items-center gap-2 rounded-full border border-[var(--border)] py-1.5 pr-2.5 pl-1 text-sm font-medium transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)]"
                 >
                   <span className="flex -space-x-1.5" aria-hidden="true">
@@ -12799,7 +13246,7 @@ return true;
                     ))}
                   </span>
                   <span
-                    className="max-w-[104px] truncate min-[420px]:max-w-[180px] sm:max-w-[260px]"
+                    className="max-w-[64px] truncate min-[420px]:max-w-[180px] sm:max-w-[260px]"
                     title={responderLabel}
                   >
                     {responderLabel}
@@ -12859,8 +13306,8 @@ return true;
                   }}
                   className={
                     activeSession?.toolsEnabled
-                      ? "flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--text)] px-3 py-2 text-[13px] font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-50"
-                      : "flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border)] px-3 py-2 text-[13px] font-medium text-[var(--dim)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)] disabled:opacity-50"
+                      ? "flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--text)] px-2 py-2 text-[13px] font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-50 min-[420px]:px-3"
+                      : "flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border)] px-2 py-2 text-[13px] font-medium text-[var(--dim)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)] disabled:opacity-50 min-[420px]:px-3"
                   }
                 >
                   <GlobeIcon size={14} />
@@ -12871,8 +13318,11 @@ return true;
                   aria-label="圆桌工具：自主讨论、流水线模板、技能、生成图画廊"
                   aria-expanded={roundtableToolsOpen}
                   title="圆桌工具"
-                  onClick={() => setRoundtableToolsOpen((open) => !open)}
-                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors sm:h-10 sm:w-10 ${
+                  onClick={() => {
+                    setResponderOpen(false);
+                    setRoundtableToolsOpen((open) => !open);
+                  }}
+                  className={`hidden h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors min-[420px]:flex sm:h-10 sm:w-10 ${
                     roundtableToolsOpen
                       ? "border-[var(--border-strong)] bg-[var(--surface-alt)] text-[var(--text)]"
                       : "border-[var(--border)] text-[var(--dim)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
@@ -12885,12 +13335,17 @@ return true;
                   <ContextRing
                     context={state.data.context}
                     route={
-                      effectiveMembers.length === 0 ||
-                      effectiveMembers.some(
-                        (member) => member.providerType === "muse",
+                      effectiveMembers.length > 0 &&
+                      effectiveMembers.every((member) =>
+                        isImageMember(member),
                       )
-                        ? "hub"
-                        : "api"
+                        ? "image"
+                        : effectiveMembers.length === 0 ||
+                            effectiveMembers.some(
+                              (member) => member.providerType === "muse",
+                            )
+                          ? "hub"
+                          : "api"
                     }
                     onOpen={() => {
                       // 开面板先拉最新状态：面板标题与圆环同一份
@@ -12906,9 +13361,10 @@ return true;
                     aria-label="转向补充：不等这轮回复，立刻把这条补充发给成员"
                     disabled={send.isPending}
                     onClick={steerSubmit}
-                    className="shrink-0 rounded-full bg-[var(--surface-alt)] px-3 py-1.5 text-[13px] font-medium transition-colors hover:bg-[var(--hover)] disabled:opacity-50"
+                    className="shrink-0 rounded-full bg-[var(--surface-alt)] px-2.5 py-1.5 text-[13px] font-medium transition-colors hover:bg-[var(--hover)] disabled:opacity-50 min-[420px]:px-3"
                   >
-                    转向补充
+                    <span className="min-[420px]:hidden">转向</span>
+                    <span className="hidden min-[420px]:inline">转向补充</span>
                   </button>
                 )}
                 <span role="status" className="sr-only">
@@ -12938,7 +13394,7 @@ return true;
                       <span className="tabular-nums">
                         {formatVoiceTime(voiceElapsed)}
                       </span>
-                      <span>停止</span>
+                      <span className="hidden min-[420px]:inline">停止</span>
                     </>
                   ) : (
                     <MicIcon size={17} />
@@ -12972,13 +13428,13 @@ return true;
       </div>
 
       {/* 宽屏右侧常驻面板（原生 Muse 同款：头像/连接状态/活动·审批·成员，可折叠） */}
+      {!rightCollapsed && dragBar("right")}
       <aside
         aria-hidden={rightCollapsed}
         inert={rightCollapsed}
         className="hidden shrink-0 overflow-hidden border-l border-[var(--border)] bg-[var(--bg)] pt-safe transition-[width] duration-300 ease-in-out motion-reduce:transition-none xl:flex"
         style={{ width: rightCollapsed ? 0 : rightWidth, borderLeftWidth: rightCollapsed ? 0 : undefined }}
       >
-        {!rightCollapsed && dragBar("right")}
         <div
           className="flex h-full shrink-0 flex-col"
           style={{ width: rightWidth }}
@@ -13183,7 +13639,7 @@ return true;
               Math.max(selectionQuote.x, 64),
               window.innerWidth - 64,
             ),
-            top: Math.max(selectionQuote.y - 8, 44),
+            top: `max(${selectionQuote.y - 8}px, calc(env(safe-area-inset-top) + 56px))`,
           }}
         >
           <QuoteIcon />
@@ -13226,11 +13682,7 @@ return true;
           }}
           onJumpMessage={(sessionId, messageId) => {
             setPaletteOpen(false);
-            const session = (state.data?.sessions ?? []).find(
-              (item) => item.id === sessionId,
-            );
-            if (session) selectSession(session);
-            window.setTimeout(() => jumpToMessage(messageId), 350);
+            void jumpToMessage(messageId, sessionId);
           }}
           actions={[
             {
@@ -13379,21 +13831,17 @@ return true;
       {galleryOpen && (
         <GallerySheet
           onClose={() => setGalleryOpen(false)}
-          onUseAsReference={(attachmentId) => void useAsReference(attachmentId)}
+          onUseAsReference={(attachmentId, memberId) => void useAsReference(attachmentId, memberId)}
           onOpenSession={(sessionId, messageId) => {
             setGalleryOpen(false);
-            const session = (state.data?.sessions ?? []).find(
-              (item) => item.id === sessionId,
-            );
-            if (session) selectSession(session);
-            window.setTimeout(() => jumpToMessage(messageId), 350);
+            void jumpToMessage(messageId, sessionId);
           }}
         />
       )}
 
       {compareQuestionId !== null &&
         (() => {
-          const question = messages.find((item) => item.id === compareQuestionId);
+          const question = messageById.get(compareQuestionId);
           if (!question) return null;
           const replies = messages.filter(
             (item) =>
@@ -13526,7 +13974,7 @@ return true;
               onClick={() => {
                 if (displayedSessionId !== null) clear.mutate(displayedSessionId);
               }}
-              className="flex-1 rounded-full bg-[var(--danger)] py-2.5 text-[15px] font-medium text-white disabled:opacity-60"
+              className="flex-1 rounded-full bg-[var(--danger)] py-2.5 text-[15px] font-medium text-[var(--bg)] disabled:opacity-60"
             >
               {clear.isPending ? "清空中…" : "确定清空"}
             </button>
@@ -13552,7 +14000,7 @@ return true;
               type="button"
               disabled={deleteSession.isPending}
               onClick={() => deleteSession.mutate(deleteTarget.id)}
-              className="flex-1 rounded-full bg-[var(--danger)] py-2.5 text-[15px] font-medium text-white disabled:opacity-60"
+              className="flex-1 rounded-full bg-[var(--danger)] py-2.5 text-[15px] font-medium text-[var(--bg)] disabled:opacity-60"
             >
               {deleteSession.isPending ? "删除中…" : "确定删除"}
             </button>

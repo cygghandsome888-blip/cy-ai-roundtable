@@ -4,7 +4,7 @@
 // keyboard-shortcut help sheet. Kept out of App.tsx so the main file
 // stops growing; everything here is menu/panel UI, no resident rows.
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -207,12 +207,33 @@ onClose: () => void;
 children: ReactNode;
 wide?: boolean;
 }) {
+const panelRef = useRef<HTMLDivElement>(null);
+const sheetIdRef = useRef(Symbol("sheet"));
 useEffect(() => {
+const host = globalThis as typeof globalThis & { __roundtableSheetStack?: symbol[] };
+const stack = (host.__roundtableSheetStack ??= []);
+const id = sheetIdRef.current;
+stack.push(id);
+const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+const frame = window.requestAnimationFrame(() => {
+const panel = panelRef.current;
+if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
+});
 const onKey = (event: KeyboardEvent) => {
-if (event.key === "Escape") onClose();
+if (event.key !== "Escape") return;
+if (stack[stack.length - 1] !== id) return;
+event.preventDefault();
+event.stopPropagation();
+onClose();
 };
 window.addEventListener("keydown", onKey);
-return () => window.removeEventListener("keydown", onKey);
+return () => {
+window.cancelAnimationFrame(frame);
+window.removeEventListener("keydown", onKey);
+const index = stack.indexOf(id);
+if (index >= 0) stack.splice(index, 1);
+if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+};
 }, [onClose]);
 return (
 <div
@@ -228,7 +249,19 @@ className="absolute inset-0 h-full w-full cursor-default hover:bg-transparent ho
 onClick={onClose}
 />
 <div
-className={`panel-in relative max-h-[92dvh] w-full overflow-y-auto rounded-t-[24px] border border-[var(--border)] bg-[var(--surface)] p-5 pb-safe shadow-[var(--shadow-pop)] sm:rounded-[24px] sm:pb-5 ${
+ref={panelRef}
+tabIndex={-1}
+onKeyDown={(event) => {
+if (event.key !== "Tab") return;
+const focusable = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter((node) => node.offsetParent !== null);
+if (focusable.length === 0) return;
+const first = focusable[0];
+const last = focusable[focusable.length - 1];
+if (!first || !last) return;
+if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+}}
+className={`panel-in relative max-h-[92dvh] w-full overflow-y-auto rounded-t-[24px] border border-[var(--border)] bg-[var(--surface)] p-5 pb-safe shadow-[var(--shadow-pop)] outline-none sm:rounded-[24px] sm:pb-5 ${
 wide? "max-w-4xl": "max-w-lg"
 }`}
 >
@@ -314,6 +347,7 @@ onJumpMessage: (sessionId: number, messageId: number) => void;
 }) {
 const [query, setQuery] = useState(initialQuery);
 const [debounced, setDebounced] = useState(initialQuery);
+const [selectedIndex, setSelectedIndex] = useState(0);
 useEffect(() => {
 const timer = window.setTimeout(() => setDebounced(query.trim()), 250);
 return () => window.clearTimeout(timer);
@@ -359,8 +393,14 @@ action.hint.toLowerCase().includes(needle),
 ),
 [actions, needle],
 );
-const rowClass =
-"flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-[var(--surface-alt)]";
+const flatItems: { run: () => void }[] = [
+...matchedActions.map((action) => ({ run: () => { onClose(); action.run(); } })),
+...matchedSessions.map((session) => ({ run: () => { onOpenSession(session); onClose(); } })),
+...(search.data?.results ?? []).map((result) => ({ run: () => { onJumpMessage(result.sessionId, result.messageId); onClose(); } })),
+...matchedMembers.map((member) => ({ run: () => { onOpenMember(member); onClose(); } })),
+];
+const rowClass = (index: number) =>
+`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-[var(--surface-alt)] ${index === selectedIndex ? "bg-[var(--surface-alt)]" : ""}`;
 return (
 <div
 className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 px-3 pt-[10dvh] backdrop-blur-[2px]"
@@ -379,34 +419,24 @@ onClick={onClose}
 {...FIELDS.searchMessages.query}
 autoFocus
 value={query}
-onChange={(event) => setQuery(event.target.value)}
+onChange={(event) => { setQuery(event.target.value); setSelectedIndex(0); }}
 onKeyDown={(event) => {
 if (event.key === "Escape") onClose();
-if (event.key === "Enter") {
-// 回车选显示顺序的第一项（动作→会话→消息→成员），
-// 不再只认会话；空查询保持打开最近会话的原行为。
-if (!needle) {
-const first = matchedSessions[0];
-if (first) {
-onOpenSession(first);
-onClose();
+if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+event.preventDefault();
+setSelectedIndex((prev) => {
+if (flatItems.length === 0) return 0;
+const delta = event.key === "ArrowDown" ? 1 : -1;
+return (prev + delta + flatItems.length) % flatItems.length;
+});
 }
-} else if (matchedActions[0]) {
-onClose();
-matchedActions[0].run();
-} else if (matchedSessions[0]) {
-onOpenSession(matchedSessions[0]);
-onClose();
-} else if (search.data?.results[0]) {
-onJumpMessage(
-search.data.results[0].sessionId,
-search.data.results[0].messageId,
-);
-onClose();
-} else if (matchedMembers[0]) {
-onOpenMember(matchedMembers[0]);
-onClose();
-}
+if (
+event.key === "Enter" &&
+!event.nativeEvent.isComposing &&
+event.keyCode !== 229
+) {
+const item = flatItems[Math.min(selectedIndex, flatItems.length - 1)];
+if (item) item.run();
 }
 }}
 aria-label="搜索会话、消息、成员或动作"
@@ -419,7 +449,7 @@ className="w-full border-b border-[var(--border)] bg-transparent px-5 py-4 text-
 <p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
 动作
 </p>
-{matchedActions.map((action) => (
+{matchedActions.map((action, index) => (
 <button
 key={action.id}
 type="button"
@@ -428,7 +458,7 @@ onClick={() => {
 onClose();
 action.run();
 }}
-className={rowClass}
+className={rowClass(index)}
 >
 <span className="min-w-0 flex-1">
 <span className="block truncate text-[15px] font-medium">
@@ -447,7 +477,7 @@ className={rowClass}
 <p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
 会话
 </p>
-{matchedSessions.map((session) => (
+{matchedSessions.map((session, index) => (
 <button
 key={session.id}
 type="button"
@@ -456,7 +486,7 @@ onClick={() => {
 onOpenSession(session);
 onClose();
 }}
-className={rowClass}
+className={rowClass(matchedActions.length + index)}
 >
 <span className="min-w-0 flex-1">
 <span className="block truncate text-[15px] font-medium">
@@ -477,7 +507,7 @@ className={rowClass}
 <p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
 消息{search.isPending? "（搜索中…）": ""}
 </p>
-{(search.data?.results?? []).map((result) => (
+{(search.data?.results?? []).map((result, index) => (
 <button
 key={result.messageId}
 type="button"
@@ -486,7 +516,7 @@ onClick={() => {
 onJumpMessage(result.sessionId, result.messageId);
 onClose();
 }}
-className={rowClass}
+className={rowClass(matchedActions.length + matchedSessions.length + index)}
 >
 <span className="min-w-0 flex-1">
 <span className="block truncate text-[15px]">
@@ -498,7 +528,12 @@ className={rowClass}
 </span>
 </button>
 ))}
-{!search.isPending && (search.data?.results.length?? 0) === 0 && (
+{search.isError ? (
+<p className="flex items-center gap-2 px-3 py-2 text-sm text-[var(--danger)]" role="alert">
+消息搜索失败。
+<button type="button" aria-label="重试消息搜索" onClick={() => void search.refetch()} className="rounded-full border border-[var(--border)] px-2.5 py-0.5 text-xs font-medium text-[var(--text)]">重试</button>
+</p>
+) : !search.isPending && (search.data?.results.length?? 0) === 0 && (
 <p className="px-3 py-2 text-sm text-[var(--dim)]">
 没有消息包含「{debounced}」。
 </p>
@@ -510,7 +545,7 @@ className={rowClass}
 <p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
 成员
 </p>
-{matchedMembers.map((member) => (
+{matchedMembers.map((member, index) => (
 <button
 key={member.id}
 type="button"
@@ -519,7 +554,7 @@ onClick={() => {
 onOpenMember(member);
 onClose();
 }}
-className={rowClass}
+className={rowClass(matchedActions.length + matchedSessions.length + (search.data?.results.length ?? 0) + index)}
 >
 <span className="min-w-0 flex-1">
 <span className="block truncate text-[15px] font-medium">
@@ -545,7 +580,7 @@ onUseAsReference,
 onOpenSession,
 }: {
 onClose: () => void;
-onUseAsReference: (attachmentId: number) => void;
+onUseAsReference: (attachmentId: number, memberId: number | null) => void;
 onOpenSession: (sessionId: number, messageId: number) => void;
 }) {
 const gallery = useQuery({
@@ -562,7 +597,13 @@ return (
 {gallery.isPending && (
 <p className="py-10 text-center text-sm text-[var(--dim)]">正在加载画廊…</p>
 )}
-{!gallery.isPending && items.length === 0 && (
+{gallery.isError && (
+<div className="py-10 text-center" role="alert">
+<p className="text-sm text-[var(--danger)]">画廊没加载出来。</p>
+<button type="button" aria-label="重试加载画廊" onClick={() => void gallery.refetch()} className="mt-3 rounded-full border border-[var(--border)] px-4 py-1.5 text-sm font-medium">重试</button>
+</div>
+)}
+{!gallery.isPending && !gallery.isError && items.length === 0 && (
 <p className="py-10 text-center text-sm text-[var(--dim)]">
 还没有生成图。@OpenAI生图 或 @Gemini生图 描述画面，第一张就会出现在这里。
 </p>
@@ -605,7 +646,7 @@ loading="lazy"
 <button
 type="button"
 aria-label={`把 ${item.filename} 作参考图带回输入框`}
-onClick={() => onUseAsReference(item.attachmentId)}
+onClick={() => onUseAsReference(item.attachmentId, item.memberId)}
 className="rounded-full border border-[var(--border)] px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--surface-alt)]"
 >
 作参考图
@@ -700,7 +741,7 @@ reply.picked
 </span>
 )}
 {reply.picked && (
-<span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white">
+<span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-[var(--on-accent)]">
 已选优
 </span>
 )}
@@ -868,15 +909,26 @@ className="rounded-full px-2.5 py-1 text-xs font-medium text-[var(--dim)] transi
 </button>
 )}
 {confirmDeleteId === skill.id ? (
+<>
+<button
+type="button"
+aria-label={`取消删除 ${skill.name}`}
+disabled={remove.isPending}
+onClick={() => setConfirmDeleteId(null)}
+className="rounded-full px-2.5 py-1 text-xs font-medium text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
+>
+取消
+</button>
 <button
 type="button"
 aria-label={`确认删除 ${skill.name}`}
 disabled={remove.isPending}
 onClick={() => remove.mutate(skill.id)}
-className="rounded-full bg-[var(--danger)] px-2.5 py-1 text-xs font-medium text-white transition-opacity hover:opacity-85 disabled:opacity-50"
+className="rounded-full bg-[var(--danger)] px-2.5 py-1 text-xs font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-50"
 >
 确认删除
 </button>
+</>
 ) : (
 <button
 type="button"

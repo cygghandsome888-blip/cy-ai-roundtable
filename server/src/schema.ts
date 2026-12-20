@@ -213,6 +213,10 @@ export const sessions = sqliteTable("sessions", {
     .notNull()
     .default("none"),
   summaryRequestedUpToMessageId: integer("summary_requested_up_to_message_id"),
+  // 压缩请求时间与摘要正文更新时间分离：仅仅发起请求不能改
+  // summaryUpdatedAt，否则 Hub 水位误判摘要已更新、全体成员被
+  // 打回精简背景并丢回读/索引。summaryUpdatedAt 只在正文真更新时写。
+  summaryRequestedAt: integer("summary_requested_at", { mode: "timestamp_ms" }),
   // 发送范围（按会话记住）：full 完整会话 / member 仅与该成员相关 /
   // question 仅当前问题（置顶背景永远包含）。
   contextScope: text("context_scope", {
@@ -349,6 +353,8 @@ export const messages = sqliteTable("messages", {
     .$defaultFn(() => new Date())
 }, (table) => [
     index("messages_session_id_idx").on(table.sessionId, table.id),
+    index("messages_member_idx").on(table.memberId, table.id),
+    index("messages_reply_to_idx").on(table.replyToId),
     uniqueIndex("messages_source_key_unique").on(table.sourceKey).where(sql`${table.sourceKey} IS NOT NULL`),
   ]);
 
@@ -380,7 +386,10 @@ export const approvals = sqliteTable("approvals", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
-});
+}, (table) => [
+    index("approvals_status_idx").on(table.status, table.id),
+    index("approvals_member_idx").on(table.memberId),
+  ]);
 
 // 任务看板： todo 待派 / doing 进行中 / done 已完成. The manager maintains
 // it through actions as it dispatches work; Wang can also add and move
@@ -401,7 +410,10 @@ export const tasks = sqliteTable("tasks", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
-});
+}, (table) => [
+    index("tasks_status_idx").on(table.status, table.id),
+    index("tasks_assignee_idx").on(table.assigneeMemberId),
+  ]);
 
 // Hub 直连配置（单行，id=1）：空间后台直接调用用户自托管 Muse Hub 的
 // API，不再经总管传话。管理员密码由用户在指挥台输入一次，AES-GCM 加密
@@ -484,6 +496,11 @@ export const hubDispatches = sqliteTable("hub_dispatches", {
     uniqueIndex("hub_dispatches_chain_attempt_unique").on(table.chainStepId, table.chainAttempt, table.memberId).where(sql`${table.chainStepId} IS NOT NULL`),
     uniqueIndex("hub_dispatches_reply_unique").on(table.hubChannelId, table.hubReplyMessageId).where(sql`${table.hubReplyMessageId} IS NOT NULL`),
     uniqueIndex("hub_dispatches_active_unique").on(table.userMessageId, table.memberId).where(sql`${table.status} IN ('pending', 'processing')`),
+    index("hub_dispatches_status_idx").on(table.status, table.id),
+    index("hub_dispatches_session_idx").on(table.sessionId, table.id),
+    index("hub_dispatches_message_idx").on(table.userMessageId),
+    index("hub_dispatches_channel_idx").on(table.hubChannelId, table.id),
+    index("hub_dispatches_member_idx").on(table.memberId, table.id),
   ]);
 
 // API 直连派发：一条用户消息叫到已填 Key 的外部座位时，每位座位一
@@ -533,6 +550,8 @@ export const directDispatches = sqliteTable("direct_dispatches", {
 }, (table) => [
     index("direct_dispatches_status_idx").on(table.status, table.id),
     index("direct_dispatches_message_idx").on(table.userMessageId),
+    index("direct_dispatches_session_idx").on(table.sessionId, table.id),
+    index("direct_dispatches_member_idx").on(table.memberId, table.id),
     uniqueIndex("direct_dispatches_chain_attempt_unique").on(table.chainStepId, table.chainAttempt, table.memberId).where(sql`${table.chainStepId} IS NOT NULL`),
   ]);
 
@@ -561,6 +580,8 @@ export const attachments = sqliteTable("attachments", {
     .$defaultFn(() => new Date())
 }, (table) => [
     index("attachments_message_id_idx").on(table.messageId),
+    index("attachments_session_idx").on(table.sessionId, table.id),
+    index("attachments_blob_key_idx").on(table.blobKey),
   ]);
 
 // 全局「圆桌背景」（单行 id=1，类似 CLAUDE.md）：跨会话自动注入
@@ -589,7 +610,6 @@ export const summaryVersions = sqliteTable("summary_versions", {
     .notNull()
     .$defaultFn(() => new Date())
 }, (table) => [
-    index("summary_versions_session_idx").on(table.sessionId, table.version),
     uniqueIndex("summary_versions_session_version_unique").on(table.sessionId, table.version),
   ]);
 
@@ -680,7 +700,10 @@ export const chainRuns = sqliteTable("chain_runs", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
-});
+}, (table) => [
+    index("chain_runs_session_status_idx").on(table.sessionId, table.status, table.id),
+    index("chain_runs_status_idx").on(table.status, table.id),
+  ]);
 
 export const chainSteps = sqliteTable("chain_steps", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -711,7 +734,11 @@ export const chainSteps = sqliteTable("chain_steps", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
-});
+}, (table) => [
+    index("chain_steps_chain_idx").on(table.chainId, table.stepIndex, table.id),
+    index("chain_steps_member_status_idx").on(table.memberId, table.status),
+    index("chain_steps_user_message_idx").on(table.userMessageId),
+  ]);
 
 // Skills 技能包（外部座位共享，Muse 座位自带完整技能不需要）：
 // kind=skill 是「做事方法」——名称/描述/触发词（JSON 数组）/
@@ -803,6 +830,8 @@ export const discussionRuns = sqliteTable("discussion_runs", {
     .$defaultFn(() => new Date())
 }, (table) => [
     index("discussion_runs_session_idx").on(table.sessionId, table.id),
+    index("discussion_runs_status_idx").on(table.status, table.id),
+    index("discussion_runs_host_idx").on(table.hostMemberId),
   ]);
 
 export const discussionTurns = sqliteTable("discussion_turns", {
@@ -840,6 +869,7 @@ export const discussionTurns = sqliteTable("discussion_turns", {
     .$defaultFn(() => new Date())
 }, (table) => [
     index("discussion_turns_discussion_idx").on(table.discussionId, table.id),
+    index("discussion_turns_member_idx").on(table.memberId, table.id),
   ]);
 
 // 付费生图幂等账本（2026-12-19 Wang 后台发现 gemini-nano-banana-3
@@ -878,6 +908,8 @@ export const imageGenerationClaims = sqliteTable("image_generation_claims", {
     .$defaultFn(() => new Date())
 }, (table) => [
     index("image_generation_claims_anchor_idx").on(table.anchorMessageId, table.memberId),
+    index("image_generation_claims_member_idx").on(table.memberId, table.updatedAt),
+    index("image_generation_claims_result_blob_idx").on(table.resultBlobKey),
   ]);
 
 // 生图原地重生后台队列（2026-12-20 Wang 截图：msg296 生产重生
@@ -989,5 +1021,6 @@ export const contextDispatchSnapshots = sqliteTable(
   (table) => [
     uniqueIndex("context_dispatch_snapshots_unique_idx").on(table.userMessageId, table.memberId, table.assemblyHash),
     index("context_dispatch_snapshots_member_session_idx").on(table.memberId, table.sessionId, table.id),
+    index("context_dispatch_snapshots_session_idx").on(table.sessionId, table.id),
   ],
 );

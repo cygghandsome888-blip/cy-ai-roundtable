@@ -389,6 +389,7 @@ const contextInfoSchema = z.object({
   assembledRecallTokens: z.number().default(0),
   assembledAttachmentTokens: z.number().default(0),
   assembledAttachmentCount: z.number().default(0),
+  assembledIdentityTokens: z.number().default(0),
   // 当前组装模式（ledger=单独上下文账本已接管 / legacy=已回滚
   // 旧组装）与账本组装省略的更早原文条数（由摘要+索引覆盖）。
   assemblyMode: z.enum(["ledger", "legacy"]).default("ledger"),
@@ -785,15 +786,39 @@ async function ensureSessions(ctx: Ctx): Promise<SessionRow[]> {
   }
   const oldest = rows[0];
   if (oldest) {
-    await db
-      .update(schema.messages)
-      .set({ sessionId: oldest.id })
-      .where(isNull(schema.messages.sessionId));
+    const [orphan] = await db
+      .select({ id: schema.messages.id })
+      .from(schema.messages)
+      .where(isNull(schema.messages.sessionId))
+      .limit(1);
+    if (orphan) {
+      await db
+        .update(schema.messages)
+        .set({ sessionId: oldest.id })
+        .where(isNull(schema.messages.sessionId));
+    }
   }
   return rows;
 }
 
+let seedCheckedAt = 0;
+const autoTitleCheckedAt = new Map<number, number>();
+let seedInFlight: Promise<void> | null = null;
 async function ensureSeed(ctx: Ctx): Promise<void> {
+  // 轮询热路径去写库：结构对账（座位/模型/身份文档）30 秒内
+  // 只跑一次，并发调用共享同一次；成员数据本身每次仍 fresh 读。
+  if (Date.now() - seedCheckedAt < 30_000) return;
+  if (seedInFlight) return seedInFlight;
+  seedInFlight = ensureSeedOnce(ctx)
+    .then(() => {
+      seedCheckedAt = Date.now();
+    })
+    .finally(() => {
+      seedInFlight = null;
+    });
+  return seedInFlight;
+}
+async function ensureSeedOnce(ctx: Ctx): Promise<void> {
   const db = ctx.db<typeof schema>();
   const sessions = await ensureSessions(ctx);
   const existing = await db.select().from(schema.members);
@@ -817,17 +842,20 @@ async function ensureSeed(ctx: Ctx): Promise<void> {
   await reconcileClaudeSeats(ctx, existing);
   await reconcileRetiredSeats(ctx, existing);
   await reconcileModelSeats(ctx);
-  await reconcileGeminiModelNotes(ctx);
-  await ensureIdentityDocs(ctx);
+  await reconcileGeminiModelNotes(ctx, existing);
+  await ensureIdentityDocs(ctx, existing);
 }
 
 // Gemini 通道状态备注与实测同步（2026-12-19 总管实测：gemini-4-neon /
 // gemini-4-hydrogen / gemini-3.8-flash 流式调用全部正常，hydrogen
 // 通道已恢复；仅 gemini-4-carbon 仍 503 账号池耗尽）。只改备注文字，
 // 不动模型清单、选择与启用状态；carbon 的待恢复备注保留。
-async function reconcileGeminiModelNotes(ctx: Ctx): Promise<void> {
+async function reconcileGeminiModelNotes(
+  ctx: Ctx,
+  existing?: MemberRow[],
+): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.members);
+  const rows = existing ?? (await db.select().from(schema.members));
   for (const member of rows) {
     if (member.providerType !== "gemini" || member.hidden || !member.isBuiltin) continue;
     const options = parseModelOptions(member);
@@ -1908,12 +1936,17 @@ async function loadAttachmentsByMessage(
 ): Promise<Map<number, AttachmentInfo[]>> {
   const map = new Map<number, AttachmentInfo[]>();
   if (messageIds.length === 0) return map;
-  const rows = await ctx
-    .db<typeof schema>()
-    .select()
-    .from(schema.attachments)
-    .where(inArray(schema.attachments.messageId, messageIds))
-    .orderBy(asc(schema.attachments.id));
+  const db = ctx.db<typeof schema>();
+  const rows: (typeof schema.attachments.$inferSelect)[] = [];
+  for (let i = 0; i < messageIds.length; i += 400) {
+    rows.push(
+      ...(await db
+        .select()
+        .from(schema.attachments)
+        .where(inArray(schema.attachments.messageId, messageIds.slice(i, i + 400)))
+        .orderBy(asc(schema.attachments.id))),
+    );
+  }
   for (const row of rows) {
     if (row.messageId === null) continue;
     const list = map.get(row.messageId) ?? [];
@@ -1986,13 +2019,15 @@ const option = parseModelOptions(member).find(
 if (option?.contextWindowTokens) return option.contextWindowTokens;
 if (member.providerType === "muse") return 8_000; // Hub 派发约 10k 字预算
 const name = member.name.toLowerCase();
-if (member.providerType === "gemini" || model.startsWith("gemini")) return 1_000_000;
-if (model.startsWith("gpt-") || name.includes("openai")) return 400_000;
-if (model.startsWith("glm-") || member.providerType === "zhipu") return 256_000;
-if (model.startsWith("deepseek") || name.includes("deepseek")) return 256_000;
-if (model.startsWith("kimi") || model.startsWith("moonshot")) return 256_000;
+// 未登记模型保守估：宁可早压缩/早提醒，也不在保护线前溢出。
+// 已登记的真实窗口走 modelOptions.contextWindowTokens（上方优先）。
+if (member.providerType === "gemini" || model.startsWith("gemini")) return 256_000;
+if (model.startsWith("gpt-") || name.includes("openai")) return 128_000;
+if (model.startsWith("glm-") || member.providerType === "zhipu") return 128_000;
+if (model.startsWith("deepseek") || name.includes("deepseek")) return 128_000;
+if (model.startsWith("kimi") || model.startsWith("moonshot")) return 128_000;
 if (model.startsWith("claude")) return 200_000;
-return 128_000;
+return 64_000;
 }
 
 function windowLabelOf(member: MemberRow, modelName?: string): string {
@@ -2146,9 +2181,12 @@ function identityDocHashOf(member: MemberRow, roster: MemberRow[]): string {
 // 物化/刷新默认身份文档：ai 成员没有文档时写入默认版；
 // isDefault 的随名/角色/名单变化刷新；用户编辑过的不动。
 // ensureSeed 每次调用，文档没变时零写入。
-async function ensureIdentityDocs(ctx: Ctx): Promise<void> {
+async function ensureIdentityDocs(
+  ctx: Ctx,
+  existing?: MemberRow[],
+): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.members);
+  const rows = existing ?? (await db.select().from(schema.members));
   for (const member of rows) {
     if (member.kind !== "ai" || member.mergedIntoId) continue;
     if (!member.identityDocIsDefault && member.identityDoc.trim()) continue;
@@ -2215,13 +2253,15 @@ function identityInjection(
   },
 ): {
   text: string;
+  dynamicText: string;
   mode: "full";
   hash: string;
   chars: number;
 } {
   const doc = effectiveIdentityDoc(member, roster);
   return {
-    text: `${doc}\n\n${dispatchContextLine(member, roster, options)}`,
+    text: doc,
+    dynamicText: dispatchContextLine(member, roster, options),
     mode: "full" as const,
     hash: strongHash(doc),
     chars: doc.length,
@@ -2405,7 +2445,7 @@ parsed.filter(
 typeof value === "number" && Number.isInteger(value) && value > 0,
 ),
 ),
-].slice(0, 8);
+].slice(-8); // 超上限保留最新，不静默丢新钉入
 }
 } catch {
 // Stored value is ours; a parse failure means no recall pending.
@@ -2536,6 +2576,7 @@ skill?: ResolvedSkill | null;
 // 交付物干净成块。mode/hash/chars 随快照保存供预览与对账。
 identity?: {
 text: string;
+dynamicText?: string;
 mode: "full" | "omitted" | "minimal";
 hash: string;
 chars: number;
@@ -2650,7 +2691,7 @@ rows = rows.slice(keepFrom);
 // 回读原文：模型上轮写 [[回读:#id]] 或用户钉入的旧消息，这次
 // 把原文补进来（已在本次原文范围内的不重复补）。每条截 4000
 // 字防爆窗，截了如实标注。
-const recallIds = parseRecallIds(session.recallMessageIds);
+const recallIds = scope === "question" ? [] : parseRecallIds(session.recallMessageIds);
 const inRows = new Set(rows.map((row) => row.id));
 const recallRows = history.filter(
 (row) =>
@@ -2693,15 +2734,14 @@ indexRows.length > 0
 .join("\n")}\n若摘要不足以回答、需要某条旧消息原文细节，在回复末尾单独写一行 [[回读:#消息id]]（可多条，每条一行），下一轮会把原文补进上下文；不要凭摘要编造原文细节。`
 : "";
 
+// Prompt caching 前缀顺序：全局背景 → 稳定身份文档 → 置顶 →
+// 摘要 → 动态尾部（本次派发行/技能/回读/索引）。
 const systemParts: string[] = [];
-if (options.identity?.text) {
-systemParts.push(options.identity.text);
-}
-if (options.skill) {
-systemParts.push(skillSystemText(options.skill));
-}
 if (globalContext) {
 systemParts.push(`「圆桌背景（全局，跨会话始终有效）」\n${globalContext}`);
+}
+if (options.identity?.text) {
+systemParts.push(options.identity.text);
 }
 if (pinnedContext) {
 systemParts.push(`「置顶背景（用户钉住，始终有效）」\n${pinnedContext}`);
@@ -2710,6 +2750,12 @@ if (contextSummary) {
 systemParts.push(
 `「早期对话摘要（已压缩${summaryUpTo !== null ? `，覆盖至消息 #${summaryUpTo}` : ""}；原始记录仍在圆桌界面里）」\n${contextSummary}`,
 );
+}
+if (options.identity?.dynamicText) {
+systemParts.push(options.identity.dynamicText);
+}
+if (options.skill) {
+systemParts.push(skillSystemText(options.skill));
 }
 if (recallText) systemParts.push(recallText);
 if (indexText) systemParts.push(indexText);
@@ -2757,6 +2803,7 @@ const allAttachments = [
 ...new Map(
 [
 ...rows.flatMap((row) => row.attachments?? []),
+...recallRows.flatMap((row) => row.attachments ?? []),
 ...(quotedRow?.attachments ?? []),
 ...currentAttachments,
 ].map((attachment) => [attachment.id, attachment]),
@@ -2944,6 +2991,9 @@ sum +
 0,
 ),
 assembledAttachmentCount: assembled.attachments.length,
+assembledIdentityTokens: estimateTokens(
+  assembled.identityDocChars > 0 ? "x".repeat(assembled.identityDocChars) : "",
+),
 assemblyMode: extras?.assemblyMode ?? "ledger",
 ledgerOmittedCount: assembled.ledgerOmittedCount,
 };
@@ -2974,7 +3024,7 @@ function compactionCutoff(
       const row = rows[i];
       if (!row) break;
       const keptCount = rows.length - keepStart;
-      if (keptCount >= 6 && keptTokens + messageTokens(row) > 16000) break;
+      if (keptCount >= 6 && keptTokens + messageTokens(row) > 12000) break;
       keptTokens += messageTokens(row);
       keepStart = i;
     }
@@ -3711,15 +3761,21 @@ if (trimNotes.length > 0) {
 text = `${text}\n\n「上下文裁剪说明」${trimNotes.join("；")}。`;
 }
 
-const planAttachments = incremental
-? [
-...rows.flatMap((row) => row.attachments?? []),
-...currentAttachments,
+const recallAttachmentRows = recall
+  ? history.filter((row) => base.recallMessageIds.includes(row.id))
+  : [];
+const planAttachments = [
+  ...keptRows.flatMap((row) => row.attachments ?? []),
+  ...recallAttachmentRows.flatMap((row) => row.attachments ?? []),
+  ...(base.quote
+    ? (history.find((row) => row.id === base.quote?.messageId)?.attachments ??
+      [])
+    : []),
+  ...currentAttachments,
 ].filter(
-(attachment, index, all) =>
-all.findIndex((entry) => entry.id === attachment.id) === index,
-)
-: base.attachments;
+  (attachment, index, all) =>
+    all.findIndex((entry) => entry.id === attachment.id) === index,
+);
 const slimEstimated = slim || incremental
 ? estimateTokens(text) +
 planAttachments.reduce(
@@ -3747,6 +3803,10 @@ createdAt: row.createdAt.toISOString(),
 text: rowBlock(row),
 })),
 messageCount: kept.length,
+recallText: recall,
+recallMessageIds: recall ? base.recallMessageIds : [],
+indexText: index,
+indexCount: index ? base.indexCount : 0,
 assembledText: text,
 attachments: planAttachments,
 route: "hub" as const,
@@ -4047,12 +4107,7 @@ async function ensureSessionChannel(
 }
 
 function hubBackgroundHash(pinned: string, global: string): string {
-  let hash = 5381;
-  const text = `${pinned}\n${global}`;
-  for (let i = 0; i < text.length; i += 1) {
-    hash = ((hash << 5) + hash + text.charCodeAt(i)) >>> 0;
-  }
-  return hash.toString(36);
+  return strongHash(`pinned:${pinned.length}:${pinned}\nglobal:${global.length}:${global}`);
 }
 
 async function loadHubWatermarks(
@@ -4320,7 +4375,10 @@ function shadowCompareAssembly(args: {
     }
   }
   if (entry.hubDispatchMode === "incremental" && entry.hubSinceMessageId !== null) {
-    rows = rows.filter((row) => row.id > (entry.hubSinceMessageId ?? 0));
+    rows = rows.filter(
+      (row) =>
+        row.id > (entry.hubSinceMessageId ?? 0) && row.memberId !== member.id,
+    );
   }
   const expectedIds = rows.map((row) => row.id);
   const actualIds = entry.contextMessages.map((row) => row.id);
@@ -4372,6 +4430,7 @@ async function recordContextLedgerShadow(
   try {
     const db = ctx.db<typeof schema>();
     const summaryVersion = await latestSummaryVersion(ctx, args.session.id);
+    const assemblyMode = await loadContextAssemblyMode(ctx);
     const channel =
       args.session.directMemberId === null
         ? await loadSessionChannel(ctx, args.session.id).catch(() => null)
@@ -4430,16 +4489,17 @@ async function recordContextLedgerShadow(
         .onConflictDoNothing()
         .returning({ id: schema.contextDispatchSnapshots.id });
       const ledgerValues = {
+        // 全局回滚 legacy 时所有行保持 shadow，不被 Hub 行改回 live。
         mode:
-          entry.route === "hub" || entry.assemblyMode === "ledger"
-            ? ("live" as const)
-            : ("shadow" as const),
-        watermarkMessageId:
-          watermarkAfter !== null &&
-          (existing?.watermarkMessageId == null ||
-            watermarkAfter > existing.watermarkMessageId)
-            ? watermarkAfter
-            : (existing?.watermarkMessageId ?? watermarkAfter),
+          assemblyMode === "legacy"
+            ? ("shadow" as const)
+            : entry.route === "hub" || entry.assemblyMode === "ledger"
+              ? ("live" as const)
+              : ("shadow" as const),
+        // 派发尚未确认成功（甚至可能降级截断）时不推进账本水位；
+        // Hub 真水位由 advanceHubWatermark 在真发后推进，快照里
+        // 的 watermarkAfter 只是本次组装覆盖到的位置。
+        watermarkMessageId: existing?.watermarkMessageId ?? null,
         summaryText: args.session.contextSummary,
         summaryUpToMessageId: args.session.summaryUpToMessageId,
         summaryVersion,
@@ -4479,6 +4539,26 @@ async function recordContextLedgerShadow(
   }
 }
 
+async function deleteBlobIfUnreferenced(
+  ctx: Ctx,
+  blobKey: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const [attachmentRef] = await db
+    .select({ id: schema.attachments.id })
+    .from(schema.attachments)
+    .where(eq(schema.attachments.blobKey, blobKey))
+    .limit(1);
+  if (attachmentRef) return;
+  const [claimRef] = await db
+    .select({ claimKey: schema.imageGenerationClaims.claimKey })
+    .from(schema.imageGenerationClaims)
+    .where(eq(schema.imageGenerationClaims.resultBlobKey, blobKey))
+    .limit(1);
+  if (claimRef) return;
+  await ctx.blobs.delete(blobKey).catch(() => undefined);
+}
+
 async function deleteSessionAttachments(
   ctx: Ctx,
   sessionId: number,
@@ -4497,16 +4577,21 @@ async function deleteSessionAttachments(
       .where(
         and(
           eq(schema.attachments.blobKey, row.blobKey),
-          ne(schema.attachments.sessionId, sessionId),
+          or(
+            ne(schema.attachments.sessionId, sessionId),
+            isNull(schema.attachments.sessionId),
+          ),
         ),
       )
       .limit(1);
     if (others.length > 0) continue;
-    try {
-      await ctx.blobs.delete(row.blobKey);
-    } catch {
-      // Already gone; row cleanup below still applies.
-    }
+    const [claimRef] = await db
+      .select({ claimKey: schema.imageGenerationClaims.claimKey })
+      .from(schema.imageGenerationClaims)
+      .where(eq(schema.imageGenerationClaims.resultBlobKey, row.blobKey))
+      .limit(1);
+    if (claimRef) continue;
+    await ctx.blobs.delete(row.blobKey).catch(() => undefined);
   }
   await db
     .delete(schema.attachments)
@@ -4571,8 +4656,19 @@ async function deleteSessionOperations(
       .delete(schema.contextDispatchSnapshots)
       .where(eq(schema.contextDispatchSnapshots.sessionId, sessionId)),
   ];
+  const claimRows = await db
+    .select({ resultBlobKey: schema.imageGenerationClaims.resultBlobKey })
+    .from(schema.imageGenerationClaims)
+    .where(
+      inArray(schema.imageGenerationClaims.anchorMessageId, messageIdQuery),
+    );
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
+  for (const key of new Set(
+    claimRows.map((row) => row.resultBlobKey).filter(Boolean) as string[],
+  )) {
+    await deleteBlobIfUnreferenced(ctx, key);
+  }
 }
 
 async function loadSessionHistory(
@@ -4975,10 +5071,12 @@ async function storeReplyAttachment(
   const safeName = filename.replace(/[^\w.\-()\u3400-\u9fff]+/g, "_");
   const blobKey = `attachments/${args.sessionId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${safeName}`;
   await ctx.blobs.put(blobKey, bytes, { contentType: mimeType });
-  const [created] = await db
-    .insert(schema.attachments)
-    .values({
-      messageId: args.messageId,
+  let created: typeof schema.attachments.$inferSelect | undefined;
+  try {
+    [created] = await db
+      .insert(schema.attachments)
+      .values({
+        messageId: args.messageId,
       sessionId: args.sessionId,
       blobKey,
       filename,
@@ -4986,10 +5084,17 @@ async function storeReplyAttachment(
       sizeBytes: bytes.length,
       kind,
       textContent,
-      origin: args.origin ?? "",
-    })
-    .returning();
-  if (!created) throw new Error("附件没能存下来");
+        origin: args.origin ?? "",
+      })
+      .returning();
+  } catch (error) {
+    await ctx.blobs.delete(blobKey).catch(() => undefined);
+    throw error;
+  }
+  if (!created) {
+    await ctx.blobs.delete(blobKey).catch(() => undefined);
+    throw new Error("附件没能存下来");
+  }
   return created.id;
 }
 
@@ -5209,7 +5314,7 @@ async function postSeatReply(
     const sessionRow = await loadSession(ctx, sessionId);
     const merged = [
       ...new Set([...parseRecallIds(sessionRow.recallMessageIds), ...recallAccepted]),
-    ].slice(0, 8);
+    ].slice(-8); // 超上限保留最新，不静默丢新钉入
     await db
       .update(schema.sessions)
       .set({ recallMessageIds: JSON.stringify(merged), updatedAt: new Date() })
@@ -9185,6 +9290,21 @@ async function directChatCall(
     return { content: content.trim(), reasoning: reasoning.trim(), usage };
   };
 
+  const isContextLengthError = (text: string): boolean =>
+    /context[_ ]?length|maximum context|too many tokens|token limit|input.*too long|上下文.*(超|过长)|超过.*上下文/i.test(
+      text,
+    );
+  const trimmedAssemblyText = (): string => {
+    const recent = assembly.contextMessages.slice(-12);
+    return [
+      assembly.systemContext,
+      "「上下文超窗降级：更早原文已省略，只保留最近对话与当前问题；关键信息缺失时请明确说明，不要编造」",
+      recent.map((entry) => entry.text || `${entry.senderName}：${entry.content}`).join("\n\n"),
+      `「用户当前问题（原文，未改写）」\n${deliveryNote}${assembly.currentText}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  };
   try {
     let result: ChatResult;
     try {
@@ -9207,8 +9327,12 @@ async function directChatCall(
         } catch (legacyError) {
           const legacyStatus = (legacyError as { status?: number })?.status;
           if (legacyStatus !== 400 && legacyStatus !== 422) throw legacyError;
+          const legacyMessage =
+            legacyError instanceof Error ? legacyError.message : "";
           result = await streamOnce(
-            buildPayload(false, false, true, imagesRejectedText),
+            isContextLengthError(legacyMessage)
+              ? buildPayload(false, true, true, trimmedAssemblyText(), false)
+              : buildPayload(false, false, true, imagesRejectedText, false),
           );
         }
       }
@@ -9279,12 +9403,21 @@ async function directChatCall(
         url,
         method: "POST",
         apiKey,
-        body: buildPayload(
-          false,
-          false,
-          isGeminiSeat(member),
-          imagesRejectedText,
-        ),
+        body: isContextLengthError(result.bodyText)
+          ? buildPayload(
+              false,
+              true,
+              isGeminiSeat(member),
+              trimmedAssemblyText(),
+              false,
+            )
+          : buildPayload(
+              false,
+              false,
+              isGeminiSeat(member),
+              imagesRejectedText,
+              false,
+            ),
         timeoutMs: 240_000,
         allowedHost: endpointHost,
       });
@@ -12200,8 +12333,9 @@ async function performSend(
         textAssemblies.length > 0 &&
         session.contextScope !== "question" &&
         (session.summaryStatus !== "pending" ||
-          !session.summaryUpdatedAt ||
-          Date.now() - session.summaryUpdatedAt.getTime() > 30 * 60_000) &&
+          !session.summaryRequestedAt ||
+          Date.now() - session.summaryRequestedAt.getTime() >
+            30 * 60_000) &&
         (maxAssembledTokens >= effectiveCompactTokens ||
           overWindow.size > 0 ||
           // 账本已省略更早原文且摘要还没覆盖到省略点：请求总管
@@ -12224,7 +12358,7 @@ async function performSend(
             .set({
               summaryStatus: "pending",
               summaryRequestedUpToMessageId: cutoff.upToMessageId,
-              summaryUpdatedAt: new Date(),
+              summaryRequestedAt: new Date(),
               updatedAt: new Date(),
             })
             .where(eq(schema.sessions.id, session.id));
@@ -14796,10 +14930,6 @@ async function runImageRegenInPlace(
         `（旧版本图片，附件 ${oldAttachments.map((row) => `#${row.id}`).join("、") || "无"}，已原地替换）`,
       editedAt: new Date().toISOString(),
     });
-    await db
-      .update(schema.attachments)
-      .set({ messageId: null, origin: "superseded" })
-      .where(eq(schema.attachments.messageId, reply.id));
     const newAttachmentIds: number[] = [];
     for (const image of generated.images.slice(0, 1)) {
       newAttachmentIds.push(
@@ -14812,6 +14942,18 @@ async function runImageRegenInPlace(
           origin: "generated",
         }),
       );
+    }
+    // 新图落库成功后才卸旧图：中途失败旧图仍绑在原消息上。
+    if (oldAttachments.length > 0) {
+      await db
+        .update(schema.attachments)
+        .set({ messageId: null, origin: "superseded" })
+        .where(
+          inArray(
+            schema.attachments.id,
+            oldAttachments.map((row) => row.id),
+          ),
+        );
     }
     const durationMs = Date.now() - startedMs;
     await db
@@ -15333,6 +15475,9 @@ export const Actions = {
       // 手改过的标题）。只对占位名会话逐个查第一条，不扫全表。
       for (const session of sessionRows) {
         if (!isAutoTitle(session.title)) continue;
+        const checkedAt = autoTitleCheckedAt.get(session.id) ?? 0;
+        if (Date.now() - checkedAt < 5 * 60_000) continue;
+        autoTitleCheckedAt.set(session.id, Date.now());
         const firstUsers = await db
           .select({ content: schema.messages.content })
           .from(schema.messages)
@@ -15769,6 +15914,7 @@ export const Actions = {
               assembledRecallTokens: 0,
               assembledAttachmentTokens: 0,
               assembledAttachmentCount: 0,
+              assembledIdentityTokens: 0,
               assemblyMode: "ledger" as const,
               ledgerOmittedCount: 0,
             },
@@ -15994,6 +16140,7 @@ export const Actions = {
             or(
               eq(schema.appMeta.key, `hub-session-channel:${args.id}`),
               like(schema.appMeta.key, `hub-watermark:%:${args.id}`),
+              like(schema.appMeta.key, `identity-doc-sent:%:${args.id}`),
             ),
           ),
         db.delete(schema.messages).where(eq(schema.messages.sessionId, args.id)),
@@ -16209,6 +16356,7 @@ export const Actions = {
             summaryUpdatedAt: null,
             summaryStatus: "none",
             summaryRequestedUpToMessageId: null,
+            summaryRequestedAt: null,
           })
           .where(eq(schema.sessions.id, session.id));
       }
@@ -16391,7 +16539,7 @@ export const Actions = {
         .insert(schema.sessions)
         .values({
           title,
-          directMemberId: source.directMemberId,
+          directMemberId: null, // 分支是独立会话：复制 directMemberId 会撞 sessions_direct_member_unique；原成员作默认回复者继承（见 draftTargetIds）
           forkedFromSessionId: source.id,
           forkedFromMessageId: args.upToMessageId,
           modelSelections: source.modelSelections,
@@ -16407,6 +16555,10 @@ export const Actions = {
           contextCompactTokens: source.contextCompactTokens,
           toolsEnabled: source.toolsEnabled,
           debateEnabled: source.debateEnabled,
+          draftTargetIds:
+            source.directMemberId !== null
+              ? JSON.stringify([source.directMemberId])
+              : source.draftTargetIds,
         })
         .returning();
       if (!created) throw new Error("分支会话没能创建");
@@ -16481,15 +16633,22 @@ export const Actions = {
       // Attachments: copy rows sharing the same blob bytes (deletion
       // guards shared keys), bound to the copied messages.
       if (copied.length > 0) {
-        const attachmentRows = await db
-          .select()
-          .from(schema.attachments)
-          .where(
-            inArray(
-              schema.attachments.messageId,
-              copied.map((row) => row.id),
-            ),
+        // 分块查附件，避免超长会话 inArray 撞绑定参数上限。
+        const attachmentRows: (typeof schema.attachments.$inferSelect)[] = [];
+        const copiedIds = copied.map((row) => row.id);
+        for (let i = 0; i < copiedIds.length; i += 400) {
+          attachmentRows.push(
+            ...(await db
+              .select()
+              .from(schema.attachments)
+              .where(
+                inArray(
+                  schema.attachments.messageId,
+                  copiedIds.slice(i, i + 400),
+                ),
+              )),
           );
+        }
         for (const attachment of attachmentRows) {
           const newMessageId =
             attachment.messageId !== null ? idMap.get(attachment.messageId) : undefined;
@@ -18292,10 +18451,12 @@ export const Actions = {
       const safeName = args.filename.replace(/[^\w.\-()\u3400-\u9fff]+/g, "_");
       const blobKey = `attachments/${args.sessionId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${safeName}`;
       await ctx.blobs.put(blobKey, bytes, { contentType: mimeType });
-      const [created] = await db
-        .insert(schema.attachments)
-        .values({
-          messageId: null,
+      let created: typeof schema.attachments.$inferSelect | undefined;
+      try {
+        [created] = await db
+          .insert(schema.attachments)
+          .values({
+            messageId: null,
           sessionId: args.sessionId,
           blobKey,
           filename: args.filename,
@@ -18303,10 +18464,17 @@ export const Actions = {
           sizeBytes: bytes.length,
           kind,
           textContent,
-          origin: "upload",
-        })
-        .returning();
-      if (!created) throw new Error("附件没存下来，请再试一次");
+            origin: "upload",
+          })
+          .returning();
+      } catch (error) {
+        await ctx.blobs.delete(blobKey).catch(() => undefined);
+        throw error;
+      }
+      if (!created) {
+        await ctx.blobs.delete(blobKey).catch(() => undefined);
+        throw new Error("附件没存下来，请再试一次");
+      }
       return { attachment: await toAttachment(ctx, created, false) };
     },
   }),
@@ -18340,18 +18508,7 @@ export const Actions = {
       if (deleted.length === 0) {
         throw new Error("已发送的附件不能删除");
       }
-      const stillReferenced = await db
-        .select({ id: schema.attachments.id })
-        .from(schema.attachments)
-        .where(eq(schema.attachments.blobKey, row.blobKey))
-        .limit(1);
-      if (stillReferenced.length === 0) {
-        try {
-          await ctx.blobs.delete(row.blobKey);
-        } catch {
-          // Blob already gone; the row removal is what matters.
-        }
-      }
+      await deleteBlobIfUnreferenced(ctx, row.blobKey);
       return { ok: true };
     },
   }),
@@ -18436,7 +18593,7 @@ export const Actions = {
         .set({
           summaryStatus: "pending",
           summaryRequestedUpToMessageId: cutoff.upToMessageId,
-          summaryUpdatedAt: new Date(),
+          summaryRequestedAt: new Date(),
           updatedAt: new Date(),
         })
         .where(eq(schema.sessions.id, session.id));
@@ -18502,6 +18659,7 @@ export const Actions = {
           summaryUpdatedAt: new Date(),
           summaryStatus: "ready",
           summaryRequestedUpToMessageId: null,
+          summaryRequestedAt: null,
           updatedAt: new Date(),
         })
         .where(eq(schema.sessions.id, session.id));
@@ -18543,6 +18701,7 @@ export const Actions = {
           summaryUpdatedAt: null,
           summaryStatus: "none",
           summaryRequestedUpToMessageId: null,
+          summaryRequestedAt: null,
           updatedAt: new Date(),
         })
         .where(eq(schema.sessions.id, session.id));
@@ -18553,7 +18712,7 @@ export const Actions = {
         context: contextInfoOf(updated, history, {
           globalContext: await loadGlobalContext(ctx),
           members: await loadMembers(ctx),
-          summaryVersion: await latestSummaryVersion(ctx, updated.id),
+          summaryVersion: 0,
           assemblyMode: await loadContextAssemblyMode(ctx),
         }),
       };
@@ -18659,6 +18818,7 @@ export const Actions = {
           summaryUpdatedAt: new Date(),
           summaryStatus: "ready",
           summaryRequestedUpToMessageId: null,
+          summaryRequestedAt: null,
           updatedAt: new Date(),
         })
         .where(eq(schema.sessions.id, session.id));
@@ -18721,7 +18881,7 @@ export const Actions = {
             ...parseRecallIds(session.recallMessageIds),
             ...valid.map((row) => row.id),
           ]),
-        ].slice(0, 8);
+        ].slice(-8); // 超上限保留最新，不静默丢新钉入
       }
       await db
         .update(schema.sessions)
@@ -19598,13 +19758,22 @@ export const Actions = {
             summaryUpdatedAt: null,
             summaryStatus: "none",
             summaryRequestedUpToMessageId: null,
+            summaryRequestedAt: null,
             recallMessageIds: "[]",
             draftText: "",
           })
           .where(eq(schema.sessions.id, args.sessionId)),
         db
           .delete(schema.appMeta)
-          .where(like(schema.appMeta.key, `hub-watermark:%:${args.sessionId}`)),
+          .where(
+            or(
+              like(schema.appMeta.key, `hub-watermark:%:${args.sessionId}`),
+              like(
+                schema.appMeta.key,
+                `identity-doc-sent:%:${args.sessionId}`,
+              ),
+            ),
+          ),
       ]);
       await touchSession(ctx, args.sessionId);
       ctx.invalidateQueries();
@@ -19871,50 +20040,48 @@ export const Actions = {
       const existing = members.find((member) => member.id === args.id);
       if (!existing) throw new Error("找不到这位成员，可能已被删除");
       if (existing.isBuiltin) throw new Error("初始成员不能删除，可以停用");
-      await db
-        .update(schema.messages)
-        .set({ memberId: null })
-        .where(eq(schema.messages.memberId, args.id));
-      // 清运营引用：1v1 会话解除绑定、任务/审批解绑、派发与
-      // 链步骤取消、排队目标剔除，不留孤儿堵队列。
-      await db
-        .update(schema.sessions)
-        .set({ directMemberId: null })
-        .where(eq(schema.sessions.directMemberId, args.id));
-      await db
-        .update(schema.tasks)
-        .set({ assigneeMemberId: null })
-        .where(eq(schema.tasks.assigneeMemberId, args.id));
-      await db
-        .update(schema.approvals)
-        .set({ memberId: null })
-        .where(eq(schema.approvals.memberId, args.id));
-      await db
-        .update(schema.directDispatches)
-        .set({ status: "cancelled", error: "成员已删除", leaseExpiresAt: null, updatedAt: new Date() })
-        .where(and(eq(schema.directDispatches.memberId, args.id), inArray(schema.directDispatches.status, ["pending", "processing"])));
-      await db
-        .update(schema.hubDispatches)
-        .set({ status: "failed", error: "成员已删除", updatedAt: new Date() })
-        .where(and(eq(schema.hubDispatches.memberId, args.id), inArray(schema.hubDispatches.status, ["pending", "processing"])));
-      await db
-        .update(schema.chainSteps)
-        .set({ status: "cancelled", error: "成员已删除", updatedAt: new Date() })
-        .where(and(eq(schema.chainSteps.memberId, args.id), inArray(schema.chainSteps.status, ["pending", "dispatching", "running", "failed"])));
       const queuedRows = await db
         .select()
         .from(schema.queuedSends)
         .where(eq(schema.queuedSends.status, "pending"));
+      const sessionRows = await db.select().from(schema.sessions);
+      const claimRows = await db
+        .select({ resultBlobKey: schema.imageGenerationClaims.resultBlobKey })
+        .from(schema.imageGenerationClaims)
+        .where(eq(schema.imageGenerationClaims.memberId, args.id));
+      const statements: BatchItem<"sqlite">[] = [
+        db.update(schema.messages).set({ memberId: null }).where(eq(schema.messages.memberId, args.id)),
+        db.update(schema.sessions).set({ directMemberId: null }).where(eq(schema.sessions.directMemberId, args.id)),
+        db.update(schema.tasks).set({ assigneeMemberId: null }).where(eq(schema.tasks.assigneeMemberId, args.id)),
+        db.update(schema.approvals).set({ memberId: null }).where(eq(schema.approvals.memberId, args.id)),
+        db.update(schema.directDispatches).set({ status: "cancelled", error: "成员已删除", leaseExpiresAt: null, updatedAt: new Date() }).where(and(eq(schema.directDispatches.memberId, args.id), inArray(schema.directDispatches.status, ["pending", "processing"]))),
+        db.update(schema.hubDispatches).set({ status: "failed", error: "成员已删除", updatedAt: new Date() }).where(and(eq(schema.hubDispatches.memberId, args.id), inArray(schema.hubDispatches.status, ["pending", "processing"]))),
+        db.update(schema.chainSteps).set({ status: "cancelled", error: "成员已删除", updatedAt: new Date() }).where(and(eq(schema.chainSteps.memberId, args.id), inArray(schema.chainSteps.status, ["pending", "dispatching", "running", "failed"]))),
+        db.update(schema.discussionRuns).set({ hostMemberId: null }).where(eq(schema.discussionRuns.hostMemberId, args.id)),
+        db.delete(schema.discussionTurns).where(eq(schema.discussionTurns.memberId, args.id)),
+        db.delete(schema.memberSessionContext).where(eq(schema.memberSessionContext.memberId, args.id)),
+        db.delete(schema.contextDispatchSnapshots).where(eq(schema.contextDispatchSnapshots.memberId, args.id)),
+        db.delete(schema.imageGenerationClaims).where(eq(schema.imageGenerationClaims.memberId, args.id)),
+        db.delete(schema.appMeta).where(or(like(schema.appMeta.key, `identity-doc-sent:${args.id}:%`), eq(schema.appMeta.key, `hub-level:${args.id}`), like(schema.appMeta.key, `hub-watermark:${args.id}:%`))),
+      ];
       for (const row of queuedRows) {
         const ids = parseTargetIds(row.targetMemberIds);
         if (ids.includes(args.id)) {
-          await db
-            .update(schema.queuedSends)
-            .set({ targetMemberIds: JSON.stringify(ids.filter((id) => id !== args.id)) })
-            .where(eq(schema.queuedSends.id, row.id));
+          statements.push(db.update(schema.queuedSends).set({ targetMemberIds: JSON.stringify(ids.filter((id) => id !== args.id)) }).where(eq(schema.queuedSends.id, row.id)));
         }
       }
-      await db.delete(schema.members).where(eq(schema.members.id, args.id));
+      for (const row of sessionRows) {
+        const ids = parseTargetIds(row.draftTargetIds);
+        if (ids.includes(args.id)) {
+          statements.push(db.update(schema.sessions).set({ draftTargetIds: JSON.stringify(ids.filter((id) => id !== args.id)) }).where(eq(schema.sessions.id, row.id)));
+        }
+      }
+      statements.push(db.delete(schema.members).where(eq(schema.members.id, args.id)));
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      for (const key of new Set(claimRows.map((row) => row.resultBlobKey).filter(Boolean) as string[])) {
+        await deleteBlobIfUnreferenced(ctx, key);
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -21912,7 +22079,7 @@ export const Actions = {
           WHERE superseded_at IS NULL
             AND sender_type != 'system'
             AND session_id IS NOT NULL
-            AND (content LIKE ${likePattern} ESCAPE '\' OR sender_name LIKE ${likePattern} ESCAPE '\')
+            AND (content LIKE ${likePattern} ESCAPE '\\' OR sender_name LIKE ${likePattern} ESCAPE '\\')
           ORDER BY id DESC
           LIMIT ${args.limit * 2}
         `);
@@ -22028,6 +22195,23 @@ export const Actions = {
                 },
                 durationMs: row.durationMs,
                 picked: row.pickedAt !== null,
+                memberId: row.memberId,
+                targetMemberIds: parseTargetIds(row.targetMemberIds),
+                targetModels: parseTargetModels(row.targetModels),
+                replyToId: row.replyToId,
+                quote:
+                  row.quoteMessageId !== null
+                    ? {
+                        messageId: row.quoteMessageId,
+                        senderName: row.quoteSenderName,
+                        excerpt: row.quoteExcerpt,
+                      }
+                    : null,
+                editHistory: parseEditHistory(row.editHistory),
+                reasoningText: row.reasoningText,
+                toolTrace: row.toolTrace,
+                skillName: row.skillName,
+                supersededAt: row.supersededAt?.toISOString() ?? null,
                 attachments: (attachmentsByMessage.get(row.id) ?? []).map(
                   (attachment) => ({
                     filename: attachment.filename,
@@ -22075,9 +22259,51 @@ export const Actions = {
           "",
           `_${when}_`,
           "",
-          row.content || "（无文字内容）",
-          "",
         );
+        if (row.quoteMessageId !== null && row.quoteExcerpt) {
+          lines.push(
+            `> 引用 ${row.quoteSenderName}（#${row.quoteMessageId}）：${row.quoteExcerpt}`,
+            "",
+          );
+        }
+        lines.push(row.content || "（无文字内容）", "");
+        if (row.reasoningText.trim()) {
+          lines.push(
+            "<details><summary>思考过程</summary>",
+            "",
+            row.reasoningText.trim(),
+            "",
+            "</details>",
+            "",
+          );
+        }
+        const toolTrace = parseToolTrace(row.toolTrace);
+        if (toolTrace.length > 0) {
+          lines.push(
+            "<details><summary>工具轨迹</summary>",
+            "",
+            ...toolTrace.map(
+              (entry) =>
+                `- ${entry.tool}${entry.argsSummary ? `（${entry.argsSummary}）` : ""}${entry.resultSummary ? `：${entry.resultSummary}` : ""}`,
+            ),
+            "",
+            "</details>",
+            "",
+          );
+        }
+        const editHistory = parseEditHistory(row.editHistory);
+        if (editHistory.length > 0) {
+          lines.push(
+            "<details><summary>编辑历史</summary>",
+            "",
+            ...editHistory.map(
+              (entry, index) => `${index + 1}. ${entry.content}`,
+            ),
+            "",
+            "</details>",
+            "",
+          );
+        }
         for (const attachment of attachmentsByMessage.get(row.id) ?? []) {
           lines.push(`- 附件：${attachment.filename}（${attachment.mimeType}）`);
         }
@@ -22108,6 +22334,7 @@ export const Actions = {
           sessionId: z.number(),
           sessionTitle: z.string(),
           messageId: z.number(),
+          memberId: z.number().nullable(),
           senderName: z.string(),
           senderModel: z.string(),
           createdAt: z.string(),
@@ -22172,6 +22399,7 @@ export const Actions = {
           sessionId: message.sessionId,
           sessionTitle: titleById.get(message.sessionId) ?? "会话",
           messageId: message.id,
+          memberId: message.memberId,
           senderName: message.senderName,
           senderModel: message.senderModel,
           createdAt: row.createdAt.toISOString(),
@@ -22252,6 +22480,396 @@ export const Actions = {
         .where(eq(schema.messages.id, message.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  getDbHealth: defineAction({
+    description:
+      "数据库健康只读报告：各表行数、孤儿附件/生图账本、附件引用字节量、FTS5 全文索引状态。只读，不删任何数据。",
+    request: z.object({}),
+    response: z.object({
+      tables: z.array(z.object({ name: z.string(), rows: z.number() })),
+      orphanDraftAttachments: z.number(),
+      supersededAttachments: z.number(),
+      orphanClaims: z.number(),
+      attachmentBytes: z.number(),
+      ftsRows: z.number().nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(ctx);
+      const count = async (query: ReturnType<typeof sql>) => {
+        const [row] = await db.all<{ n: number }>(query);
+        return row?.n ?? 0;
+      };
+      const tableQueries: [string, ReturnType<typeof sql>][] = [
+        ["members", sql`SELECT COUNT(*) AS n FROM members`],
+        ["sessions", sql`SELECT COUNT(*) AS n FROM sessions`],
+        ["messages", sql`SELECT COUNT(*) AS n FROM messages`],
+        ["attachments", sql`SELECT COUNT(*) AS n FROM attachments`],
+        ["hub_dispatches", sql`SELECT COUNT(*) AS n FROM hub_dispatches`],
+        ["direct_dispatches", sql`SELECT COUNT(*) AS n FROM direct_dispatches`],
+        ["queued_sends", sql`SELECT COUNT(*) AS n FROM queued_sends`],
+        ["chain_runs", sql`SELECT COUNT(*) AS n FROM chain_runs`],
+        ["chain_steps", sql`SELECT COUNT(*) AS n FROM chain_steps`],
+        ["discussion_runs", sql`SELECT COUNT(*) AS n FROM discussion_runs`],
+        ["discussion_turns", sql`SELECT COUNT(*) AS n FROM discussion_turns`],
+        ["summary_versions", sql`SELECT COUNT(*) AS n FROM summary_versions`],
+        ["context_dispatch_snapshots", sql`SELECT COUNT(*) AS n FROM context_dispatch_snapshots`],
+        ["member_session_context", sql`SELECT COUNT(*) AS n FROM member_session_context`],
+        ["image_generation_claims", sql`SELECT COUNT(*) AS n FROM image_generation_claims`],
+        ["image_regen_jobs", sql`SELECT COUNT(*) AS n FROM image_regen_jobs`],
+        ["approvals", sql`SELECT COUNT(*) AS n FROM approvals`],
+        ["tasks", sql`SELECT COUNT(*) AS n FROM tasks`],
+        ["app_meta", sql`SELECT COUNT(*) AS n FROM app_meta`],
+      ];
+      const tables = [];
+      for (const [name, query] of tableQueries) {
+        tables.push({ name, rows: await count(query) });
+      }
+      let ftsRows: number | null = null;
+      try {
+        ftsRows = await count(sql`SELECT COUNT(*) AS n FROM messages_fts`);
+      } catch {
+        ftsRows = null;
+      }
+      const [bytesRow] = await db.all<{ n: number }>(
+        sql`SELECT COALESCE(SUM(size_bytes),0) AS n FROM attachments`,
+      );
+      return {
+        tables,
+        orphanDraftAttachments: await count(
+          sql`SELECT COUNT(*) AS n FROM attachments WHERE message_id IS NULL AND origin != 'superseded'`,
+        ),
+        supersededAttachments: await count(
+          sql`SELECT COUNT(*) AS n FROM attachments WHERE origin = 'superseded'`,
+        ),
+        orphanClaims: await count(
+          sql`SELECT COUNT(*) AS n FROM image_generation_claims c LEFT JOIN messages m ON m.id = c.anchor_message_id WHERE m.id IS NULL`,
+        ),
+        attachmentBytes: bytesRow?.n ?? 0,
+        ftsRows,
+      };
+    },
+  }),
+
+  runDbMaintenance: defineAction({
+    description:
+      "数据库维护清理：删除超过保留天数的终态运营行（排队/派发/链/讨论/生图任务/上下文快照）、每会话只留最近 10 个摘要版本、清理超期废稿与被替换旧图附件及其无引用 blob，可选重建 FTS5。dryRun=true 只报告将删数量不真删；消息与会话本身永不删。",
+    request: z.object({
+      retentionDays: z.number().int().min(7).max(3650).default(90),
+      dryRun: z.boolean().default(true),
+      rebuildFts: z.boolean().default(false),
+    }),
+    response: z.object({
+      dryRun: z.boolean(),
+      deleted: z.array(z.object({ name: z.string(), rows: z.number() })),
+      ftsRebuilt: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(ctx);
+      const cutoff = new Date(Date.now() - args.retentionDays * 86_400_000);
+      const deleted: { name: string; rows: number }[] = [];
+      const prune = async (
+        name: string,
+        countRows: () => Promise<number>,
+        deleteRows: () => Promise<number>,
+      ) => {
+        const rows = args.dryRun ? await countRows() : await deleteRows();
+        deleted.push({ name, rows });
+      };
+      const countWhere = async (
+        table:
+          | typeof schema.queuedSends
+          | typeof schema.directDispatches
+          | typeof schema.hubDispatches
+          | typeof schema.imageRegenJobs,
+        statuses: string[],
+      ) => {
+        const rows = await db
+          .select({ id: table.id })
+          .from(table)
+          .where(
+            and(
+              inArray(table.status, statuses as never[]),
+              lt(table.updatedAt, cutoff),
+            ),
+          );
+        return rows.length;
+      };
+      const countSnapshots = async () =>
+        (
+          await db
+            .select({ id: schema.contextDispatchSnapshots.id })
+            .from(schema.contextDispatchSnapshots)
+            .where(lt(schema.contextDispatchSnapshots.createdAt, cutoff))
+        ).length;
+      await prune(
+        "queued_sends",
+        () => countWhere(schema.queuedSends, ["sent", "cancelled", "failed"]),
+        async () =>
+          (
+            await db
+              .delete(schema.queuedSends)
+              .where(
+                and(
+                  inArray(schema.queuedSends.status, ["sent", "cancelled", "failed"]),
+                  lt(schema.queuedSends.updatedAt, cutoff),
+                ),
+              )
+              .returning({ id: schema.queuedSends.id })
+          ).length,
+      );
+      await prune(
+        "direct_dispatches",
+        () => countWhere(schema.directDispatches, ["done", "failed", "relayed", "cancelled"]),
+        async () =>
+          (
+            await db
+              .delete(schema.directDispatches)
+              .where(
+                and(
+                  inArray(schema.directDispatches.status, ["done", "failed", "relayed", "cancelled"]),
+                  lt(schema.directDispatches.updatedAt, cutoff),
+                ),
+              )
+              .returning({ id: schema.directDispatches.id })
+          ).length,
+      );
+      await prune(
+        "hub_dispatches",
+        () => countWhere(schema.hubDispatches, ["done", "failed"]),
+        async () =>
+          (
+            await db
+              .delete(schema.hubDispatches)
+              .where(
+                and(
+                  inArray(schema.hubDispatches.status, ["done", "failed"]),
+                  lt(schema.hubDispatches.updatedAt, cutoff),
+                ),
+              )
+              .returning({ id: schema.hubDispatches.id })
+          ).length,
+      );
+      await prune(
+        "context_dispatch_snapshots",
+        countSnapshots,
+        async () =>
+          (
+            await db
+              .delete(schema.contextDispatchSnapshots)
+              .where(lt(schema.contextDispatchSnapshots.createdAt, cutoff))
+              .returning({ id: schema.contextDispatchSnapshots.id })
+          ).length,
+      );
+      await prune(
+        "image_regen_jobs",
+        () => countWhere(schema.imageRegenJobs, ["done", "failed"]),
+        async () =>
+          (
+            await db
+              .delete(schema.imageRegenJobs)
+              .where(
+                and(
+                  inArray(schema.imageRegenJobs.status, ["done", "failed"]),
+                  lt(schema.imageRegenJobs.updatedAt, cutoff),
+                ),
+              )
+              .returning({ id: schema.imageRegenJobs.id })
+          ).length,
+      );
+      // 链/讨论终态：先删子行再删父行（子查询）。
+      const oldChainIds = db
+        .select({ id: schema.chainRuns.id })
+        .from(schema.chainRuns)
+        .where(
+          and(
+            inArray(schema.chainRuns.status, ["done", "failed", "cancelled"]),
+            lt(schema.chainRuns.updatedAt, cutoff),
+          ),
+        );
+      const oldDiscussionIds = db
+        .select({ id: schema.discussionRuns.id })
+        .from(schema.discussionRuns)
+        .where(
+          and(
+            inArray(schema.discussionRuns.status, ["done", "cancelled", "failed"]),
+            lt(schema.discussionRuns.updatedAt, cutoff),
+          ),
+        );
+      if (!args.dryRun) {
+        await db.delete(schema.chainSteps).where(inArray(schema.chainSteps.chainId, oldChainIds));
+        await db.delete(schema.discussionTurns).where(inArray(schema.discussionTurns.discussionId, oldDiscussionIds));
+      }
+      await prune(
+        "chain_runs",
+        async () => (await oldChainIds).length,
+        async () =>
+          (
+            await db
+              .delete(schema.chainRuns)
+              .where(
+                and(
+                  inArray(schema.chainRuns.status, ["done", "failed", "cancelled"]),
+                  lt(schema.chainRuns.updatedAt, cutoff),
+                ),
+              )
+              .returning({ id: schema.chainRuns.id })
+          ).length,
+      );
+      await prune(
+        "discussion_runs",
+        async () => (await oldDiscussionIds).length,
+        async () =>
+          (
+            await db
+              .delete(schema.discussionRuns)
+              .where(
+                and(
+                  inArray(schema.discussionRuns.status, ["done", "cancelled", "failed"]),
+                  lt(schema.discussionRuns.updatedAt, cutoff),
+                ),
+              )
+              .returning({ id: schema.discussionRuns.id })
+          ).length,
+      );
+      // 摘要版本每会话留最近 10 版。
+      const versionRows = await db
+        .select()
+        .from(schema.summaryVersions)
+        .orderBy(desc(schema.summaryVersions.version));
+      const keepPerSession = new Map<number, number>();
+      const pruneVersionIds: number[] = [];
+      for (const row of versionRows) {
+        const kept = keepPerSession.get(row.sessionId) ?? 0;
+        if (kept >= 10) pruneVersionIds.push(row.id);
+        else keepPerSession.set(row.sessionId, kept + 1);
+      }
+      if (!args.dryRun) {
+        for (let i = 0; i < pruneVersionIds.length; i += 400) {
+          await db
+            .delete(schema.summaryVersions)
+            .where(inArray(schema.summaryVersions.id, pruneVersionIds.slice(i, i + 400)));
+        }
+      }
+      deleted.push({ name: "summary_versions", rows: pruneVersionIds.length });
+      // 超期废稿/被替换旧图附件 + 无引用 blob。
+      const staleAttachments = await db
+        .select()
+        .from(schema.attachments)
+        .where(
+          and(
+            isNull(schema.attachments.messageId),
+            lt(schema.attachments.createdAt, cutoff),
+          ),
+        );
+      if (!args.dryRun && staleAttachments.length > 0) {
+        for (let i = 0; i < staleAttachments.length; i += 400) {
+          await db
+            .delete(schema.attachments)
+            .where(
+              inArray(
+                schema.attachments.id,
+                staleAttachments.slice(i, i + 400).map((row) => row.id),
+              ),
+            );
+        }
+        for (const key of new Set(staleAttachments.map((row) => row.blobKey))) {
+          await deleteBlobIfUnreferenced(ctx, key);
+        }
+      }
+      deleted.push({ name: "stale_attachments", rows: staleAttachments.length });
+      let ftsRebuilt = false;
+      if (args.rebuildFts && !args.dryRun) {
+        try {
+          await db.run(sql`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`);
+          ftsRebuilt = true;
+        } catch (error) {
+          console.error("[roundtable] FTS5 重建失败", error);
+        }
+      }
+      if (!args.dryRun) ctx.invalidateQueries();
+      return { dryRun: args.dryRun, deleted, ftsRebuilt };
+    },
+  }),
+
+  exportAllData: defineAction({
+    description:
+      "全量备份导出 JSON：全部会话/消息（含编辑历史、思考、工具轨迹）/附件清单/成员配置（不含任何 Key、密文与 Hub 密码）/全局背景/技能/摘要版本。附件只含清单与 blob 键、不含字节，恢复附件本体需另行备份 blob 存储。",
+    request: z.object({}),
+    response: z.object({
+      filename: z.string(),
+      content: z.string(),
+      mimeType: z.string(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(ctx);
+      const [members, sessions, messages, attachments, skills, versions, global] =
+        await Promise.all([
+          db.select().from(schema.members),
+          db.select().from(schema.sessions),
+          db.select().from(schema.messages).orderBy(asc(schema.messages.id)),
+          db.select().from(schema.attachments).orderBy(asc(schema.attachments.id)),
+          db.select().from(schema.skills),
+          db.select().from(schema.summaryVersions),
+          loadGlobalContext(ctx),
+        ]);
+      const stamp = new Date().toISOString().slice(0, 10);
+      return {
+        filename: `cy-ai-roundtable-backup-${stamp}.json`,
+        mimeType: "application/json",
+        content: JSON.stringify(
+          {
+            exportedAt: new Date().toISOString(),
+            note: "不含 API Key、密文、Hub 密码；附件只含清单与 blobKey，不含字节。",
+            globalContext: global,
+            members: members.map((member) => ({
+              id: member.id,
+              name: member.name,
+              role: member.role,
+              kind: member.kind,
+              providerType: member.providerType,
+              modelName: member.modelName,
+              modelOptions: member.modelOptions,
+              selectedModel: member.selectedModel,
+              accountName: member.accountName,
+              endpointUrl: member.endpointUrl,
+              connectionStatus: member.connectionStatus,
+              enabled: member.enabled,
+              hidden: member.hidden,
+              isBuiltin: member.isBuiltin,
+              isHost: member.isHost,
+              soulText: member.soulText,
+              identityDoc: member.identityDoc,
+              color: member.color,
+              symbol: member.symbol,
+              sortOrder: member.sortOrder,
+            })),
+            sessions,
+            messages,
+            attachments: attachments.map((row) => ({
+              id: row.id,
+              messageId: row.messageId,
+              sessionId: row.sessionId,
+              blobKey: row.blobKey,
+              filename: row.filename,
+              mimeType: row.mimeType,
+              sizeBytes: row.sizeBytes,
+              kind: row.kind,
+              origin: row.origin,
+              textContent: row.textContent,
+              createdAt: row.createdAt,
+            })),
+            skills,
+            summaryVersions: versions,
+          },
+          null,
+          2,
+        ),
+      };
     },
   }),
 
