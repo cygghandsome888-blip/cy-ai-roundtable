@@ -14,7 +14,7 @@ Hub 直连，外部模型（DeepSeek / GLM / OpenAI / Gemini 及生图座位）A
 - `server/src/` — 服务端 actions、Hub 客户端、特权层、工具与 Skills
 - `drizzle/` — 数据库迁移（仅结构与必要的清理语句）
 - `space.json` — 空间元数据
-- `tests/` — 固定断言脚本（迁移 journal 递增/旧库续跑、MP4 转封装边界）
+- `tests/` — 固定断言脚本（迁移 journal 递增/旧库续跑、MP4 转封装边界、残余项专项断言）
 
 ## 本快照不含
 

@@ -545,7 +545,7 @@ const approvalSchema = z.object({
   decisionNote: z.string(),
   relayStatus: z.enum(["none", "pending", "relayed"]),
   decisionId: z.string().nullable().default(null),
-  decisionSyncStatus: z.enum(["none", "pending", "syncing", "synced", "failed"]).default("none"),
+  decisionSyncStatus: z.enum(["none", "pending", "syncing", "synced", "failed", "unknown"]).default("none"),
   decisionSyncError: z.string().nullable().default(null),
   createdAt: z.string(),
   decidedAt: z.string().nullable(),
@@ -5258,6 +5258,64 @@ function toApproval(
     createdAt: row.createdAt.toISOString(),
     decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
   };
+}
+
+// Hub /respond 没有已知的幂等键契约（hub.ts 只核实了
+// {action,note} 请求体；加未知字段可能被 FastAPI 校验拒绝，
+// 不猜）。端到端幂等靠对账：GET /api/interactions 的
+// item.status 是 Hub 侧真实状态（syncHub 镜像审批就靠它），
+// 重发 respond 前先查——Hub 已是同一决定就只补本地落账、
+// 不再 POST；Hub 仍 pending 才说明上次没被处理、可安全发；
+// Hub 是相反决定或查不到/查失败一律不盲发，落 unknown
+// 待人工确认。
+type HubDecisionReconcile =
+  | { kind: "already"; hubStatus: string }
+  | { kind: "pending" }
+  | { kind: "conflict"; hubStatus: string }
+  | { kind: "not_found" };
+async function reconcileHubDecision(
+  ctx: Ctx,
+  hubInteractionId: number,
+  decision: "approved" | "rejected",
+): Promise<HubDecisionReconcile> {
+  for (let page = 1; page <= 20; page += 1) {
+    const result = await hubCall<{ items: HubInteraction[] }>(
+      ctx,
+      `/api/interactions?page=${page}&page_size=50`,
+      {},
+      "对账 Hub 审批",
+    );
+    const items = result.items ?? [];
+    const item = items.find((entry) => entry.id === hubInteractionId);
+    if (item) {
+      if (item.status === decision) return { kind: "already", hubStatus: item.status };
+      if (item.status === "pending") return { kind: "pending" };
+      // expired 在镜像里按 rejected 处理：本地决定 rejected
+      // 时视为已生效；approved 撞上 expired 是冲突。
+      if (item.status === "expired" && decision === "rejected") {
+        return { kind: "already", hubStatus: item.status };
+      }
+      return { kind: "conflict", hubStatus: item.status };
+    }
+    if (items.length < 50) break;
+  }
+  return { kind: "not_found" };
+}
+
+// respond 已发出但结果未知（超时/5xx/Hub 已接受但本地连续
+// 落账失败）：落 unknown 待对账，绝不标 failed 误导成
+// 「Hub 没收到、放心重发」。
+async function markDecisionSyncUnknown(
+  ctx: Ctx,
+  approvalId: number,
+  decisionId: string,
+  message: string,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db.batch([
+    db.update(schema.approvals).set({ decisionSyncStatus: "unknown", decisionSyncError: message, updatedAt: new Date() }).where(and(eq(schema.approvals.id, approvalId), eq(schema.approvals.decisionId, decisionId))),
+    db.update(schema.approvalDecisionEvents).set({ syncStatus: "unknown", syncError: message, updatedAt: new Date() }).where(eq(schema.approvalDecisionEvents.decisionId, decisionId)),
+  ]).catch(() => undefined);
 }
 
 function toTask(row: TaskRow, members: MemberRow[]): z.infer<typeof taskSchema> {
@@ -11735,6 +11793,22 @@ async function syncHubConsole(ctx: Ctx): Promise<void> {
           : status === "pending"
             ? null
             : (existing.decidedAt ?? new Date()),
+        // 对账：Hub 已是本地同一决定时，待同步/结果未知的
+        // 记录直接补成 synced，不用等用户点重试、更不用重发。
+        decisionSyncStatus:
+          existing.decisionId &&
+          existing.status !== "pending" &&
+          status === existing.status &&
+          ["pending", "failed", "unknown"].includes(existing.decisionSyncStatus)
+            ? ("synced" as const)
+            : existing.decisionSyncStatus,
+        decisionSyncError:
+          existing.decisionId &&
+          existing.status !== "pending" &&
+          status === existing.status &&
+          ["pending", "failed", "unknown"].includes(existing.decisionSyncStatus)
+            ? null
+            : existing.decisionSyncError,
       };
       const approvalChanged =
         existing.title !== nextApproval.title ||
@@ -11742,6 +11816,7 @@ async function syncHubConsole(ctx: Ctx): Promise<void> {
         existing.memberId !== nextApproval.memberId ||
         existing.status !== nextApproval.status ||
         existing.relayStatus !== nextApproval.relayStatus ||
+        existing.decisionSyncStatus !== nextApproval.decisionSyncStatus ||
         (existing.decidedAt?.getTime() ?? null) !==
           (nextApproval.decidedAt?.getTime() ?? null);
       if (approvalChanged) {
@@ -16316,23 +16391,23 @@ async function advancePlans(ctx: Ctx): Promise<number> {
     // 已有步骤在执行（含刚认领、userMessageId 还没写回的窗口）：
     // 不提前派下一步，避免并发 advancePlans 把步骤并行派出。
     if (freshSteps.some((st) => st.status === "running")) continue;
-    const next = freshSteps.find((st) => st.status === "pending" || st.status === "draft");
-    if (!next) {
-      // 不变式：running 的计划必须有可推进或在执行的步骤。
-      // 没有 pending/draft 且没有 running 步骤时落回终态/暂停，
-      // 不永久卡 running（例如步骤全 cancelled / 只剩 failed）。
-      const hasRunningStep = freshSteps.some((st) => st.status === "running");
-      if (!hasRunningStep) {
-        if (freshSteps.some((st) => st.status === "failed")) {
-          await db.update(schema.planRuns).set({ status: "paused", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), eq(schema.planRuns.status, "running")));
-          advanced += 1;
-        } else if (freshSteps.length > 0 && freshSteps.every((st) => ["cancelled","done","skipped"].includes(st.status))) {
-          await db.update(schema.planRuns).set({ status: "cancelled", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), eq(schema.planRuns.status, "running")));
-          advanced += 1;
-        }
+    // 顺序门：只推进最早的未完成步骤。中间步 failed/cancelled
+    // 时绝不跳过它先发后面的 pending——后面的步骤依赖前面的
+    // 成果，跳步会让计划在错误上下文上继续、最后又因中间步
+    // failed 暂停。最早未完成步是 failed/cancelled 就落回
+    // paused 等 addBudget/retryStep 重置它（不变式：running
+    // 的计划必须有可推进或在执行的步骤，不永久卡 running）。
+    const head = freshSteps.find((st) => st.status !== "done" && st.status !== "skipped");
+    if (!head || head.status === "failed" || head.status === "cancelled") {
+      if (freshSteps.length > 0 && freshSteps.every((st) => ["cancelled","done","skipped"].includes(st.status))) {
+        await db.update(schema.planRuns).set({ status: "cancelled", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), eq(schema.planRuns.status, "running")));
+      } else {
+        await db.update(schema.planRuns).set({ status: "paused", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), eq(schema.planRuns.status, "running")));
       }
+      advanced += 1;
       continue;
     }
+    const next = head;
     const prevDone = freshSteps.filter((st) => st.status === "done" && st.replyMessageId !== null);
     let prevText = "";
     if (prevDone.length > 0) {
@@ -21933,10 +22008,21 @@ export const Actions = {
           return { approval: toApproval(synced ?? decided, members), notified: true, alreadyDecided: false };
         } catch (error) {
           if (hubAccepted) {
+            // Hub 已接受、本地连续落账失败：明确落 unknown
+            // 待对账，重试时先 GET 核对、不会再 POST。
+            await markDecisionSyncUnknown(ctx, args.id, decisionId, "Hub 已接受这个决定，但本地同步记录没写上，待对账");
             ctx.invalidateQueries();
-            throw new Error("Hub 已接受这个决定，但本地同步记录没写上；请到指挥台点「重试同步」完成对账");
+            throw new Error("Hub 已接受这个决定，但本地同步记录没写上；请到指挥台点「重试同步」，会先向 Hub 对账补齐记录，不会重复发送");
           }
           const message = await noteHubError(ctx, error);
+          // 超时/断网/5xx：请求可能已被 Hub 处理，结果未知，
+          // 落 unknown 待对账；明确 4xx 拒绝才标 failed。
+          const ambiguous = !(error instanceof HubError) || error.ambiguous;
+          if (ambiguous) {
+            await markDecisionSyncUnknown(ctx, args.id, decisionId, `同步 Hub 结果未知（${message}），待对账`);
+            ctx.invalidateQueries();
+            throw new Error(`决定已保存（${args.decision === "approved" ? "批准" : "拒绝"}），但同步 Hub 结果未知：${message}。已记为待对账，在指挥台点「重试同步」会先向 Hub 核对是否已处理，不会盲目重发。`);
+          }
           await db.batch([
             db.update(schema.approvals).set({ decisionSyncStatus: "failed", decisionSyncError: message, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, decisionId))),
             db.update(schema.approvalDecisionEvents).set({ syncStatus: "failed", syncError: message, attempts: 1, updatedAt: new Date() }).where(eq(schema.approvalDecisionEvents.decisionId, decisionId)),
@@ -21957,7 +22043,7 @@ export const Actions = {
   }),
 
   retryApprovalDecisionSync: defineAction({
-    description: "重试把已保存的审批决定同步到 Hub（按 decisionId 对账，不会重新决定）；同步成功后标记 synced。",
+    description: "重试把已保存的审批决定同步到 Hub：先 GET Hub 审批列表对账，Hub 已是同一决定只补本地记录不再发送，Hub 仍待处理才发送，冲突或查不到不盲发并记为待人工确认；不会重新决定。",
     privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({ approval: approvalSchema }),
@@ -21968,6 +22054,7 @@ export const Actions = {
       if (!existing) throw new Error("找不到这条审批事项");
       if (existing.hubInteractionId === null || existing.status === "pending" || !existing.decisionId) throw new Error("这条审批没有待同步的 Hub 决定");
       if (existing.decisionSyncStatus === "synced") return { approval: toApproval(existing, members) };
+      const decisionId: string = existing.decisionId;
       // CAS 抢 60 秒同步租约（updatedAt 作租约时间戳，无需迁移）：
       // 同一决定最多一次有效 POST；并发重试只有一个能抢到，
       // 崩溃后租约过期可接管。
@@ -21975,9 +22062,9 @@ export const Actions = {
       const leaseStaleBefore = new Date(now.getTime() - 60_000);
       const [leased] = await db.update(schema.approvals).set({ decisionSyncStatus: "syncing", updatedAt: now }).where(and(
         eq(schema.approvals.id, args.id),
-        eq(schema.approvals.decisionId, existing.decisionId),
+        eq(schema.approvals.decisionId, decisionId),
         or(
-          inArray(schema.approvals.decisionSyncStatus, ["pending", "failed"]),
+          inArray(schema.approvals.decisionSyncStatus, ["pending", "failed", "unknown"]),
           and(eq(schema.approvals.decisionSyncStatus, "syncing"), lt(schema.approvals.updatedAt, leaseStaleBefore)),
         ),
       )).returning({ id: schema.approvals.id });
@@ -21987,6 +22074,47 @@ export const Actions = {
         throw new Error("正在同步 Hub，请稍候再试");
       }
       ctx.invalidateQueries();
+      const applySynced = async () => {
+        await db.batch([
+          db.update(schema.approvals).set({ relayStatus: "relayed", decisionSyncStatus: "synced", decisionSyncError: null, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, decisionId))),
+          db.update(schema.approvalDecisionEvents).set({ syncStatus: "synced", syncError: null, updatedAt: new Date() }).where(eq(schema.approvalDecisionEvents.decisionId, decisionId)),
+        ]);
+      };
+      // 重发前先对账：上次可能已发出但结果未知（unknown），
+      // 也可能是 Hub 已接受但本地没落账（pending 残留）。
+      // Hub 已是同一决定 → 只补本地账，绝不再 POST；
+      // Hub 仍 pending → 上次没被处理，可安全发送；
+      // 冲突/查不到/对账失败 → 不盲发，落 unknown 待人工确认。
+      let reconcile: HubDecisionReconcile;
+      try {
+        reconcile = await reconcileHubDecision(ctx, existing.hubInteractionId, existing.status);
+      } catch (error) {
+        const message = await noteHubError(ctx, error);
+        const restore = existing.decisionSyncStatus === "syncing" ? "unknown" : existing.decisionSyncStatus;
+        await db.update(schema.approvals).set({ decisionSyncStatus: restore, decisionSyncError: `对账没成功，未重发：${message}`, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, decisionId), eq(schema.approvals.decisionSyncStatus, "syncing"))).catch(() => undefined);
+        ctx.invalidateQueries();
+        throw new Error(`向 Hub 对账没成功，已暂停重发以免重复决定：${message}。稍后再点「重试同步」。`);
+      }
+      if (reconcile.kind === "already") {
+        try {
+          await applySynced();
+        } catch {
+          await markDecisionSyncUnknown(ctx, args.id, decisionId, "Hub 已是同一决定，但本地同步记录没写上，待对账");
+          ctx.invalidateQueries();
+          throw new Error("Hub 已是同一决定，但本地同步记录没写上；再点一次「重试同步」补齐记录即可，不会重复发送");
+        }
+        const [syncedRow] = await db.select().from(schema.approvals).where(eq(schema.approvals.id, args.id)).limit(1);
+        ctx.invalidateQueries();
+        return { approval: toApproval(syncedRow ?? existing, members) };
+      }
+      if (reconcile.kind === "conflict" || reconcile.kind === "not_found") {
+        const detail = reconcile.kind === "conflict"
+          ? `Hub 侧状态是「${reconcile.hubStatus}」，与本地决定「${existing.status}」不一致`
+          : "在 Hub 审批列表里查不到这条审批";
+        await markDecisionSyncUnknown(ctx, args.id, decisionId, `${detail}，待人工确认`);
+        ctx.invalidateQueries();
+        throw new Error(`没有重发：${detail}。请到 Hub 网站核对这条审批的真实状态后再处理，空间这边已记为待人工确认。`);
+      }
       let hubAccepted = false;
       try {
         await hubCall(ctx, `/api/interactions/${existing.hubInteractionId}/respond`, {
@@ -21995,22 +22123,28 @@ export const Actions = {
         hubAccepted = true;
       } catch (error) {
         const message = await noteHubError(ctx, error);
-        await db.update(schema.approvals).set({ decisionSyncStatus: "failed", decisionSyncError: message, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, existing.decisionId), eq(schema.approvals.decisionSyncStatus, "syncing")));
+        const ambiguous = !(error instanceof HubError) || error.ambiguous;
+        if (ambiguous) {
+          await markDecisionSyncUnknown(ctx, args.id, decisionId, `同步 Hub 结果未知（${message}），待对账`);
+          ctx.invalidateQueries();
+          throw new Error(`同步 Hub 结果未知：${message}。已记为待对账，再点「重试同步」会先向 Hub 核对，不会盲目重发。`);
+        }
+        await db.batch([
+          db.update(schema.approvals).set({ decisionSyncStatus: "failed", decisionSyncError: message, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, decisionId), eq(schema.approvals.decisionSyncStatus, "syncing"))),
+          db.update(schema.approvalDecisionEvents).set({ syncStatus: "failed", syncError: message, updatedAt: new Date() }).where(eq(schema.approvalDecisionEvents.decisionId, decisionId)),
+        ]).catch(() => undefined);
         ctx.invalidateQueries();
         throw new Error(`同步 Hub 仍失败：${message}`);
       }
       try {
-        await db.batch([
-          db.update(schema.approvals).set({ relayStatus: "relayed", decisionSyncStatus: "synced", decisionSyncError: null, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, existing.decisionId))),
-          db.update(schema.approvalDecisionEvents).set({ syncStatus: "synced", syncError: null, updatedAt: new Date() }).where(eq(schema.approvalDecisionEvents.decisionId, existing.decisionId)),
-        ]);
+        await applySynced();
       } catch {
         if (hubAccepted) {
-          // Hub 已接受、本地落账失败：回到 pending 等对账重试，
+          // Hub 已接受、本地落账失败：落 unknown 等对账，
           // 不标 failed 误导成 Hub 没收到。
-          await db.update(schema.approvals).set({ decisionSyncStatus: "pending", updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, existing.decisionId))).catch(() => undefined);
+          await markDecisionSyncUnknown(ctx, args.id, decisionId, "Hub 已接受这个决定，但本地同步记录没写上，待对账");
           ctx.invalidateQueries();
-          throw new Error("Hub 已接受这个决定，但本地同步记录没写上；请到指挥台点「重试同步」完成对账");
+          throw new Error("Hub 已接受这个决定，但本地同步记录没写上；再点一次「重试同步」会先对账补齐记录，不会重复发送");
         }
         throw new Error("同步 Hub 仍失败：本地记录没写上");
       }
@@ -24775,9 +24909,13 @@ export const Actions = {
         ]);
       } else if (args.action === "retryStep") {
         if (!["paused", "running", "failed", "draft"].includes(plan.status)) throw new Error("这个计划当前状态不能重试步骤");
-        const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id));
+        const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)).orderBy(asc(schema.planSteps.stepIndex), asc(schema.planSteps.id));
         const target = args.stepId !== null ? steps.find((st)=>st.id===args.stepId) : steps.find((st)=>st.status==="failed");
         if (!target || target.status !== "failed") throw new Error("没有可重试的失败步骤");
+        // 顺序门：只能重试最早的未完成步，跳过中间失败步重试
+        // 后面的步骤会被推进器拦下，先把前面的步处理掉。
+        const head = steps.find((st) => st.status !== "done" && st.status !== "skipped");
+        if (head && head.id !== target.id) throw new Error(`请先重试第 ${head.stepIndex} 步「${head.title}」，计划按顺序推进，不能跳步`);
         const [claimedStep] = await db.update(schema.planSteps).set({ status: "pending", error: null, userMessageId: null, replyMessageId: null, updatedAt: new Date() }).where(and(eq(schema.planSteps.id, target.id), eq(schema.planSteps.status, "failed"))).returning({ id: schema.planSteps.id });
         if (!claimedStep) throw new Error("没有可重试的失败步骤");
         await db.update(schema.planRuns).set({ status: "running", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), inArray(schema.planRuns.status, ["paused", "running", "failed", "draft"])));
@@ -24785,11 +24923,13 @@ export const Actions = {
       } else if (args.action === "addBudget") {
         if (plan.status === "done" || plan.status === "cancelled") throw new Error("已结束或已取消的计划不能再追加预算，请新建计划");
         const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id));
-        const hasAdvanceable = steps.some((st) => ["pending", "draft", "running"].includes(st.status));
         const failedSteps = steps.filter((st) => st.status === "failed");
-        // paused 且只剩 failed 步骤：重置为 pending 再续跑，
-        // 否则改成 running 也没有新消息派出。
-        if (plan.status === "paused" && !hasAdvanceable && failedSteps.length > 0) {
+        // paused 且存在 failed 步骤：无论后面是否还有 pending/
+        // draft/running，都先把全部 failed 重置为 pending 再
+        // 续跑。只在「没有可推进步骤」时重置会跳过中间失败步
+        // 先发后面的 pending（顺序门也会拦下并再次暂停），
+        // 追加预算就续不起来。
+        if (plan.status === "paused" && failedSteps.length > 0) {
           await db.update(schema.planSteps).set({ status: "pending", error: null, userMessageId: null, replyMessageId: null, updatedAt: new Date() }).where(and(eq(schema.planSteps.planId, plan.id), eq(schema.planSteps.status, "failed")));
         }
         const nextStatus = plan.status === "paused" ? "running" : plan.status;

@@ -70,7 +70,19 @@ export interface HubMessage {
   created_at: string;
 }
 
-export class HubError extends Error {}
+export class HubError extends Error {
+  // ambiguous=true 表示请求可能已被 Hub 处理但结果没拿到
+  // （网络断开/超时、5xx、408）：这类失败不能当「没发出去」
+  // 直接重发副作用请求（如审批 respond），必须先对账。
+  // 明确的 4xx 拒绝 ambiguous=false，Hub 没处理，可安全重试。
+  readonly ambiguous: boolean;
+  readonly status: number | null;
+  constructor(message: string, opts?: { ambiguous?: boolean; status?: number | null }) {
+    super(message);
+    this.ambiguous = opts?.ambiguous ?? false;
+    this.status = opts?.status ?? null;
+  }
+}
 
 function normalizeBaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
@@ -291,6 +303,9 @@ async function rawFetch(
       error instanceof Error ? error.message.slice(0, 200) : "";
     throw new HubError(
       `连不上 Hub（服务器可能关机或 Funnel 没开），请确认 AWS 服务器和 Tailscale Funnel 都在运行${cause ? `（${cause}）` : ""}`,
+      // 通道层失败：请求可能已到达 Hub 并被处理、只是响应
+      // 没回来，结果未知。
+      { ambiguous: true },
     );
   }
   const response = { status: result.status };
@@ -323,9 +338,15 @@ function unwrap(status: number, payload: unknown, what: string): unknown {
   if (status === 401 || status === 403) {
     throw new HubError(
       detail || "Hub 管理员密码不正确，请在指挥台重新输入",
+      { status },
     );
   }
-  throw new HubError(`${what}失败（Hub 返回 ${status}${detail ? `：${detail}` : ""}）`);
+  throw new HubError(
+    `${what}失败（Hub 返回 ${status}${detail ? `：${detail}` : ""}）`,
+    // 5xx/408 可能已在 Hub 侧产生副作用后才失败，结果未知；
+    // 其余 4xx 是明确拒绝，Hub 没处理。
+    { status, ambiguous: status >= 500 || status === 408 },
+  );
 }
 
 async function login(

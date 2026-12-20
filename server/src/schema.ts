@@ -393,7 +393,10 @@ export const approvals = sqliteTable("approvals", {
     .default("pending"),
   decisionNote: text("decision_note").notNull().default(""),
   decisionId: text("decision_id"),
-  decisionSyncStatus: text("decision_sync_status", { enum: ["none", "pending", "syncing", "synced", "failed"] }).notNull().default("none"),
+  // unknown = 已向 Hub 发出但结果未知（超时/5xx/本地落账失败），
+  // 重试前必须先 GET /api/interactions 对账，不得盲目再 POST。
+  // SQLite 列是 TEXT 无 CHECK，加枚举值不需要迁移。
+  decisionSyncStatus: text("decision_sync_status", { enum: ["none", "pending", "syncing", "synced", "failed", "unknown"] }).notNull().default("none"),
   decisionSyncError: text("decision_sync_error"),
   relayStatus: text("relay_status", { enum: ["none", "pending", "relayed"] })
     .notNull()
@@ -1125,7 +1128,7 @@ export const approvalDecisionEvents = sqliteTable("approval_decision_events", {
   decisionId: text("decision_id").notNull(),
   decision: text("decision", { enum: ["approved", "rejected"] }).notNull(),
   note: text("note").notNull().default(""),
-  syncStatus: text("sync_status", { enum: ["none", "pending", "synced", "failed"] }).notNull().default("pending"),
+  syncStatus: text("sync_status", { enum: ["none", "pending", "synced", "failed", "unknown"] }).notNull().default("pending"),
   syncError: text("sync_error"),
   attempts: integer("attempts").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),

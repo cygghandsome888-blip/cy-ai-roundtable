@@ -49,6 +49,12 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { transmuxMp4ToFmp4 } from "./mp4";
+import { enforceLruBudget, MediaInflightRegistry } from "./mediaCache";
+import {
+clearSubmittedDraft,
+clearSubmittedQuotes,
+createSubmitGuard,
+} from "./planSubmit";
 import musePlush from "./assets/muse-plush.webp";
 import musePlushBlink from "./assets/muse-plush-blink.webp";
 import partnersAvatar from "./assets/cy-ai-partners-avatar.webp";
@@ -4821,9 +4827,9 @@ function RightPanel({
                           {formatDateTime(
                             approval.decidedAt ?? approval.createdAt,
                           )}
-                          {approval.decisionSyncStatus === "failed" ? ` · 决定已保存，同步 Hub 失败：${approval.decisionSyncError ?? ""}` : approval.decisionSyncStatus === "syncing" ? " · 决定已保存，正在同步 Hub" : approval.decisionSyncStatus === "pending" ? " · 决定已保存，待同步 Hub" : ""}
+                          {approval.decisionSyncStatus === "failed" ? ` · 决定已保存，同步 Hub 失败：${approval.decisionSyncError ?? ""}` : approval.decisionSyncStatus === "unknown" ? ` · 决定已保存，同步 Hub 结果未知待对账：${approval.decisionSyncError ?? ""}（重试会先向 Hub 核对，不会重复发送）` : approval.decisionSyncStatus === "syncing" ? " · 决定已保存，正在同步 Hub" : approval.decisionSyncStatus === "pending" ? " · 决定已保存，待同步 Hub" : ""}
                         </span>
-                        {(approval.decisionSyncStatus === "failed" || approval.decisionSyncStatus === "pending" || approval.decisionSyncStatus === "syncing") && (
+                        {(approval.decisionSyncStatus === "failed" || approval.decisionSyncStatus === "pending" || approval.decisionSyncStatus === "syncing" || approval.decisionSyncStatus === "unknown") && (
                           <button type="button" aria-label={`重试同步审批决定 ${approval.title}`} disabled={retryDecisionSync.isPending} onClick={() => retryDecisionSync.mutate(approval.id)} className="mt-1 rounded-full border border-[var(--border)] px-3 py-1 text-[13px] font-medium disabled:opacity-50">重试同步 Hub</button>
                         )}
                       </span>
@@ -6394,14 +6400,10 @@ const mediaBytesCache = new Map<number, Uint8Array>();
 const mediaMetaCache = new Map<number, MediaMeta>();
 const mediaPosterCache = new Map<number, string>();
 const mediaDataUrlCache = new Map<number, string>();
-const mediaInflight = new Map<
-  number,
-  {
-    promise: Promise<string>;
-    listeners: Set<(ratio: number) => void>;
-    controller: AbortController;
-  }
->();
+// in-flight 注册表：最后一个订阅者离开时同步删 entry 再
+// abort，快速重开不会复用到将以 AbortError 结束的旧请求
+// 卡在加载中（见 mediaCache.ts）。
+const mediaInflight = new MediaInflightRegistry();
 // 媒体缓存上限：字节 / objectURL / base64 data URL / 海报是同一份
 // 媒体的不同表示，必须按字节预算 LRU 淘汰并 revoke objectURL，
 // 否则切会话/滚动只增不减（64MB 视频的 data URL 约 85MB 字符串）。
@@ -6431,29 +6433,21 @@ function dropMediaCache(id: number): void {
   mediaCacheLru.delete(id);
 }
 function enforceMediaCacheBudget(keepId: number): void {
-  while (
-    mediaCacheBytes() > MEDIA_CACHE_MAX_BYTES ||
-    mediaCacheLru.size > MEDIA_CACHE_MAX_ITEMS
-  ) {
-    let victim: number | null = null;
-    for (const id of mediaCacheLru.keys()) {
-      if (id === keepId) continue;
-      if ((mediaActiveIds.get(id) ?? 0) > 0) continue;
-      victim = id;
-      break;
-    }
-    if (victim === null) break;
-    dropMediaCache(victim);
-  }
+  enforceLruBudget({
+    lru: mediaCacheLru,
+    active: mediaActiveIds,
+    totalBytes: mediaCacheBytes,
+    maxBytes: MEDIA_CACHE_MAX_BYTES,
+    maxItems: MEDIA_CACHE_MAX_ITEMS,
+    keepId,
+    drop: dropMediaCache,
+  });
 }
 function releaseMediaListener(
   id: number,
   listener: (ratio: number) => void,
 ): void {
-  const entry = mediaInflight.get(id);
-  if (!entry) return;
-  entry.listeners.delete(listener);
-  if (entry.listeners.size === 0) entry.controller.abort();
+  mediaInflight.release(id, listener);
 }
 function isAbortError(error: unknown): boolean {
   return (
@@ -6672,12 +6666,7 @@ function loadMediaBlob(
     report(1);
     return url;
   })();
-  mediaInflight.set(attachment.id, { promise, listeners, controller });
-  promise
-    .catch(() => undefined)
-    .finally(() => {
-      mediaInflight.delete(attachment.id);
-    });
+  mediaInflight.register(attachment.id, { promise, listeners, controller });
   return promise;
 }
 
@@ -7000,6 +6989,11 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
       else mediaActiveIds.set(id, count);
       releaseMediaListener(id, listener);
       revokeMseObjectUrl();
+      // 活跃标记释放后立刻再查淘汰预算：此前只在加载时
+      // 检查，屏幕上攒下的超预算缓存卸载后一直留着。
+      // keepId=-1 表示没有当前项要保留（仍在屏幕上的由
+      // active 计数保护）。
+      enforceMediaCacheBudget(-1);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attachment.id]);
@@ -8841,6 +8835,9 @@ export function App() {
     volatileAcceptRef.current = view === "console" || approvalDrawerOpen;
   }, [view, approvalDrawerOpen]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // 计划生成防重复提交的同步守卫：isPending 要等渲染才
+  // 生效，挡不住连按/回车同一 tick 内的第二次 submit。
+  const planSubmitGuardRef = useRef(createSubmitGuard());
   const displayedSessionIdRef = useRef<number | null>(null);
   const pendingJumpRef = useRef<{ sessionId: number; messageId: number } | null>(null);
   // 每会话滚动位置记忆：切走再切回恢复到离开处；在底部则保持贴底
@@ -10848,21 +10845,24 @@ export function App() {
         setSendError("计划模式暂不支持引用消息：请先移除引用再生成计划，或关闭计划模式后发送。");
         return;
       }
-      // 草稿清空以服务端成功为准：失败不丢用户输入，等待期间
-      // 新输入不被覆盖。
+      // 防重复提交：同步守卫先占位，连按/回车只发一次；
+      // 发送按钮同时按 createPlan.isPending 禁用（见 composer）。
+      if (!planSubmitGuardRef.current.tryAcquire()) {
+        setSendError("计划正在生成，等它回来再发下一条。");
+        return;
+      }
+      // 草稿清空以服务端成功为准：失败不丢用户输入；成功只
+      // 清请求发起时的快照，等待期间新输入/新加引用保留。
       const draftSnapshot = draft;
-      const quotesSnapshot = quoteDrafts;
+      const quotesSnapshot = submittedQuotes;
       const planSessionId = displayedSessionId;
       createPlan.mutate(
         { sessionId: planSessionId, content, targetMemberIds: selectedIds },
         {
           onSuccess: () => {
             suppressMentionSync(planSessionId, "");
-            setDrafts((prev) => ({
-              ...prev,
-              [planSessionId]: (prev[planSessionId] ?? "") === draftSnapshot ? "" : (prev[planSessionId] ?? ""),
-            }));
-            setQuoteDrafts((prev) => prev.filter((quote) => quote.sessionId !== planSessionId));
+            setDrafts((prev) => clearSubmittedDraft(prev, planSessionId, draftSnapshot));
+            setQuoteDrafts((prev) => clearSubmittedQuotes(prev, planSessionId, quotesSnapshot, quoteKeyOf));
             setSendError("");
             refocusComposer();
           },
@@ -10871,7 +10871,9 @@ export function App() {
               ...prev,
               [planSessionId]: (prev[planSessionId] ?? "") ? (prev[planSessionId] ?? "") : draftSnapshot,
             }));
-            setQuoteDrafts((current) => (current.length > 0 ? current : quotesSnapshot));
+          },
+          onSettled: () => {
+            planSubmitGuardRef.current.release();
           },
         },
       );
@@ -15175,12 +15177,15 @@ return true;
                 <button
                   type="button"
                   aria-label={
-                    hostWaiting || send.isPending
-                      ? "排队发送下一条"
-                      : "发送消息"
+                    activeSession?.planModeEnabled && createPlan.isPending
+                      ? "计划生成中"
+                      : hostWaiting || send.isPending
+                        ? "排队发送下一条"
+                        : "发送消息"
                   }
                   disabled={
                     uploading ||
+                    (activeSession?.planModeEnabled === true && createPlan.isPending) ||
                     (!draft.trim() && currentAttachments.length === 0)
                   }
                   onClick={submit}
