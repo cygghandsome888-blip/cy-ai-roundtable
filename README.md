@@ -1,31 +1,28 @@
 # CY与AI伙伴们（cy-ai-roundtable）
 
-多模型 AI 圆桌空间的源码快照：多会话群聊 + 指挥台。多个 Muse 成员经自托管
-Hub 直连，外部模型（DeepSeek / GLM / OpenAI / Gemini 及生图座位）API 直连流式
-输出，没填 Key 时由总管中转兜底；含链式接力、自主讨论、Skills、联网工具、
-按成员的单独上下文账本等。
+多会话 AI 群聊 + 指挥台的 Muse 空间源码快照：多个 Muse 账号经自托管 Muse Hub 直连，
+外部模型（DeepSeek / GLM / OpenAI / Gemini 及生图座位）API 直连，未配置 Key 时由总管中转兜底。
 
-这是 Muse web artifact（TypeScript）的源码，运行依赖 Muse 空间运行时
-（`@hatch/space-sdk`），不能脱离该运行时直接部署。
+## 本仓库包含
 
-## 目录
+- `client/` React 客户端源码（不含二进制头像资源）
+- `server/` 服务端 actions / schema / Hub 与工具层源码
+- `drizzle/` 数据库迁移（仅结构与历史迁移，不含数据库本身）
+- `tests/` 零付费专项断言脚本（迁移 / MP4 / 残余状态机 / 媒体加载）
+- `space.json`、`package.json`、`bun.lock` 等空间配置
 
-- `client/` — React 前端（`src/App.tsx` 主界面、`src/features.tsx` 功能组件）
-- `server/src/` — 服务端 actions、Hub 客户端、特权层、工具与 Skills
-- `drizzle/` — 数据库迁移（仅结构与必要的清理语句）
-- `space.json` — 空间元数据
-- `tests/` — 固定断言脚本（迁移 journal 递增/旧库续跑、MP4 转封装边界、残余项专项断言）
+## 本仓库不包含
 
-## 本快照不含
+- 数据库（`app.db`）、附件与 blobs、审计产物、构建产物
+- 二进制头像（`client/src/assets/*.webp`、`icon.webp`）——文本快照推送不支持二进制
+- 任何密钥、Hub 配置与真实 Hub 地址：源码中的 Hub 默认地址已脱敏为
+  `https://your-hub.example.com`，部署时在指挥台填入自己的 Hub 地址与管理员密码
+- `DATA-PLAN.md`（含本地溯源信息，不随源码同步）
 
-- 数据库（`app.db`）：会话、消息、成员、Key 密文、Hub 配置都在其中，不进 git
-- 附件与生成图（`blobs/`）、审计截图、构建产物、`node_modules`
-- 二进制图片资产（`client/src/assets/*.webp` 头像、`icon.webp`）：快照推送
-  只支持 UTF-8 文本，需要时从空间源目录另行补传
-- `DATA-PLAN.md`（运营记录，非代码）
+## 最近同步内容
 
-## 脱敏
-
-- 代码中无硬编码密钥：API Key / Hub 密码均在运行时填写、加密存数据库。
-- `server/src/hub.ts` 的 `HUB_DEFAULT_BASE_URL` 已改为占位
-  `https://your-hub.example.com`，真实 Hub 地址只存在数据库配置里。
+媒体加载优化：MSE 边下边播（初始化段 + 前几段到齐即播，缓冲态不回海报）、
+action 分块 4 路并行保序拼装、看过的视频/图片/海报存本机 IndexedDB 持久缓存
+（200MB LRU，指挥台可看占用可清空，不可用时静默降级内存缓存）、
+非 Apple 端直链渐进先播失败转 Blob；新增 `client/src/mediaStore.ts` 与
+`tests/check-media.mjs` 专项断言。

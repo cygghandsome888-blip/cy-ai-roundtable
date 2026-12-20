@@ -101,7 +101,7 @@ type Track = {
   samples: Sample[];
 };
 
-function parseTrack(data: Uint8Array, trak: Box): Track | null {
+function parseTrack(data: Uint8Array, trak: Box, totalSize: number = data.length): Track | null {
   const end = trak.start + trak.size;
   const tkhd = findBox(data, trak.start + trak.header, end, "tkhd");
   const mdia = findBox(data, trak.start + trak.header, end, "mdia");
@@ -359,7 +359,7 @@ function parseTrack(data: Uint8Array, trak: Box): Track | null {
     for (let s = 0; s < samplesPerChunk && sampleIndex < sampleCount; s += 1) {
       const size = sizes[sampleIndex] ?? 0;
       const sampleDuration = durations[sampleIndex] ?? 0;
-      if (offset + size > data.length) return null;
+      if (offset + size > totalSize) return null;
       samples.push({
         offset,
         size,
@@ -709,10 +709,65 @@ function buildSegment(
   return concatBytes([moof, mdat]);
 }
 
-export function transmuxMp4ToFmp4(data: Uint8Array): Fmp4Stream | null {
+// ---- 渐进转封装计划（边下边播） --------------------------------
+// moov 前置（faststart，成员交付的视频实证如此）时，只凭已下
+// 载的连续前缀就能定下 init 段与每段媒体的样本表；每段标注
+// requiredBytes（该段样本在源文件中的最大结束偏移），连续
+// 前缀涨过它即可 build 并 append，不等整段下完。moov 在文件
+// 尾部时前缀里没有完整 moov，返回 null，调用方等下完走整段
+// transmux。build 读的样本字节必须已在连续前缀内，调用方以
+// requiredBytes 把关。
+export type Fmp4SegmentPlan = {
+  requiredBytes: number;
+  build: (data: Uint8Array) => Uint8Array;
+};
+export type Fmp4Plan = {
+  mimeType: string;
+  init: Uint8Array;
+  durationSeconds: number;
+  segments: Fmp4SegmentPlan[];
+};
+
+export function planFmp4Stream(
+  data: Uint8Array,
+  totalSize: number = data.length,
+): Fmp4Plan | null {
   try {
-    const moov = findBox(data, 0, data.length, "moov");
+    // 顶层盒子按原始 size 扫描：readBoxes 会把 size 夹到前缀
+    // 末尾，截断的 moov 看起来像完整的，必须自己判。
+    let moov: Box | null = null;
+    {
+      let offset = 0;
+      while (offset + 8 <= data.length) {
+        let size = u32(data, offset);
+        const type = String.fromCharCode(
+          data[offset + 4] ?? 0,
+          data[offset + 5] ?? 0,
+          data[offset + 6] ?? 0,
+          data[offset + 7] ?? 0,
+        );
+        let header = 8;
+        if (size === 1) {
+          if (offset + 16 > data.length) break;
+          size = Number(
+            new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(offset + 8),
+          );
+          header = 16;
+        } else if (size === 0) {
+          size = totalSize - offset;
+        }
+        if (size < header) break;
+        if (type === "moov") {
+          moov = { type, start: offset, size, header };
+          break;
+        }
+        offset += size;
+      }
+    }
     if (!moov) return null;
+    // moov 必须完整落在已下载前缀内，否则样本表不全（moov
+    // 在文件尾部时等整段下完走 transmux）。
+    if (moov.start + moov.size > data.length) return null;
     const moovEnd = moov.start + moov.size;
     const mvhd = findBox(data, moov.start + moov.header, moovEnd, "mvhd");
     if (!mvhd) return null;
@@ -732,7 +787,7 @@ export function transmuxMp4ToFmp4(data: Uint8Array): Fmp4Stream | null {
     const tracks: Track[] = [];
     for (const box of readBoxes(data, moov.start + moov.header, moovEnd)) {
       if (box.type !== "trak") continue;
-      const track = parseTrack(data, box);
+      const track = parseTrack(data, box, totalSize);
       // 不支持/附加轨（字幕、时间码、HEVC 等）跳过：只要有一条
       // 受支持的 H.264 视频轨（和可选 AAC）就能拼 fMP4；主轨
       // 不受支持时下面 video 为空仍返回 null 走降级。
@@ -764,7 +819,7 @@ export function transmuxMp4ToFmp4(data: Uint8Array): Fmp4Stream | null {
     }
     boundaries.push(video.samples.length);
 
-    const segments: Uint8Array[] = [];
+    const segments: Fmp4SegmentPlan[] = [];
     for (let seg = 0; seg + 1 < boundaries.length; seg += 1) {
       const startIndex = boundaries[seg] ?? 0;
       const endIndex = boundaries[seg + 1] ?? video.samples.length;
@@ -784,16 +839,65 @@ export function transmuxMp4ToFmp4(data: Uint8Array): Fmp4Stream | null {
                 return time >= startTime && time < endTime;
               }),
       })).filter((slice) => slice.samples.length > 0);
-      segments.push(buildSegment(data, seg + 1, slices));
+      let requiredBytes = 0;
+      for (const slice of slices) {
+        for (const sample of slice.samples) {
+          requiredBytes = Math.max(requiredBytes, sample.offset + sample.size);
+        }
+      }
+      const sequence = seg + 1;
+      segments.push({
+        requiredBytes,
+        build: (bytes) => buildSegment(bytes, sequence, slices),
+      });
     }
 
     return {
       mimeType: `video/mp4; codecs="${ordered.map((t) => t.codec).join(",")}"`,
       init: buildInitSegment(ordered, movieTimescale, movieDuration),
-      segments,
       durationSeconds: movieDuration / movieTimescale,
+      segments,
     };
   } catch {
     return null;
+  }
+}
+
+export function transmuxMp4ToFmp4(data: Uint8Array): Fmp4Stream | null {
+  const plan = planFmp4Stream(data, data.length);
+  if (!plan) return null;
+  return {
+    mimeType: plan.mimeType,
+    init: plan.init,
+    segments: plan.segments.map((segment) => segment.build(data)),
+    durationSeconds: plan.durationSeconds,
+  };
+}
+
+// 渐进喂段器：按序吐出连续前缀已覆盖的段，绝不跳段、绝不
+// 重复。MSE append 顺序纪律集中在这里，专项断言直接测它。
+export class ProgressiveSegmentFeeder {
+  private nextIndex = 0;
+  constructor(private readonly plan: Fmp4Plan) {}
+  get fedCount(): number {
+    return this.nextIndex;
+  }
+  get totalSegments(): number {
+    return this.plan.segments.length;
+  }
+  get done(): boolean {
+    return this.nextIndex >= this.plan.segments.length;
+  }
+  // 返回本次新可喂的段（可能为空）；data 为整段预分配缓冲，
+  // contiguous 为已下载连续前缀长度。
+  ready(data: Uint8Array, contiguous: number): Uint8Array[] {
+    const out: Uint8Array[] = [];
+    while (this.nextIndex < this.plan.segments.length) {
+      const segment = this.plan.segments[this.nextIndex];
+      if (!segment || segment.requiredBytes > contiguous) break;
+      out.push(segment.build(data));
+      this.nextIndex += 1;
+    }
+    return out;
   }
 }
