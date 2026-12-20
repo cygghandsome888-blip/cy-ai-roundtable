@@ -606,6 +606,10 @@ export const attachments = sqliteTable("attachments", {
   origin: text("origin").notNull().default(""),
   claimKey: text("claim_key"),
   claimedAt: integer("claimed_at", { mode: "timestamp_ms" }),
+  // 视频首帧海报（JPEG blob 键）：任一端成功解码一帧后回存，
+  // 之后所有端打开即见首帧缩略图（Muse 原生效果），不必等
+  // 视频本体下载解码。为空表示还没生成过。
+  posterBlobKey: text("poster_blob_key"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date())

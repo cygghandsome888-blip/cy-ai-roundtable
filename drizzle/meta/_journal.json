@@ -253,6 +253,13 @@
       "when": 1797743669711,
       "tag": "0036_executions_plans_checkpoints_cost_and_safety",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1797749134266,
+      "tag": "0037_video_attachment_poster",
+      "breakpoints": true
     }
   ]
 }

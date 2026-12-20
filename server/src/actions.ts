@@ -64,6 +64,7 @@ type HubChannel,
 type HubMessage,
 } from "./hub";
 import { privileged } from "@space/privileged";
+import { KNOWN_VIDEO_POSTERS } from "./posters";
 import {
 formatBraveResults,
 formatTavilyResults,
@@ -267,6 +268,8 @@ const attachmentSchema = z.object({
   hasExtractedText: z.boolean(),
   // 附件落库时间（旧快照没有，默认空）：blobRead 同尺寸消歧用。
   createdAt: z.string().default(""),
+  // 视频首帧海报图 URL（还没生成过为空）：打开即见缩略图。
+  posterUrl: z.string().default(""),
 });
 
 const assembledContextSchema = z.object({
@@ -2105,6 +2108,14 @@ async function toAttachment(
   } catch {
     url = "";
   }
+  let posterUrl = "";
+  if (row.posterBlobKey) {
+    try {
+      posterUrl = await ctx.blobs.getUrl(row.posterBlobKey);
+    } catch {
+      posterUrl = "";
+    }
+  }
   return {
     id: row.id,
     filename: row.filename,
@@ -2113,6 +2124,7 @@ async function toAttachment(
     kind: row.kind,
     blobKey: row.blobKey,
     url,
+    posterUrl,
     textContent: includeText ? row.textContent : "",
     origin: row.origin,
     hasExtractedText: row.textContent.length > 0,
@@ -4771,7 +4783,12 @@ async function deleteBlobIfUnreferenced(
   const [attachmentRef] = await db
     .select({ id: schema.attachments.id })
     .from(schema.attachments)
-    .where(eq(schema.attachments.blobKey, blobKey))
+    .where(
+      or(
+        eq(schema.attachments.blobKey, blobKey),
+        eq(schema.attachments.posterBlobKey, blobKey),
+      ),
+    )
     .limit(1);
   if (attachmentRef) return;
   const [claimRef] = await db
@@ -4785,10 +4802,10 @@ async function deleteBlobIfUnreferenced(
 
 async function sessionCleanupBatch(ctx: Ctx, sessionId: number, mode: "delete" | "clear"): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const attachmentRows = await db.select({ blobKey: schema.attachments.blobKey }).from(schema.attachments).where(eq(schema.attachments.sessionId, sessionId));
+  const attachmentRows = await db.select({ blobKey: schema.attachments.blobKey, posterBlobKey: schema.attachments.posterBlobKey }).from(schema.attachments).where(eq(schema.attachments.sessionId, sessionId));
   const messageIdQuery = db.select({ id: schema.messages.id }).from(schema.messages).where(eq(schema.messages.sessionId, sessionId));
   const claimRows = await db.select({ resultBlobKey: schema.imageGenerationClaims.resultBlobKey }).from(schema.imageGenerationClaims).where(inArray(schema.imageGenerationClaims.anchorMessageId, messageIdQuery));
-  const blobKeys = [...new Set([...attachmentRows.map((r) => r.blobKey), ...claimRows.map((r) => r.resultBlobKey).filter(Boolean) as string[]])];
+  const blobKeys = [...new Set([...attachmentRows.flatMap((r) => [r.blobKey, r.posterBlobKey].filter(Boolean) as string[]), ...claimRows.map((r) => r.resultBlobKey).filter(Boolean) as string[]])];
   const chainIdQuery = db.select({ id: schema.chainRuns.id }).from(schema.chainRuns).where(eq(schema.chainRuns.sessionId, sessionId));
   const discussionIdQuery = db.select({ id: schema.discussionRuns.id }).from(schema.discussionRuns).where(eq(schema.discussionRuns.sessionId, sessionId));
   const planIdQuery = db.select({ id: schema.planRuns.id }).from(schema.planRuns).where(eq(schema.planRuns.sessionId, sessionId));
@@ -5355,7 +5372,7 @@ async function processBlobGc(ctx: Ctx, limit = 50): Promise<number> {
   const rows = await db.select().from(schema.blobGcQueue).where(inArray(schema.blobGcQueue.status, ["pending", "failed"])).orderBy(asc(schema.blobGcQueue.id)).limit(limit);
   let done = 0;
   for (const row of rows) {
-    const [att] = await db.select({ id: schema.attachments.id }).from(schema.attachments).where(eq(schema.attachments.blobKey, row.blobKey)).limit(1);
+    const [att] = await db.select({ id: schema.attachments.id }).from(schema.attachments).where(or(eq(schema.attachments.blobKey, row.blobKey), eq(schema.attachments.posterBlobKey, row.blobKey))).limit(1);
     const [claim] = await db.select({ claimKey: schema.imageGenerationClaims.claimKey }).from(schema.imageGenerationClaims).where(eq(schema.imageGenerationClaims.resultBlobKey, row.blobKey)).limit(1);
     if (att || claim) {
       await db.update(schema.blobGcQueue).set({ status: "retained", attempts: row.attempts + 1, updatedAt: new Date() }).where(eq(schema.blobGcQueue.id, row.id));
@@ -10174,6 +10191,7 @@ async function paidImageCall(
         origin: "generated",
         hasExtractedText: false,
         createdAt: meta.storedAt ?? "",
+        posterUrl: "",
       });
       if (image) {
         return {
@@ -19716,6 +19734,134 @@ export const Actions = {
         throw new Error("附件没存下来，请再试一次");
       }
       return { attachment: await toAttachment(ctx, created, false) };
+    },
+  }),
+
+  saveAttachmentPoster: defineAction({
+    description:
+      "保存视频附件的首帧海报（客户端成功解码一帧后回存的 JPEG）：存进空间 blob 并绑到附件上，之后所有端打开即见首帧缩略图、点播即播（Muse 原生效果），不必等视频本体下载解码。已有海报时幂等返回现有海报，不覆盖。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+      dataBase64: z.string().min(1).max(2_800_000),
+    }),
+    response: z.object({ posterUrl: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, args.attachmentId))
+        .limit(1);
+      if (!row) throw new Error("找不到这个附件");
+      const ext = row.filename.split(".").pop()?.toLowerCase() ?? "";
+      if (
+        !row.mimeType.startsWith("video/") &&
+        !["mp4", "mov", "webm", "m4v"].includes(ext)
+      ) {
+        throw new Error("只有视频附件需要首帧海报");
+      }
+      if (row.posterBlobKey) {
+        return { posterUrl: await ctx.blobs.getUrl(row.posterBlobKey) };
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = base64ToBytes(args.dataBase64);
+      } catch {
+        throw new Error("海报图没能读进来");
+      }
+      // JPEG magic 校验：FFD8 开头、FFD9 结尾，防伪造类型混淆。
+      if (
+        bytes.length < 1024 ||
+        bytes.length > 2 * 1024 * 1024 ||
+        bytes[0] !== 0xff ||
+        bytes[1] !== 0xd8 ||
+        bytes[bytes.length - 2] !== 0xff ||
+        bytes[bytes.length - 1] !== 0xd9
+      ) {
+        throw new Error("海报图格式不对，已拒绝保存");
+      }
+      const posterBlobKey = `attachments/${row.sessionId ?? 0}/poster-${row.id}-${Math.random().toString(36).slice(2, 10)}.jpg`;
+      await ctx.blobs.put(posterBlobKey, bytes, {
+        contentType: "image/jpeg",
+      });
+      const claimed = await db
+        .update(schema.attachments)
+        .set({ posterBlobKey })
+        .where(
+          and(
+            eq(schema.attachments.id, row.id),
+            isNull(schema.attachments.posterBlobKey),
+          ),
+        )
+        .returning({ id: schema.attachments.id });
+      if (claimed.length === 0) {
+        // 并发另一端先存好了：删掉自己这份，返回已有的。
+        await ctx.blobs.delete(posterBlobKey).catch(() => undefined);
+        const [fresh] = await db
+          .select()
+          .from(schema.attachments)
+          .where(eq(schema.attachments.id, row.id))
+          .limit(1);
+        return {
+          posterUrl: fresh?.posterBlobKey
+            ? await ctx.blobs.getUrl(fresh.posterBlobKey)
+            : "",
+        };
+      }
+      return { posterUrl: await ctx.blobs.getUrl(posterBlobKey) };
+    },
+  }),
+
+  backfillKnownVideoPosters: defineAction({
+    description:
+      "给两条既有视频（xiaoli-dynamic-test.mp4 / xiaoli-d1.mp4）补存首帧海报：按文件名+字节数精确匹配、已有海报跳过，幂等可重复调用。提交后自动跑一次，让首次打开即见首帧缩略图；新视频海报由客户端截帧回存。",
+    request: z.object({}),
+    response: z.object({
+      saved: z.number(),
+      skipped: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      let saved = 0;
+      let skipped = 0;
+      for (const poster of KNOWN_VIDEO_POSTERS) {
+        const [row] = await db
+          .select()
+          .from(schema.attachments)
+          .where(
+            and(
+              eq(schema.attachments.filename, poster.filename),
+              eq(schema.attachments.sizeBytes, poster.sizeBytes),
+            ),
+          )
+          .limit(1);
+        if (!row || row.posterBlobKey) {
+          skipped += 1;
+          continue;
+        }
+        const bytes = base64ToBytes(poster.dataBase64);
+        const posterBlobKey = `attachments/${row.sessionId ?? 0}/poster-${row.id}-${Math.random().toString(36).slice(2, 10)}.jpg`;
+        await ctx.blobs.put(posterBlobKey, bytes, {
+          contentType: "image/jpeg",
+        });
+        const claimed = await db
+          .update(schema.attachments)
+          .set({ posterBlobKey })
+          .where(
+            and(
+              eq(schema.attachments.id, row.id),
+              isNull(schema.attachments.posterBlobKey),
+            ),
+          )
+          .returning({ id: schema.attachments.id });
+        if (claimed.length === 0) {
+          await ctx.blobs.delete(posterBlobKey).catch(() => undefined);
+          skipped += 1;
+        } else {
+          saved += 1;
+        }
+      }
+      return { saved, skipped };
     },
   }),
 
