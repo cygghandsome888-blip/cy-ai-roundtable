@@ -183,44 +183,85 @@ function isRefusedIpv4(ip: string, allowFakeIpDns: boolean): boolean {
   return false;
 }
 
-function isRefusedIpv6(ip: string, allowFakeIpDns: boolean): boolean {
-  const lower = ip.toLowerCase();
-  // IPv4-mapped: judge by the embedded IPv4 address.
-  if (lower.startsWith("::ffff:") && lower.includes(".")) {
-    return isRefusedIpv4(lower.slice("::ffff:".length), allowFakeIpDns);
+// Expand an IPv6 literal to 8 hextets, handling "::" compression,
+// zero-padded / fully expanded spellings and an embedded IPv4 tail.
+// Returns null for anything unparseable (caller refuses it).
+function expandIpv6(ip: string): number[] | null {
+  let text = ip.toLowerCase().trim();
+  if (text.startsWith("[") && text.endsWith("]")) text = text.slice(1, -1);
+  const zone = text.indexOf("%");
+  if (zone >= 0) text = text.slice(0, zone);
+  // Embedded IPv4 tail (e.g. ::ffff:127.0.0.1) -> two hextets.
+  const v4Match = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  if (v4Match) {
+    const octets = v4Match.slice(1).map(Number);
+    if (octets.some((o) => o > 255)) return null;
+    const hi = ((octets[0] ?? 0) << 8) | (octets[1] ?? 0);
+    const lo = ((octets[2] ?? 0) << 8) | (octets[3] ?? 0);
+    text =
+      text.slice(0, v4Match.index) +
+      hi.toString(16) +
+      ":" +
+      lo.toString(16);
   }
-  // IPv4-mapped hex form ::ffff:7f00:1, NAT64 64:ff9b::/96,
-  // 6to4 2002::/16 and Teredo 2001:0000::/32 embed an IPv4 that
-  // must be judged too; translation/tunnel forms never host a
-  // real public API directly here.
-  const hextets = lower.split(":").filter((part) => part.length > 0);
-  const embeddedV4 = (hi: string, lo: string): string | null => {
-    const a = Number.parseInt(hi, 16);
-    const b = Number.parseInt(lo, 16);
-    if (Number.isNaN(a) || Number.isNaN(b)) return null;
-    return `${a >> 8}.${a & 0xff}.${b >> 8}.${b & 0xff}`;
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (part === "") return [];
+    const out: number[] = [];
+    for (const piece of part.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(piece)) return null;
+      out.push(Number.parseInt(piece, 16));
+    }
+    return out;
   };
-  if (lower.startsWith("::ffff:") && hextets.length >= 3) {
-    const v4 = embeddedV4(hextets[1] ?? "", hextets[2] ?? "");
-    if (v4) return isRefusedIpv4(v4, allowFakeIpDns);
-    return true;
+  const head = parsePart(halves[0] ?? "");
+  if (!head) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const tail = parsePart(halves[1] ?? "");
+  if (!tail || head.length + tail.length > 7) return null;
+  return [
+    ...head,
+    ...Array.from({ length: 8 - head.length - tail.length }, () => 0),
+    ...tail,
+  ];
+}
+
+function isRefusedIpv6(ip: string, allowFakeIpDns: boolean): boolean {
+  // Judge the expanded hextets, never string prefixes: expanded
+  // spellings (0:0:0:0:0:0:0:1, 0:0:0:0:0:ffff:7f00:1) must not
+  // slip past checks written for the compressed form.
+  const h = expandIpv6(ip);
+  if (!h) return true;
+  const [h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0] = h;
+  const embeddedV4 = `${h6 >> 8}.${h6 & 0xff}.${h7 >> 8}.${h7 & 0xff}`;
+  // :: and ::1
+  if (h.every((v) => v === 0)) return true;
+  if (h.slice(0, 7).every((v) => v === 0) && h7 === 1) return true;
+  // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d
+  if (
+    h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 &&
+    (h5 === 0xffff || h5 === 0)
+  ) {
+    return isRefusedIpv4(embeddedV4, allowFakeIpDns);
   }
-  if (lower.startsWith("64:ff9b:") || lower.startsWith("2002:")) {
-    return true;
-  }
-  if (lower.startsWith("2001:0:") || lower.startsWith("2001:0000:")) {
-    return true;
-  }
-  if (lower.startsWith("100:") || lower.startsWith("2001:2:")) return true;
+  // NAT64 64:ff9b::/96, 6to4 2002::/16, Teredo 2001:0000::/32:
+  // translation/tunnel forms embedding an IPv4; never a real API.
+  if (h0 === 0x0064 && h1 === 0xff9b) return true;
+  if (h0 === 0x2002) return true;
+  if (h0 === 0x2001 && h1 === 0x0000) return true;
+  // Discard-only 100::/64, benchmarking 2001:2::/48,
+  // documentation 2001:db8::/32.
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+  if (h0 === 0x2001 && h1 === 0x0002) return true;
+  if (h0 === 0x2001 && h1 === 0x0db8) return true;
   // Clash-style fake-ip6 mapping range, same allowance as 198.18/15.
-  if (lower.startsWith("fdfe:dcba:9876:")) return !allowFakeIpDns;
-  const firstHextet = Number.parseInt(lower.split(":")[0] ?? "", 16);
-  if (Number.isNaN(firstHextet)) return true;
-  if (lower === "::1" || lower === "::") return true;
-  if ((firstHextet & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
-  if ((firstHextet & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
-  if ((firstHextet & 0xff00) === 0xff00) return true; // multicast
-  if (lower.startsWith("2001:db8:")) return true; // documentation
+  if (h0 === 0xfdfe && h1 === 0xdcba && h2 === 0x9876) {
+    return !allowFakeIpDns;
+  }
+  if ((h0 & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+  if ((h0 & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+  if ((h0 & 0xff00) === 0xff00) return true; // multicast
   return false;
 }
 
@@ -389,7 +430,9 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
       response = await fetch(url, {
         method: args.method,
         headers: {
-          "content-type": "application/json",
+          ...(args.bodyJson
+            ? { "content-type": "application/json" }
+            : {}),
           ...(args.token ? { authorization: `Bearer ${args.token}` } : {}),
         },
         body: args.bodyJson ?? undefined,
@@ -411,7 +454,9 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     const bytes = await readLimited(response, 2_000_000);
     return {
       status: response.status,
-      bodyText: new TextDecoder().decode(bytes).slice(0, 500_000),
+      // 不再截断到 50 万字符：readLimited 已限 2MB，截断会让
+      // 大 JSON 解析失败静默变 null。
+      bodyText: new TextDecoder().decode(bytes),
     };
   },
 
@@ -457,7 +502,9 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
       response = await fetch(url, {
         method: args.method,
         headers: {
-          "content-type": "application/json",
+          ...(args.bodyJson
+            ? { "content-type": "application/json" }
+            : {}),
           accept: "application/json, text/html;q=0.9, text/plain;q=0.8, */*;q=0.5",
           ...extraHeaders,
           ...(args.apiKey ? { authorization: `Bearer ${args.apiKey}` } : {}),
@@ -556,6 +603,9 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     if (url.hostname.toLowerCase() !== args.allowedHost.toLowerCase()) {
       throw new Error("上传地址不在保存的 Hub 域名上，已拒绝发送登录令牌");
     }
+    // 与 hubHttp 一致的 DNS 私网校验（fake-ip 段放行、真私网拒绝），
+    // 上传带登录令牌，不能比普通 Hub 请求少一层。
+    await assertPublicDns(url.hostname, true);
     const bytes = fromB64(args.dataBase64);
     if (bytes.length === 0 || bytes.length > 10 * 1024 * 1024) {
       throw new Error("图片大小不合 Hub 上传限制（10MB 内）");
@@ -743,7 +793,11 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
         };
         await walk(objectsDir, 0);
         debug.push(`size-match candidates: ${matches.length}`);
-        if (matches.length >= 1 && args.expectedMtimeMs > 0) {
+        if (matches.length === 1 && args.expectedMtimeMs === 0) {
+          // 唯一精确尺寸匹配且没有 mtime 可比：就是它，不必放弃。
+          bytes = await readCandidate(matches[0] ?? "");
+          if (bytes) debug.push("resolved via unique size match");
+        } else if (matches.length >= 1 && args.expectedMtimeMs > 0) {
           // 同尺寸多候选：按附件落库时间与文件 mtime 最近消歧，
           // 差太远（>10 分钟）不猜，诚实失败。
           let best: { file: string; delta: number } | null = null;

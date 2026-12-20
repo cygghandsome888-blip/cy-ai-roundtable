@@ -12,8 +12,12 @@ async function inflate(bytes: Uint8Array): Promise<Uint8Array | null> {
     try {
       const stream = new DecompressionStream(format);
       const writer = stream.writable.getWriter();
-      void (writer as WritableStreamDefaultWriter<Uint8Array>).write(bytes);
-      void writer.close();
+      // 错误的 deflate 格式会让 write/close reject：必须 catch，
+      // 否则 unhandled rejection 可能拖垮整个 action。
+      void (writer as WritableStreamDefaultWriter<Uint8Array>)
+        .write(bytes)
+        .catch(() => undefined);
+      void writer.close().catch(() => undefined);
       // 流式限大小：压缩流膨胀（zip bomb 式）超上限即放弃该流。
       const reader = stream.readable.getReader();
       const chunks: Uint8Array[] = [];
@@ -108,7 +112,7 @@ function parseCMap(text: string, into: Map<number, string>): void {
   }
 }
 
-function decodePdfString(raw: string, cmap: Map<number, string>): string {
+function decodePdfString(raw: string, cmaps: Map<number, string>[]): string {
   // raw is latin1 bytes of a literal ( ) string, escapes already kept.
   const bytes: number[] = [];
   for (let i = 0; i < raw.length; i += 1) {
@@ -138,28 +142,42 @@ function decodePdfString(raw: string, cmap: Map<number, string>): string {
       bytes.push(char.charCodeAt(0) & 0xff);
     }
   }
-  return decodeBytes(new Uint8Array(bytes), cmap);
+  return decodeBytes(new Uint8Array(bytes), cmaps);
 }
 
-function decodeBytes(bytes: Uint8Array, cmap: Map<number, string>): string {
+function decodeBytes(
+  bytes: Uint8Array,
+  cmaps: Map<number, string>[],
+): string {
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
     return utf16be(bytes.subarray(2));
   }
-  // CID fonts encode glyphs as 2-byte codes; if the CMap knows most
-  // of them, decode that way, else fall back to latin1/WinAnsi-ish.
-  if (cmap.size > 0 && bytes.length >= 2 && bytes.length % 2 === 0) {
-    let known = 0;
+  // CID fonts encode glyphs as 2-byte codes. Each font has its own
+  // ToUnicode CMap; merging them lets one font's codes shadow
+  // another's （多字体串字）. Keep maps separate and decode with the
+  // map that knows the most codes in this run.
+  if (bytes.length >= 2 && bytes.length % 2 === 0) {
     const pairs = bytes.length / 2;
-    for (let i = 0; i < pairs; i += 1) {
-      if (cmap.has(((bytes[i * 2] ?? 0) << 8) | (bytes[i * 2 + 1] ?? 0))) {
-        known += 1;
+    let best: Map<number, string> | null = null;
+    let bestKnown = 0;
+    for (const cmap of cmaps) {
+      if (cmap.size === 0) continue;
+      let known = 0;
+      for (let i = 0; i < pairs; i += 1) {
+        if (cmap.has(((bytes[i * 2] ?? 0) << 8) | (bytes[i * 2 + 1] ?? 0))) {
+          known += 1;
+        }
+      }
+      if (known > bestKnown) {
+        bestKnown = known;
+        best = cmap;
       }
     }
-    if (known >= Math.max(1, pairs * 0.6)) {
+    if (best && bestKnown >= Math.max(1, pairs * 0.6)) {
       let text = "";
       for (let i = 0; i < pairs; i += 1) {
         const code = ((bytes[i * 2] ?? 0) << 8) | (bytes[i * 2 + 1] ?? 0);
-        text += cmap.get(code) ?? "";
+        text += best.get(code) ?? "";
       }
       return text;
     }
@@ -169,7 +187,7 @@ function decodeBytes(bytes: Uint8Array, cmap: Map<number, string>): string {
 
 function extractFromContentStream(
   text: string,
-  cmap: Map<number, string>,
+  cmaps: Map<number, string>[],
 ): string {
   const parts: string[] = [];
   // Tokenize the operators we care about, in order.
@@ -189,9 +207,9 @@ function extractFromContentStream(
       let piece: RegExpExecArray | null;
       while ((piece = pieces.exec(inner)) !== null) {
         if (piece[0].startsWith("(")) {
-          parts.push(decodePdfString(piece[0].slice(1, -1), cmap));
+          parts.push(decodePdfString(piece[0].slice(1, -1), cmaps));
         } else if (piece[1] !== undefined) {
-          parts.push(decodeBytes(hexToBytes(piece[1]), cmap));
+          parts.push(decodeBytes(hexToBytes(piece[1]), cmaps));
         } else if (piece[2] !== undefined) {
           // Large negative kern = word gap.
           if (Number(piece[2]) < -250) parts.push(" ");
@@ -201,9 +219,9 @@ function extractFromContentStream(
     }
     if (whole.startsWith("(")) {
       const end = whole.lastIndexOf(")");
-      parts.push(decodePdfString(whole.slice(1, end), cmap));
+      parts.push(decodePdfString(whole.slice(1, end), cmaps));
     } else if (match[1] !== undefined) {
-      parts.push(decodeBytes(hexToBytes(match[1]), cmap));
+      parts.push(decodeBytes(hexToBytes(match[1]), cmaps));
     }
     if (whole.endsWith("'") || whole.endsWith('"')) parts.push("\n");
   }
@@ -216,7 +234,7 @@ export async function extractPdfText(
 ): Promise<string> {
   const raw = latin1(bytes);
   if (!raw.startsWith("%PDF")) return "";
-  const cmap = new Map<number, string>();
+  const cmaps: Map<number, string>[] = [];
   const contentStreams: string[] = [];
   const streamPattern = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
   let match: RegExpExecArray | null;
@@ -233,13 +251,15 @@ export async function extractPdfText(
     const inflated = await inflate(dataBytes);
     const text = inflated ? latin1(inflated) : data;
     if (text.includes("beginbfchar") || text.includes("beginbfrange")) {
+      const cmap = new Map<number, string>();
       parseCMap(text, cmap);
+      if (cmap.size > 0) cmaps.push(cmap);
     } else if (/\bTj\b|\bTJ\b/.test(text)) {
       contentStreams.push(text);
     }
   }
   const extracted = contentStreams
-    .map((stream) => extractFromContentStream(stream, cmap))
+    .map((stream) => extractFromContentStream(stream, cmaps))
     .join("\n")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")

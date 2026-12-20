@@ -95,6 +95,16 @@ formatWeather,
 normalizeCurrency,
 } from "./commonTools";
 import * as schema from "./schema";
+import type { BatchItem } from "drizzle-orm/batch";
+
+// 后台推进失败不再静默吞错：记日志（带环节名）后返回兜底值，
+// 排查断续问题时能看到是哪一环在持续失败。
+function backgroundError<T>(label: string, fallback: T) {
+  return (error: unknown): T => {
+    console.error(`[roundtable] ${label} 失败`, error);
+    return fallback;
+  };
+}
 
 type MemberRow = typeof schema.members.$inferSelect;
 type MessageRow = typeof schema.messages.$inferSelect;
@@ -4510,48 +4520,75 @@ async function deleteSessionOperations(
   sessionId: number,
 ): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const chainRows = await db
-    .select({ id: schema.chainRuns.id })
-    .from(schema.chainRuns)
-    .where(eq(schema.chainRuns.sessionId, sessionId));
-  for (const chain of chainRows) {
-    await db
-      .delete(schema.chainSteps)
-      .where(eq(schema.chainSteps.chainId, chain.id));
+  const [chainRows, discussionRows, messageRows] = await Promise.all([
+    db
+      .select({ id: schema.chainRuns.id })
+      .from(schema.chainRuns)
+      .where(eq(schema.chainRuns.sessionId, sessionId)),
+    db
+      .select({ id: schema.discussionRuns.id })
+      .from(schema.discussionRuns)
+      .where(eq(schema.discussionRuns.sessionId, sessionId)),
+    db
+      .select({ id: schema.messages.id })
+      .from(schema.messages)
+      .where(eq(schema.messages.sessionId, sessionId)),
+  ]);
+  const chainIds = chainRows.map((row) => row.id);
+  const discussionIds = discussionRows.map((row) => row.id);
+  const messageIds = messageRows.map((row) => row.id);
+  // 一批原子删除（batch = 单事务）：中途失败不留删一半的运营表；
+  // 子表用 inArray 一次删，不逐条 N+1。生图重生任务与幂等账本
+  // 按锚点消息一并清理，不留孤儿行。
+  const statements: BatchItem<"sqlite">[] = [];
+  if (chainIds.length > 0) {
+    statements.push(
+      db.delete(schema.chainSteps).where(inArray(schema.chainSteps.chainId, chainIds)),
+    );
   }
-  await db
-    .delete(schema.chainRuns)
-    .where(eq(schema.chainRuns.sessionId, sessionId));
-  const discussionRows = await db
-    .select({ id: schema.discussionRuns.id })
-    .from(schema.discussionRuns)
-    .where(eq(schema.discussionRuns.sessionId, sessionId));
-  for (const discussion of discussionRows) {
-    await db
-      .delete(schema.discussionTurns)
-      .where(eq(schema.discussionTurns.discussionId, discussion.id));
+  if (discussionIds.length > 0) {
+    statements.push(
+      db
+        .delete(schema.discussionTurns)
+        .where(inArray(schema.discussionTurns.discussionId, discussionIds)),
+    );
   }
-  await db
-    .delete(schema.discussionRuns)
-    .where(eq(schema.discussionRuns.sessionId, sessionId));
-  await db
-    .delete(schema.queuedSends)
-    .where(eq(schema.queuedSends.sessionId, sessionId));
-  await db
-    .delete(schema.directDispatches)
-    .where(eq(schema.directDispatches.sessionId, sessionId));
-  await db
-    .delete(schema.hubDispatches)
-    .where(eq(schema.hubDispatches.sessionId, sessionId));
-  await db
-    .delete(schema.summaryVersions)
-    .where(eq(schema.summaryVersions.sessionId, sessionId));
-  await db
-    .delete(schema.memberSessionContext)
-    .where(eq(schema.memberSessionContext.sessionId, sessionId));
-  await db
-    .delete(schema.contextDispatchSnapshots)
-    .where(eq(schema.contextDispatchSnapshots.sessionId, sessionId));
+  if (messageIds.length > 0) {
+    statements.push(
+      db
+        .delete(schema.imageRegenJobs)
+        .where(inArray(schema.imageRegenJobs.messageId, messageIds)),
+      db
+        .delete(schema.imageGenerationClaims)
+        .where(
+          inArray(schema.imageGenerationClaims.anchorMessageId, messageIds),
+        ),
+    );
+  }
+  statements.push(
+    db.delete(schema.chainRuns).where(eq(schema.chainRuns.sessionId, sessionId)),
+    db
+      .delete(schema.discussionRuns)
+      .where(eq(schema.discussionRuns.sessionId, sessionId)),
+    db.delete(schema.queuedSends).where(eq(schema.queuedSends.sessionId, sessionId)),
+    db
+      .delete(schema.directDispatches)
+      .where(eq(schema.directDispatches.sessionId, sessionId)),
+    db
+      .delete(schema.hubDispatches)
+      .where(eq(schema.hubDispatches.sessionId, sessionId)),
+    db
+      .delete(schema.summaryVersions)
+      .where(eq(schema.summaryVersions.sessionId, sessionId)),
+    db
+      .delete(schema.memberSessionContext)
+      .where(eq(schema.memberSessionContext.sessionId, sessionId)),
+    db
+      .delete(schema.contextDispatchSnapshots)
+      .where(eq(schema.contextDispatchSnapshots.sessionId, sessionId)),
+  );
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
 }
 
 async function loadSessionHistory(
@@ -5355,8 +5392,8 @@ async function postSeatReply(
   // 流水线：这条回复若是某一步的成果，立刻自动发下一步
   // （上一步全文+图片随下一步一起去）；推进失败不影响回复本身，
   // 下一次同步会重试。
-  await advanceChains(ctx).catch(() => 0);
-  await advanceDiscussions(ctx).catch(() => 0);
+  await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
   return {
     messageId: inserted.id,
     sessionId,
@@ -7459,8 +7496,8 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
   }
   if (settledFailures > 0) {
     // 失败结算立刻推进流水线/讨论（停链、表态计票），不等下一轮。
-    await advanceChains(ctx).catch(() => 0);
-    await advanceDiscussions(ctx).catch(() => 0);
+    await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+    await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
   }
   if (landed > 0 || settledFailures > 0 || changedAny) {
     ctx.invalidateQueries();
@@ -7733,12 +7770,12 @@ async function syncHubInbound(ctx: Ctx): Promise<number> {
         nextItem.sender_type === "agent" &&
         nextItem.sender_id === agent.id
       ) {
-        landed += await syncHubReplies(ctx).catch(() => 0);
+        landed += await syncHubReplies(ctx).catch(backgroundError("Hub 回复同步", 0));
       }
     }
     // 提问的回复走统一派发拉取（绑定/失败/迟到同一套逻辑）。
     if (imported > 0) {
-      landed += await syncHubReplies(ctx).catch(() => 0);
+      landed += await syncHubReplies(ctx).catch(backgroundError("Hub 回复同步", 0));
     }
     // 第二遍：没被派发绑定的成员消息 = 主动推送，直接导入。
     if (agentItems.length > 0) {
@@ -8091,14 +8128,40 @@ async function fetchAttachmentImage(
   } catch {
     // Fall through to the URL attempt / honest placeholder.
   }
-  if (!/^https?:\/\//i.test(attachment.url)) return null;
+  // URL 兜底只放行 https、拒绝重定向（防 SSRF 跳转到内网），
+  // 且流式限大小读取：超 6MB 立即中止，不先把整个响应读进内存。
+  if (!/^https:\/\//i.test(attachment.url)) return null;
   try {
     const response = await fetch(attachment.url, {
+      redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
-    if (!response.ok) return null;
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.length === 0 || bytes.length > 6 * 1024 * 1024) return null;
+    if (!response.ok || !response.body) return null;
+    const declared = Number(response.headers.get("content-length") ?? "0");
+    if (declared > 6 * 1024 * 1024) {
+      await response.body.cancel().catch(() => undefined);
+      return null;
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > 6 * 1024 * 1024) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    if (bytes.length === 0) return null;
     return {
       dataBase64: bytesToBase64(bytes),
       mimeType: attachment.mimeType || "image/png",
@@ -9343,6 +9406,8 @@ async function paidImageCall(
     ) {
       // 执行进程中途消失（后台被回收等）：claim 悬空超过 15 分钟
       // 按结果未知收尾，挡同键自动重调但不再永久锁死。
+      // CAS：只接管仍是 claimed 且仍过期的行。原 worker 若刚在
+      // 这两步之间写了 succeeded，不能被覆盖成 failed 破坏幂等。
       await db
         .update(schema.imageGenerationClaims)
         .set({
@@ -9350,8 +9415,19 @@ async function paidImageCall(
           error: "生成执行中断，结果未知，服务端可能已生成并计费",
           updatedAt: new Date(),
         })
-        .where(eq(schema.imageGenerationClaims.claimKey, claimKey))
-        .catch(() => undefined);
+        .where(
+          and(
+            eq(schema.imageGenerationClaims.claimKey, claimKey),
+            eq(schema.imageGenerationClaims.status, "claimed"),
+            lt(
+              schema.imageGenerationClaims.updatedAt,
+              new Date(Date.now() - 15 * 60_000),
+            ),
+          ),
+        )
+        .catch((error: unknown) => {
+          console.error("[roundtable] 过期生图 claim 收尾失败", error);
+        });
       throw new DirectError(
         "同一次生图上次执行中断、结果未知，服务端可能已生成并计费；为防重复计费没有自动重调，请确认后台账单后手动点「重新生成」",
       );
@@ -9444,7 +9520,12 @@ async function paidImageCall(
         error: "",
         updatedAt: new Date(),
       })
-      .where(eq(schema.imageGenerationClaims.claimKey, claimKey));
+      .where(
+        and(
+          eq(schema.imageGenerationClaims.claimKey, claimKey),
+          eq(schema.imageGenerationClaims.status, "claimed"),
+        ),
+      );
     return { ...generated, reused: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : "未知错误";
@@ -9460,14 +9541,28 @@ async function paidImageCall(
     if (releasable) {
       await db
         .delete(schema.imageGenerationClaims)
-        .where(eq(schema.imageGenerationClaims.claimKey, claimKey))
-        .catch(() => undefined);
+        .where(
+          and(
+            eq(schema.imageGenerationClaims.claimKey, claimKey),
+            eq(schema.imageGenerationClaims.status, "claimed"),
+          ),
+        )
+        .catch((error: unknown) => {
+          console.error("[roundtable] 释放生图 claim 失败", error);
+        });
     } else {
       await db
         .update(schema.imageGenerationClaims)
         .set({ status: "failed", error: message, updatedAt: new Date() })
-        .where(eq(schema.imageGenerationClaims.claimKey, claimKey))
-        .catch(() => undefined);
+        .where(
+          and(
+            eq(schema.imageGenerationClaims.claimKey, claimKey),
+            eq(schema.imageGenerationClaims.status, "claimed"),
+          ),
+        )
+        .catch((error: unknown) => {
+          console.error("[roundtable] 生图 claim 标记失败出错", error);
+        });
     }
     throw error;
   }
@@ -10252,6 +10347,10 @@ async function executeDirectDispatch(
     await settleAfterDirectFailure(ctx, userMessage.id);
     ctx.invalidateQueries();
     return "failed";
+  } finally {
+    // 无论成功/失败/取消都停心跳，不留定时器在已结算的 ctx 上
+    // 多发 DB 更新。
+    clearInterval(heartbeatTimer);
   }
 }
 
@@ -10286,6 +10385,49 @@ async function runDirectDispatches(
     .limit(12);
   const claimed: DirectDispatchRow[] = [];
   for (const candidate of candidates) {
+    // 租约过期重领设上限：worker 在付费调用后反复崩溃时不能
+    // 无限重领重调（重复扣费）。已尝试 3 次仍卡 processing 的
+    // 按失败收尾并留痕，用户可手动重试/改走中转。
+    if (candidate.status === "processing" && candidate.attempts >= 3) {
+      const [failedRow] = await db
+        .update(schema.directDispatches)
+        .set({
+          status: "failed",
+          error: "直连执行多次中断，已停止自动重试（防重复计费）",
+          stage: "直连失败",
+          leaseExpiresAt: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.directDispatches.id, candidate.id),
+            eq(schema.directDispatches.status, "processing"),
+            eq(schema.directDispatches.attempts, candidate.attempts),
+            staleCondition,
+          ),
+        )
+        .returning({ id: schema.directDispatches.id });
+      if (failedRow) {
+        await db.insert(schema.messages).values({
+          sessionId: candidate.sessionId,
+          senderType: "system",
+          memberId: candidate.memberId,
+          senderName: "系统",
+          content:
+            "直连执行多次中断，已停止自动重试以防重复计费。可以点这条消息下方的「改走总管中转重试」，或确认接口状态后点「直连重试」。",
+          targetMemberIds: "[]",
+          hostStatus: null,
+          replyToId: candidate.userMessageId,
+        });
+        await settleAfterDirectFailure(ctx, candidate.userMessageId).catch(
+          (error: unknown) => {
+            console.error("[roundtable] 直连重试上限结算失败", error);
+          },
+        );
+        ctx.invalidateQueries();
+      }
+      continue;
+    }
     const [row] = await db
       .update(schema.directDispatches)
       .set({
@@ -12054,7 +12196,7 @@ async function performSend(
 // DeepSeek 联网失败就是 sendMessage 没声明 apiHttp，而模型
 // 流式调用走 worker fetch 不受影响，看起来像「能聊不能联网」。
 function kickBackgroundDispatch(ctx: Ctx): void {
-  void runDirectDispatches(ctx).catch(() => undefined);
+  void runDirectDispatches(ctx).catch(backgroundError("直连派发执行", undefined));
 }
 
 // 本会话是否还在等这轮回复（排队发送的发出条件）：有未完成的
@@ -12105,8 +12247,8 @@ async function sessionWaiting(ctx: Ctx, sessionId: number): Promise<boolean> {
 // 页面也能在后台发完。失败如实落 failed，不静默丢。
 async function flushQueuedSends(ctx: Ctx): Promise<number> {
   // 流水线下一步优先于排队消息发出，避免排队消息插进链中间。
-  await advanceChains(ctx).catch(() => 0);
-  await advanceDiscussions(ctx).catch(() => 0);
+  await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
   const db = ctx.db<typeof schema>();
   // sending 租约回收：认领者崩溃超 5 分钟的行回 pending 重发；
   // performSend 带 queued:<id> 幂等键，已实际发出的只返回
@@ -14726,7 +14868,19 @@ async function processImageRegenJobs(ctx: Ctx): Promise<number> {
           leaseExpiresAt: null,
           updatedAt: new Date(),
         })
-        .where(eq(schema.imageRegenJobs.id, job.id));
+        .where(
+          and(
+            eq(schema.imageRegenJobs.id, job.id),
+            eq(schema.imageRegenJobs.attempts, job.attempts),
+            or(
+              eq(schema.imageRegenJobs.status, "pending"),
+              and(
+                eq(schema.imageRegenJobs.status, "processing"),
+                lt(schema.imageRegenJobs.leaseExpiresAt, now),
+              ),
+            ),
+          ),
+        );
       continue;
     }
     const [claimed] = await db
@@ -14734,7 +14888,9 @@ async function processImageRegenJobs(ctx: Ctx): Promise<number> {
       .set({
         status: "processing",
         attempts: job.attempts + 1,
-        leaseExpiresAt: new Date(Date.now() + 240_000),
+        // 租约 330s > 生图请求超时 280s，慢生图不会租约先过期
+        // 被另一 worker 重抢；执行中另有心跳续租。
+        leaseExpiresAt: new Date(Date.now() + 330_000),
         updatedAt: new Date(),
       })
       .where(
@@ -14752,6 +14908,24 @@ async function processImageRegenJobs(ctx: Ctx): Promise<number> {
       .returning({ id: schema.imageRegenJobs.id });
     if (!claimed) continue;
     processed += 1;
+    const jobAttempt = job.attempts + 1;
+    const jobOwnerWhere = and(
+      eq(schema.imageRegenJobs.id, job.id),
+      eq(schema.imageRegenJobs.status, "processing"),
+      eq(schema.imageRegenJobs.attempts, jobAttempt),
+    );
+    const jobHeartbeat = setInterval(() => {
+      void db
+        .update(schema.imageRegenJobs)
+        .set({
+          leaseExpiresAt: new Date(Date.now() + 330_000),
+          updatedAt: new Date(),
+        })
+        .where(jobOwnerWhere)
+        .catch((error: unknown) => {
+          console.error("[roundtable] 生图重生心跳续租失败", error);
+        });
+    }, 60_000);
     try {
       const results = await runImageRegenInPlace(ctx, {
         messageIds: [job.messageId],
@@ -14768,7 +14942,7 @@ async function processImageRegenJobs(ctx: Ctx): Promise<number> {
           leaseExpiresAt: null,
           updatedAt: new Date(),
         })
-        .where(eq(schema.imageRegenJobs.id, job.id));
+        .where(jobOwnerWhere);
     } catch (error) {
       const detail =
         error instanceof Error ? error.message : "重新生成执行异常";
@@ -14780,8 +14954,10 @@ async function processImageRegenJobs(ctx: Ctx): Promise<number> {
           leaseExpiresAt: null,
           updatedAt: new Date(),
         })
-        .where(eq(schema.imageRegenJobs.id, job.id))
-        .catch(() => undefined);
+        .where(jobOwnerWhere)
+        .catch((updateError: unknown) => {
+          console.error("[roundtable] 生图重生失败状态写入出错", updateError);
+        });
       // 异常也要留痕到原消息，不无声无息。
       const [reply] = await db
         .select()
@@ -14802,8 +14978,12 @@ async function processImageRegenJobs(ctx: Ctx): Promise<number> {
               .join("\n"),
           })
           .where(eq(schema.messages.id, reply.id))
-          .catch(() => undefined);
+          .catch((updateError: unknown) => {
+            console.error("[roundtable] 生图重生失败留痕写入出错", updateError);
+          });
       }
+    } finally {
+      clearInterval(jobHeartbeat);
     }
   }
   if (processed > 0) ctx.invalidateQueries();
@@ -14811,7 +14991,7 @@ async function processImageRegenJobs(ctx: Ctx): Promise<number> {
 }
 
 function kickImageRegenJobs(ctx: Ctx): void {
-  void processImageRegenJobs(ctx).catch(() => undefined);
+  void processImageRegenJobs(ctx).catch(backgroundError("生图重生后台队列", undefined));
 }
 
 export const Actions = {
@@ -14972,44 +15152,80 @@ export const Actions = {
         .from(schema.sessions)
         .orderBy(desc(schema.sessions.updatedAt), desc(schema.sessions.id));
 
-      // Lightweight scan to build each session's list summary.
-      const allMessages = await db
-        .select({
-          id: schema.messages.id,
-          sessionId: schema.messages.sessionId,
-          supersededAt: schema.messages.supersededAt,
-          memberId: schema.messages.memberId,
-          senderName: schema.messages.senderName,
-          senderModel: schema.messages.senderModel,
-          senderType: schema.messages.senderType,
-          // 列表/活动流只用首段：截断扫描，避免每轮轮询拉全部正文。
-          content: sql<string>`substr(${schema.messages.content}, 1, 240)`,
-          targetMemberIds: schema.messages.targetMemberIds,
-          hostStatus: schema.messages.hostStatus,
-          roundKind: schema.messages.roundKind,
-          createdAt: schema.messages.createdAt,
-          usageInputTokens: schema.messages.usageInputTokens,
-          usageOutputTokens: schema.messages.usageOutputTokens,
-          usageTotalTokens: schema.messages.usageTotalTokens,
-        })
-        .from(schema.messages)
-        .orderBy(desc(schema.messages.id));
-      const messagesBySession = new Map<number, typeof allMessages>();
-      for (const message of allMessages) {
-        if (message.sessionId === null || message.supersededAt !== null) {
-          continue;
-        }
-        const list = messagesBySession.get(message.sessionId) ?? [];
-        list.push(message);
-        messagesBySession.set(message.sessionId, list);
+      // 会话列表摘要走 SQL 聚合，不再全表扫描 messages：
+      // getState 每 1-2 秒轮询一次，全表拉取随历史增长线性变慢。
+      // 聚合（条数/等待/用量）+ 每会话最后一条（预览）+ 活动流
+      // 最近 160 条，三条有界查询替代整表。
+      const sessionRowById = new Map(
+        sessionRows.map((session) => [session.id, session]),
+      );
+      type SessionAggRow = {
+        sessionId: number;
+        messageCount: number;
+        pendingHostCount: number;
+        usageInputTokens: number;
+        usageOutputTokens: number;
+        usageTotalTokens: number;
+      };
+      const aggRows = await db.all<SessionAggRow>(sql`
+        SELECT
+          session_id AS sessionId,
+          COUNT(*) AS messageCount,
+          SUM(CASE WHEN round_kind <> 'discussion'
+            AND host_status IN ('pending', 'processing')
+            THEN 1 ELSE 0 END) AS pendingHostCount,
+          COALESCE(SUM(usage_input_tokens), 0) AS usageInputTokens,
+          COALESCE(SUM(usage_output_tokens), 0) AS usageOutputTokens,
+          COALESCE(SUM(usage_total_tokens), 0) AS usageTotalTokens
+        FROM messages
+        WHERE superseded_at IS NULL AND session_id IS NOT NULL
+        GROUP BY session_id
+      `);
+      const aggBySession = new Map(aggRows.map((row) => [row.sessionId, row]));
+      type LastMessageRow = {
+        id: number;
+        sessionId: number;
+        senderName: string;
+        senderType: string;
+        content: string;
+        createdAtMs: number;
+      };
+      // 每会话最后一条：优先非「讨论内部指令」的最后一条，
+      // 没有才用任意最后一条（与旧全表扫描语义一致）。
+      const lastPreferredRows = await db.all<LastMessageRow>(sql`
+        SELECT id, session_id AS sessionId, sender_name AS senderName,
+          sender_type AS senderType, substr(content, 1, 240) AS content,
+          created_at AS createdAtMs
+        FROM messages
+        WHERE superseded_at IS NULL AND session_id IS NOT NULL
+          AND NOT (sender_type = 'user' AND round_kind = 'discussion')
+          AND id IN (
+            SELECT MAX(id) FROM messages
+            WHERE superseded_at IS NULL AND session_id IS NOT NULL
+              AND NOT (sender_type = 'user' AND round_kind = 'discussion')
+            GROUP BY session_id
+          )
+      `);
+      const lastAnyRows = await db.all<LastMessageRow>(sql`
+        SELECT id, session_id AS sessionId, sender_name AS senderName,
+          sender_type AS senderType, substr(content, 1, 240) AS content,
+          created_at AS createdAtMs
+        FROM messages
+        WHERE superseded_at IS NULL AND session_id IS NOT NULL
+          AND id IN (
+            SELECT MAX(id) FROM messages
+            WHERE superseded_at IS NULL AND session_id IS NOT NULL
+            GROUP BY session_id
+          )
+      `);
+      const lastBySession = new Map<number, LastMessageRow>();
+      for (const row of lastAnyRows) lastBySession.set(row.sessionId, row);
+      for (const row of lastPreferredRows) {
+        lastBySession.set(row.sessionId, row);
       }
       const summaries = sessionRows.map((session) => {
-        const own = messagesBySession.get(session.id) ?? [];
-        const last =
-          own.find(
-            (message) =>
-              !(message.senderType === "user" && message.roundKind === "discussion"),
-          ) ?? own[0];
+        const agg = aggBySession.get(session.id);
+        const last = lastBySession.get(session.id);
         const preview = last
           ? last.senderType === "system"
             ? last.content
@@ -15022,19 +15238,16 @@ export const Actions = {
           createdAt: session.createdAt.toISOString(),
           updatedAt: session.updatedAt.toISOString(),
           lastMessagePreview: preview.replace(/\s+/g, " ").slice(0, 80),
-          lastMessageAt: last ? last.createdAt.toISOString() : null,
-          messageCount: own.length,
-          pendingHostCount: own.filter(
-            (message) =>
-              message.roundKind !== "discussion" &&
-              (message.hostStatus === "pending" || message.hostStatus === "processing"),
-          ).length,
+          lastMessageAt: last
+            ? new Date(last.createdAtMs).toISOString()
+            : null,
+          messageCount: agg?.messageCount ?? 0,
+          pendingHostCount: agg?.pendingHostCount ?? 0,
           forkedFromSessionId: session.forkedFromSessionId,
           forkedFromTitle:
             session.forkedFromSessionId !== null
-              ? (sessionRows.find(
-                  (row) => row.id === session.forkedFromSessionId,
-                )?.title ?? null)
+              ? (sessionRowById.get(session.forkedFromSessionId)?.title ??
+                null)
               : null,
           pinned: session.pinned,
           archived: session.archivedAt !== null,
@@ -15043,35 +15256,35 @@ export const Actions = {
           debateEnabled: session.debateEnabled,
           toolsEnabled: session.toolsEnabled,
           templateName: session.templateName,
-          usageInputTokens: own.reduce(
-            (sum, message) => sum + (message.usageInputTokens ?? 0),
-            0,
-          ),
-          usageOutputTokens: own.reduce(
-            (sum, message) => sum + (message.usageOutputTokens ?? 0),
-            0,
-          ),
-          usageTotalTokens: own.reduce(
-            (sum, message) => sum + (message.usageTotalTokens ?? 0),
-            0,
-          ),
+          usageInputTokens: agg?.usageInputTokens ?? 0,
+          usageOutputTokens: agg?.usageOutputTokens ?? 0,
+          usageTotalTokens: agg?.usageTotalTokens ?? 0,
         };
       });
+      const summaryById = new Map(
+        summaries.map((summary) => [summary.id, summary]),
+      );
 
       // 消灭占位名：标题还是「1」「聊天」「新会话」但已有用户消息的
       // 会话，用第一条用户消息补上真实标题（只改占位名，不动用户
-      // 手改过的标题）。
+      // 手改过的标题）。只对占位名会话逐个查第一条，不扫全表。
       for (const session of sessionRows) {
         if (!isAutoTitle(session.title)) continue;
-        const firstUser = [...allMessages]
-          .reverse()
-          .find(
-            (message) =>
-              message.sessionId === session.id &&
-              message.senderType === "user" &&
-              message.supersededAt === null &&
-              message.content.trim().length > 0,
-          );
+        const firstUsers = await db
+          .select({ content: schema.messages.content })
+          .from(schema.messages)
+          .where(
+            and(
+              eq(schema.messages.sessionId, session.id),
+              eq(schema.messages.senderType, "user"),
+              isNull(schema.messages.supersededAt),
+            ),
+          )
+          .orderBy(asc(schema.messages.id))
+          .limit(20);
+        const firstUser = firstUsers.find(
+          (message) => message.content.trim().length > 0,
+        );
         if (!firstUser) continue;
         const generated = titleFromContent(firstUser.content);
         if (!generated || generated === session.title) continue;
@@ -15080,7 +15293,7 @@ export const Actions = {
           .set({ title: generated })
           .where(eq(schema.sessions.id, session.id));
         session.title = generated;
-        const summary = summaries.find((entry) => entry.id === session.id);
+        const summary = summaryById.get(session.id);
         if (summary) summary.title = generated;
       }
 
@@ -15164,7 +15377,25 @@ export const Actions = {
       const sessionById = new Map(
         sessionRows.map((session) => [session.id, session]),
       );
-      for (const message of allMessages.slice(0, 160)) {
+      const recentActivityMessages = await db
+        .select({
+          id: schema.messages.id,
+          sessionId: schema.messages.sessionId,
+          supersededAt: schema.messages.supersededAt,
+          memberId: schema.messages.memberId,
+          senderName: schema.messages.senderName,
+          senderModel: schema.messages.senderModel,
+          senderType: schema.messages.senderType,
+          content: sql<string>`substr(${schema.messages.content}, 1, 240)`,
+          targetMemberIds: schema.messages.targetMemberIds,
+          hostStatus: schema.messages.hostStatus,
+          roundKind: schema.messages.roundKind,
+          createdAt: schema.messages.createdAt,
+        })
+        .from(schema.messages)
+        .orderBy(desc(schema.messages.id))
+        .limit(160);
+      for (const message of recentActivityMessages) {
         if (message.senderType === "system" || message.supersededAt !== null) continue;
         // 自主讨论的内部派发指令不是用户活动，不进活动流（话题、
         // 插话与成员发言照常入流）。
@@ -15290,16 +15521,15 @@ export const Actions = {
       }
       activity.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-      const activeSessionRow = sessionRows.find((row) => row.id === active.id);
+      const activeSessionRow = sessionRowById.get(active.id);
+      // 附件只查当前分页返回的 160 条，不拉会话全部历史的附件。
       const attachmentsByMessage = await loadAttachmentsByMessage(
         ctx,
-        allMessages
-          .filter((message) => message.sessionId === active.id)
-          .map((message) => message.id),
+        messages.map((message) => message.id),
         true,
       );
       // 上下文估算（圆环与上下文面板同一数据源）必须按全量原文
-      // 组装：allMessages 是列表扫描、content 截断到 240 字，拿它
+      // 组装：列表扫描的 content 截断到 240 字，拿它
       // 算估算会严重低估，长消息越多差得越离谱，且与发送/预览的
       // 真实组装对不上（2026-12-19 实证：压缩后圆环 9.0k、面板
       // 5.6k、真实组装校准约 14.7k）。只为当前会话拉全量历史。
@@ -15434,7 +15664,7 @@ export const Actions = {
         activity: activity.slice(0, 50),
         hub: await hubStatus(ctx),
         sessionModelSelections: parseTargetModels(
-          sessionRows.find((row) => row.id === active.id)?.modelSelections ??
+          sessionRowById.get(active.id)?.modelSelections ??
             "{}",
         ),
         context: activeSessionRow
@@ -15692,19 +15922,19 @@ export const Actions = {
       await deleteSessionAttachments(ctx, args.id);
       // 会话的 Hub 频道映射与增量水位一并清掉（Hub 频道本身
       // 保留在 Hub 里，不远程删除，避免误删成员上下文）。
-      await db
-        .delete(schema.appMeta)
-        .where(
-          or(
-            eq(schema.appMeta.key, `hub-session-channel:${args.id}`),
-            like(schema.appMeta.key, `hub-watermark:%:${args.id}`),
+      // 频道映射/水位/消息/会话一批原子删除，不留半删状态。
+      await db.batch([
+        db
+          .delete(schema.appMeta)
+          .where(
+            or(
+              eq(schema.appMeta.key, `hub-session-channel:${args.id}`),
+              like(schema.appMeta.key, `hub-watermark:%:${args.id}`),
+            ),
           ),
-        )
-        .catch(() => undefined);
-      await db
-        .delete(schema.messages)
-        .where(eq(schema.messages.sessionId, args.id));
-      await db.delete(schema.sessions).where(eq(schema.sessions.id, args.id));
+        db.delete(schema.messages).where(eq(schema.messages.sessionId, args.id)),
+        db.delete(schema.sessions).where(eq(schema.sessions.id, args.id)),
+      ]);
       const remaining = await db
         .select()
         .from(schema.sessions)
@@ -16102,10 +16332,12 @@ export const Actions = {
           forkedFromMessageId: args.upToMessageId,
           modelSelections: source.modelSelections,
           pinnedContext: source.pinnedContext,
-          contextSummary: summaryValid ? source.contextSummary : "",
-          summaryUpToMessageId: summaryValid ? source.summaryUpToMessageId : null,
-          summaryUpdatedAt: summaryValid ? source.summaryUpdatedAt : null,
-          summaryStatus: summaryValid ? source.summaryStatus : "none",
+          // 摘要先不写：覆盖点是原会话消息 id，复制完成重映射后
+          // 才写入，中途失败不会指向其他会话的消息。
+          contextSummary: "",
+          summaryUpToMessageId: null,
+          summaryUpdatedAt: null,
+          summaryStatus: "none",
           contextScope: source.contextScope,
           contextWarnTokens: source.contextWarnTokens,
           contextCompactTokens: source.contextCompactTokens,
@@ -16114,6 +16346,7 @@ export const Actions = {
         })
         .returning();
       if (!created) throw new Error("分支会话没能创建");
+      try {
       // Summary coverage point must remap to the copied message id.
       const idMap = new Map<number, number>();
       for (const row of copied) {
@@ -16165,7 +16398,12 @@ export const Actions = {
         const remapped = idMap.get(source.summaryUpToMessageId);
         await db
           .update(schema.sessions)
-          .set({ summaryUpToMessageId: remapped ?? null })
+          .set({
+            contextSummary: remapped ? source.contextSummary : "",
+            summaryUpToMessageId: remapped ?? null,
+            summaryUpdatedAt: remapped ? source.summaryUpdatedAt : null,
+            summaryStatus: remapped ? source.summaryStatus : "none",
+          })
           .where(eq(schema.sessions.id, created.id));
         if (remapped && source.contextSummary.trim()) {
           await recordSummaryVersion(ctx, {
@@ -16206,6 +16444,24 @@ export const Actions = {
           });
         }
       }
+      } catch (error) {
+        // 复制中途失败：清掉半成品分支（附件行/消息/会话），
+        // 不留指向原会话的残缺副本。
+        console.error("[roundtable] 分支会话复制失败，清理半成品", error);
+        await db
+          .delete(schema.attachments)
+          .where(eq(schema.attachments.sessionId, created.id))
+          .catch(backgroundError("分支清理附件", undefined));
+        await db
+          .delete(schema.messages)
+          .where(eq(schema.messages.sessionId, created.id))
+          .catch(backgroundError("分支清理消息", undefined));
+        await db
+          .delete(schema.sessions)
+          .where(eq(schema.sessions.id, created.id))
+          .catch(backgroundError("分支清理会话", undefined));
+        throw error;
+      }
       await touchSession(ctx, created.id);
       ctx.invalidateQueries();
       return { sessionId: created.id, title };
@@ -16233,6 +16489,9 @@ export const Actions = {
         reply.replyToId === null
       ) {
         throw new Error("只能重新生成成员的回复");
+      }
+      if (reply.supersededAt !== null) {
+        throw new Error("这条是已作废的旧版本回复，不能再重新生成；请对当前版本操作");
       }
       const members = await loadMembers(ctx);
       const seat = resolveMember(members, reply.memberId);
@@ -17891,8 +18150,8 @@ export const Actions = {
         .where(eq(schema.messages.id, args.messageId));
       ctx.invalidateQueries();
       // 流水线某步队列结束却没收到回复时，靠这里判定停链。
-      await advanceChains(ctx).catch(() => 0);
-      await advanceDiscussions(ctx).catch(() => 0);
+      await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+      await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       return { hostStatus };
     },
   }),
@@ -18440,7 +18699,7 @@ export const Actions = {
       if (!created) throw new Error("排队没存上，请再试一次");
       ctx.invalidateQueries();
       // 若这轮其实已经回复齐了，立刻尝试发出，不用等下一轮同步。
-      void flushQueuedSends(ctx).catch(() => undefined);
+      void flushQueuedSends(ctx).catch(backgroundError("排队发送发出", undefined));
       return { id: created.id, sessionId: session.id };
     },
   }),
@@ -18575,7 +18834,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await ensureSeed(ctx);
       // 先推进一次：失败步若已收到回复会自动续跑，不用重试。
-      await advanceChains(ctx).catch(() => 0);
+      await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
       const loaded = await loadChain(ctx, args.chainId);
       if (!loaded) throw new Error("找不到这条流水线");
       const { chain, steps } = loaded;
@@ -18765,7 +19024,7 @@ export const Actions = {
       await createDiscussionTurns(ctx, run, "opening", 0, [host.id]);
       await touchSession(ctx, session.id);
       ctx.invalidateQueries();
-      await advanceDiscussions(ctx).catch(() => 0);
+      await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       return { discussionId: run.id, estimatedTokens };
     },
   }),
@@ -18836,7 +19095,7 @@ export const Actions = {
             .where(eq(schema.discussionRuns.id, run.id));
         }
         ctx.invalidateQueries();
-        await advanceDiscussions(ctx).catch(() => 0);
+        await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
         return { ok: true };
       }
       if (args.action === "extend") {
@@ -18875,7 +19134,7 @@ export const Actions = {
           );
         }
         ctx.invalidateQueries();
-        await advanceDiscussions(ctx).catch(() => 0);
+        await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
         return { ok: true };
       }
       if (args.action === "stop") {
@@ -18966,7 +19225,7 @@ export const Actions = {
         .set({ status: "running", endReason: "", updatedAt: new Date() })
         .where(eq(schema.discussionRuns.id, run.id));
       ctx.invalidateQueries();
-      await advanceDiscussions(ctx).catch(() => 0);
+      await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       return { ok: true };
     },
   }),
@@ -19249,21 +19508,29 @@ export const Actions = {
       await loadSession(ctx, args.sessionId);
       await deleteSessionOperations(ctx, args.sessionId);
       await deleteSessionAttachments(ctx, args.sessionId);
-      await db
-        .delete(schema.messages)
-        .where(eq(schema.messages.sessionId, args.sessionId));
-      await db
-        .update(schema.sessions)
-        .set({
-          contextSummary: "",
-          summaryUpToMessageId: null,
-          summaryUpdatedAt: null,
-          summaryStatus: "none",
-          summaryRequestedUpToMessageId: null,
-          recallMessageIds: "[]",
-          draftText: "",
-        })
-        .where(eq(schema.sessions.id, args.sessionId));
+      // 消息/摘要重置/Hub 增量水位一批原子清理：水位指向已删
+      // 消息会让后续 Hub 增量派发误判已送达，必须一并清掉
+      // （频道映射保留，会话还在、频道可继续用）。
+      await db.batch([
+        db
+          .delete(schema.messages)
+          .where(eq(schema.messages.sessionId, args.sessionId)),
+        db
+          .update(schema.sessions)
+          .set({
+            contextSummary: "",
+            summaryUpToMessageId: null,
+            summaryUpdatedAt: null,
+            summaryStatus: "none",
+            summaryRequestedUpToMessageId: null,
+            recallMessageIds: "[]",
+            draftText: "",
+          })
+          .where(eq(schema.sessions.id, args.sessionId)),
+        db
+          .delete(schema.appMeta)
+          .where(like(schema.appMeta.key, `hub-watermark:%:${args.sessionId}`)),
+      ]);
       await touchSession(ctx, args.sessionId);
       ctx.invalidateQueries();
       return { ok: true };
@@ -20387,9 +20654,9 @@ export const Actions = {
           days: z.number().int().min(1).max(7).optional(),
           from: z.string().max(40).optional(),
           to: z.string().max(40).optional(),
-          amount: z.number().optional(),
+          amount: z.number().finite().min(-1e12).max(1e12).optional(),
           text: z.string().max(500).optional(),
-          value: z.number().optional(),
+          value: z.number().finite().min(-1e12).max(1e12).optional(),
           operation: z.string().max(20).optional(),
           date: z.string().max(20).optional(),
           other_date: z.string().max(20).optional(),
@@ -20689,10 +20956,10 @@ export const Actions = {
       await ensureSeed(ctx);
       // 生图重生后台队列兜底认领（不阻塞本请求）。
       kickImageRegenJobs(ctx);
-      await advanceChains(ctx).catch(() => 0);
-      await advanceDiscussions(ctx).catch(() => 0);
+      await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+      await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       const first = await runDirectDispatches(ctx);
-      const queuedSent = await flushQueuedSends(ctx).catch(() => 0);
+      const queuedSent = await flushQueuedSends(ctx).catch(backgroundError("排队发送发出", 0));
       const second =
         queuedSent > 0
           ? await runDirectDispatches(ctx)
@@ -20768,8 +21035,8 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       await ensureSeed(ctx);
-      await advanceChains(ctx).catch(() => 0);
-      await advanceDiscussions(ctx).catch(() => 0);
+      await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+      await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       const config = await loadHubConfig(ctx);
       if (!hubConfigured(config)) {
         return {
@@ -20786,14 +21053,14 @@ export const Actions = {
         // Hub 单聊入站：Wang 在 Hub 里直接与成员的往来、成员
         // 主动推送同步进各自 1v1 会话（新成员全部未同步往来
         // 一并补入）。入站失败不挡已落地回复，下次同步再试。
-        repliesLanded += await syncHubInbound(ctx).catch(() => 0);
+        repliesLanded += await syncHubInbound(ctx).catch(backgroundError("Hub 入站同步", 0));
         // 历史回复丢的附件补拉（已检查过的派发不会反复扫）。
         await backfillHubAttachments(ctx).catch(() => 0);
         // Hub 回复齐了的会话，把服务端排队的下一条发出去（关页
         // 面时靠每分钟定时 syncHub/syncDirect 兜底）。
-        const queuedSent = await flushQueuedSends(ctx).catch(() => 0);
+        const queuedSent = await flushQueuedSends(ctx).catch(backgroundError("排队发送发出", 0));
         if (queuedSent > 0) {
-          await runDirectDispatches(ctx).catch(() => undefined);
+          await runDirectDispatches(ctx).catch(backgroundError("直连派发执行", undefined));
         }
         // Console facts are heavier (quota calls); refresh them when
         // asked, or at most every 30s in the background — frequent

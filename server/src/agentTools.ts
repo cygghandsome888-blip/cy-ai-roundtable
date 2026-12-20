@@ -502,7 +502,7 @@ content: outcome.text.slice(0, 12000),
 });
 }
 if (args.onStep) {
-const names = turn.toolCalls
+const names = cappedCalls
 .map((call) => toolLabel(call.name))
 .join("、");
 await args.onStep(
@@ -597,6 +597,12 @@ return text
 .replace(/&gt;/gi, ">")
 .replace(/&quot;/gi, '"')
 .replace(/&#39;|&apos;/gi, "'")
+.replace(/&#[xX]([0-9a-fA-F]+);/g, (_, code: string) => {
+const value = Number.parseInt(code, 16);
+return Number.isFinite(value) && value > 0 && value < 0x110000
+? String.fromCodePoint(value)
+: "";
+})
 .replace(/&#(\d+);/g, (_, code: string) => {
 const value = Number(code);
 return Number.isFinite(value) && value > 0 && value < 0x110000

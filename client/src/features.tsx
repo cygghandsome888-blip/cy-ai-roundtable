@@ -383,11 +383,28 @@ onChange={(event) => setQuery(event.target.value)}
 onKeyDown={(event) => {
 if (event.key === "Escape") onClose();
 if (event.key === "Enter") {
-const first =
-matchedSessions[0]??
-null;
+// 回车选显示顺序的第一项（动作→会话→消息→成员），
+// 不再只认会话；空查询保持打开最近会话的原行为。
+if (!needle) {
+const first = matchedSessions[0];
 if (first) {
 onOpenSession(first);
+onClose();
+}
+} else if (matchedActions[0]) {
+onClose();
+matchedActions[0].run();
+} else if (matchedSessions[0]) {
+onOpenSession(matchedSessions[0]);
+onClose();
+} else if (search.data?.results[0]) {
+onJumpMessage(
+search.data.results[0].sessionId,
+search.data.results[0].messageId,
+);
+onClose();
+} else if (matchedMembers[0]) {
+onOpenMember(matchedMembers[0]);
 onClose();
 }
 }

@@ -19,7 +19,19 @@
 // 等待处理 / 正在处理 / 已回复 while the main Muse agent picks them up
 // through the published actions.
 
-import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import {
+  index,
+  integer,
+  real,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+
+// 索引/唯一索引与 drizzle/*.sql 迁移一一对应声明（此前只在迁移
+// SQL 里、schema.ts 没声明，drizzle-kit generate 会误删关键唯一
+// 索引）。新增索引必须两边同步：迁移建、这里声明。
 
 export const members = sqliteTable("members", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -163,8 +175,11 @@ export const members = sqliteTable("members", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    uniqueIndex("members_account_name_unique").on(table.accountName).where(sql`${table.accountName} IS NOT NULL`),
+    uniqueIndex("members_hub_agent_id_unique").on(table.hubAgentId).where(sql`${table.hubAgentId} IS NOT NULL`),
+  ]);
 
 export const sessions = sqliteTable("sessions", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -234,8 +249,10 @@ export const sessions = sqliteTable("sessions", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    uniqueIndex("sessions_direct_member_unique").on(table.directMemberId).where(sql`${table.directMemberId} IS NOT NULL`),
+  ]);
 
 export const messages = sqliteTable("messages", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -329,8 +346,11 @@ export const messages = sqliteTable("messages", {
   chainAttempt: integer("chain_attempt"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("messages_session_id_idx").on(table.sessionId, table.id),
+    uniqueIndex("messages_source_key_unique").on(table.sourceKey).where(sql`${table.sourceKey} IS NOT NULL`),
+  ]);
 
 // 审批中心： items the manager writes when a member needs Wang's approval
 // (spending, messaging outsiders, deleting, committing). Wang approves
@@ -459,8 +479,12 @@ export const hubDispatches = sqliteTable("hub_dispatches", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    uniqueIndex("hub_dispatches_chain_attempt_unique").on(table.chainStepId, table.chainAttempt, table.memberId).where(sql`${table.chainStepId} IS NOT NULL`),
+    uniqueIndex("hub_dispatches_reply_unique").on(table.hubChannelId, table.hubReplyMessageId).where(sql`${table.hubReplyMessageId} IS NOT NULL`),
+    uniqueIndex("hub_dispatches_active_unique").on(table.userMessageId, table.memberId).where(sql`${table.status} IN ('pending', 'processing')`),
+  ]);
 
 // API 直连派发：一条用户消息叫到已填 Key 的外部座位时，每位座位一
 // 行。发送只落行不阻塞；前端等待轮询触发 syncDirect 认领 pending 行
@@ -505,8 +529,12 @@ export const directDispatches = sqliteTable("direct_dispatches", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("direct_dispatches_status_idx").on(table.status, table.id),
+    index("direct_dispatches_message_idx").on(table.userMessageId),
+    uniqueIndex("direct_dispatches_chain_attempt_unique").on(table.chainStepId, table.chainAttempt, table.memberId).where(sql`${table.chainStepId} IS NOT NULL`),
+  ]);
 
 // 消息附件：文件本体存 ctx.blobs（blob_key 引用），这里只存元数据。
 // 上传时 message_id 为空（输入框里待发送），发送时绑到那条用户消息。
@@ -530,8 +558,10 @@ export const attachments = sqliteTable("attachments", {
   origin: text("origin").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("attachments_message_id_idx").on(table.messageId),
+  ]);
 
 // 全局「圆桌背景」（单行 id=1，类似 CLAUDE.md）：跨会话自动注入
 // 每一次组装（置顶背景之前），新会话不用手动搬背景。用户在上下
@@ -557,8 +587,11 @@ export const summaryVersions = sqliteTable("summary_versions", {
   source: text("source").notNull().default("manager"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("summary_versions_session_idx").on(table.sessionId, table.version),
+    uniqueIndex("summary_versions_session_version_unique").on(table.sessionId, table.version),
+  ]);
 
 // 服务端排队发送：等待生成时排的下一条存在服务端（不再只存
 // 浏览器本地，换设备/关页面不丢）。pending 等本会话这轮回复齐
@@ -593,8 +626,10 @@ export const queuedSends = sqliteTable("queued_sends", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("queued_sends_session_status_idx").on(table.sessionId, table.status, table.id),
+  ]);
 
 // 联网搜索配置（单行 id=1）：web_search 工具的搜索服务 Key
 // （Tavily / Brave 任一），指挥台填一次、保存前真实搜索验证，
@@ -705,8 +740,10 @@ export const skills = sqliteTable("skills", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    uniqueIndex("skills_name_unique").on(table.name),
+  ]);
 
 // 一次性种入标记等杂项键值（skills_seeded_v1 等）：种过就不再
 // 种，用户删掉内置技能不会被自动恢复。
@@ -763,8 +800,10 @@ export const discussionRuns = sqliteTable("discussion_runs", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("discussion_runs_session_idx").on(table.sessionId, table.id),
+  ]);
 
 export const discussionTurns = sqliteTable("discussion_turns", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -798,8 +837,10 @@ export const discussionTurns = sqliteTable("discussion_turns", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("discussion_turns_discussion_idx").on(table.discussionId, table.id),
+  ]);
 
 // 付费生图幂等账本（2026-12-19 Wang 后台发现 gemini-nano-banana-3
 // 多次 $0.09 调用）：沙箱真实验证 + 生产 post_submit 各生成一次
@@ -834,8 +875,10 @@ export const imageGenerationClaims = sqliteTable("image_generation_claims", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("image_generation_claims_anchor_idx").on(table.anchorMessageId, table.memberId),
+  ]);
 
 // 生图原地重生后台队列（2026-12-20 Wang 截图：msg296 生产重生
 // 撞上 daemon 30 秒墙钟预算、付了费图却没换上）：重生请求先落行
@@ -864,8 +907,11 @@ export const imageRegenJobs = sqliteTable("image_regen_jobs", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    index("image_regen_jobs_status_idx").on(table.status, table.leaseExpiresAt),
+    uniqueIndex("image_regen_jobs_active_idx").on(table.messageId, table.intent).where(sql`${table.status} IN ('pending', 'processing')`),
+  ]);
 
 // 成员×会话上下文账本（影子模式，2026-12-19 Wang 批准：借
 // LangGraph thread / Letta 三层记忆 / OpenAI session compaction
@@ -904,8 +950,10 @@ export const memberSessionContext = sqliteTable("member_session_context", {
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
-    .$defaultFn(() => new Date()),
-});
+    .$defaultFn(() => new Date())
+}, (table) => [
+    uniqueIndex("member_session_context_member_session_idx").on(table.memberId, table.sessionId),
+  ]);
 
 // 每次派发的上下文快照对账行：组装哈希/字数/估算/窗口预算/
 // 档位/水位前后/实际带入的消息 id 集合 + 影子对比结论。
@@ -938,4 +986,8 @@ export const contextDispatchSnapshots = sqliteTable(
       .notNull()
       .$defaultFn(() => new Date()),
   },
+  (table) => [
+    uniqueIndex("context_dispatch_snapshots_unique_idx").on(table.userMessageId, table.memberId, table.assemblyHash),
+    index("context_dispatch_snapshots_member_session_idx").on(table.memberId, table.sessionId, table.id),
+  ],
 );

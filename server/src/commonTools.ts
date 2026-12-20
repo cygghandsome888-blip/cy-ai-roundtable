@@ -40,14 +40,16 @@ function tokenizeExpression(raw: string): Token[] {
         } else if (c === "." && !seenDot) {
           seenDot = true;
           j += 1;
-        } else if (c === "," && /[0-9]/.test(text[j + 1] ?? "")) {
-          // 千分位逗号：1,000 里的逗号不是参数分隔。
-          const before = text.slice(i, j).replace(/,/g, "");
-          if (/^\d{1,3}$/.test(before) || /^\d+$/.test(before)) {
-            j += 1;
-          } else {
-            break;
-          }
+        } else if (
+          c === "," &&
+          !seenDot &&
+          /^\d{3}(?!\d)/.test(text.slice(j + 1, j + 5)) &&
+          /^\d{1,3}(,\d{3})*$/.test(text.slice(i, j))
+        ) {
+          // 千分位逗号严格判定：逗号后恰好 3 位数字、前面是
+          // 1-3 位首段（或已成组的千分位）。min(1,2) 的参数逗号
+          // 后面不是 3 位，不会被误吃成 min(12)。
+          j += 1;
         } else {
           break;
         }
@@ -446,10 +448,20 @@ export function dateCalc(args: {
         result.setUTCDate(result.getUTCDate() + amount);
       } else if (unit === "week" || unit === "周") {
         result.setUTCDate(result.getUTCDate() + amount * 7);
-      } else if (unit === "month" || unit === "月" || unit === "个月") {
-        result.setUTCMonth(result.getUTCMonth() + amount);
-      } else if (unit === "year" || unit === "年") {
-        result.setUTCFullYear(result.getUTCFullYear() + amount);
+      } else if (
+        unit === "month" || unit === "月" || unit === "个月" ||
+        unit === "year" || unit === "年"
+      ) {
+        // 月/年加减钳制日：2026-01-31 + 1 月 = 2026-02-28，
+        // 不让 JS Date 溢出成 03-03。
+        const months = unit === "year" || unit === "年" ? amount * 12 : amount;
+        const day = result.getUTCDate();
+        result.setUTCDate(1);
+        result.setUTCMonth(result.getUTCMonth() + months);
+        const lastDay = new Date(
+          Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0),
+        ).getUTCDate();
+        result.setUTCDate(Math.min(day, lastDay));
       } else {
         throw new Error("unit 只支持 day/week/month/year");
       }

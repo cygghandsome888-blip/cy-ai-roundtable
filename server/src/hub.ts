@@ -299,6 +299,11 @@ async function rawFetch(
   try {
     parsed = text ? JSON.parse(text) : null;
   } catch {
+    // 非空响应却解析不了（截断/网关 HTML 等）：记日志便于排查，
+    // 不再静默变 null 让上层误判成「Hub 没数据」。
+    console.error(
+      `[hub] rawFetch ${path} 返回 ${response.status} 但 JSON 解析失败，响应长 ${text.length} 字符，开头：${text.slice(0, 120)}`,
+    );
     parsed = null;
   }
   return { status: response.status, data: parsed };
@@ -553,8 +558,8 @@ export async function fetchHubMedia(
     bodyJson: null,
     timeoutMs: 60_000,
     allowedHost: new URL(config.baseUrl).hostname,
-    allowPrivateDns: true,
-    allowFakeIpDns: false,
+    allowPrivateDns: false,
+    allowFakeIpDns: true,
         headersJson: null,
         allowCrossHostRedirect: false,
   });
@@ -567,8 +572,8 @@ export async function fetchHubMedia(
       bodyJson: null,
       timeoutMs: 60_000,
       allowedHost: new URL(config.baseUrl).hostname,
-      allowPrivateDns: true,
-    allowFakeIpDns: false,
+      allowPrivateDns: false,
+    allowFakeIpDns: true,
         headersJson: null,
         allowCrossHostRedirect: false,
     });

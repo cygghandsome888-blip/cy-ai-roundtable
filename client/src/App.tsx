@@ -29,12 +29,14 @@
 // right one from a top-bar button with an approval badge.
 
 import {
+createContext,
 lazy,
 memo,
 Suspense,
 useEffect,
 useMemo,
 useRef,
+useContext,
 useState,
 type FormEvent,
 type PointerEvent as ReactPointerEvent,
@@ -94,9 +96,23 @@ type QuoteDraft = {
 };
 type HubStatus = State["hub"];
 
-// Set from server state on every render; status labels read it so the
-// whole UI flips between 经总管转发 and Hub 直连 honestly.
-let HUB_CONNECTED = false;
+// Hub 直连状态走 Context（不再用渲染期写入的模块级全局变量）：
+// 状态变化时 memo 组件（Avatar 等）也能正确重渲染，标签不陈旧。
+const HubConnectedContext = createContext(false);
+function useHubConnected(): boolean {
+  return useContext(HubConnectedContext);
+}
+// 外部链接只放行 http/https，防 javascript: 等协议注入 href。
+function safeExternalUrl(raw: string): string | undefined {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? url.toString()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 const PROVIDER_OPTIONS: { value: ProviderType; label: string }[] = [
   { value: "gemini", label: "Gemini" },
@@ -139,7 +155,7 @@ function ImageBadge() {
   );
 }
 
-function statusOf(member: Member): { label: string; dot: string; text: string } {
+function statusOf(member: Member, hubConnected: boolean): { label: string; dot: string; text: string } {
   if (!member.enabled) return { label: "已停用", dot: "var(--faint)", text: "var(--faint)" };
   if (member.connectionStatus === "connected") {
     if (isApiMember(member)) {
@@ -150,7 +166,7 @@ function statusOf(member: Member): { label: string; dot: string; text: string } 
     return { label: "在线", dot: "var(--online)", text: "var(--online)" };
   }
   if (member.connectionStatus === "hub") {
-    return HUB_CONNECTED
+    return hubConnected
       ? { label: "Hub 直连", dot: "var(--online)", text: "var(--online)" }
       : { label: "经 Hub 转发", dot: "var(--warn)", text: "var(--warn)" };
   }
@@ -871,8 +887,9 @@ function MuseAvatarBase({
   showStatus: boolean;
   motion: AvatarMotion;
 }) {
+  const HUB_CONNECTED = useHubConnected();
   const tone = museTone(member);
-  const status = statusOf(member);
+  const status = statusOf(member, HUB_CONNECTED);
   const motionClass =
     motion === "thinking"
       ? "muse-avatar muse-avatar-thinking"
@@ -970,6 +987,7 @@ function AvatarBase({
   showStatus?: boolean;
   motion?: AvatarMotion;
 }) {
+  const HUB_CONNECTED = useHubConnected();
   if (member && member.providerType === "muse") {
     return (
       <MuseAvatar
@@ -981,7 +999,7 @@ function AvatarBase({
     );
   }
   const symbol = member?.symbol ?? (fallbackName?.charAt(0) || "系").toUpperCase();
-  const status = member ? statusOf(member) : null;
+  const status = member ? statusOf(member, HUB_CONNECTED) : null;
   return (
     <span
       className={`relative inline-flex shrink-0 items-center justify-center rounded-full font-medium text-white ${motion === "thinking" ? "avatar-thinking" : ""}`}
@@ -1623,6 +1641,7 @@ function SidebarContent({
   onExport: (session: Session, format: "markdown" | "json") => void;
   onOpenSearch: () => void;
 }) {
+  const HUB_CONNECTED = useHubConnected();
   // 已归档视图：会话区底部固定入口点开，列表换成归档会话
   // （可恢复/删除），不再把归档分组埋在主列表最下面难找。
   const [archivedView, setArchivedView] = useState(false);
@@ -1653,6 +1672,15 @@ function SidebarContent({
       longPressRef.current = null;
     }
   };
+  useEffect(
+    () => () => {
+      if (longPressRef.current !== null) {
+        window.clearTimeout(longPressRef.current);
+        longPressRef.current = null;
+      }
+    },
+    [],
+  );
   // 触屏会话行左滑：滑过阈值松手开右键菜单（不再露一排大按钮，
   // 选会话时不易误点）。竖滑仍是列表滚动（touch-action: pan-y）。
   const SWIPE_WIDTH = 64;
@@ -1706,9 +1734,11 @@ function SidebarContent({
       setDraggingSplit(false);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   // 1v1 单聊会话不占会话列表（自动同步的单聊曾让左栏多出
@@ -2265,7 +2295,7 @@ function SidebarContent({
             {members
               .filter((member) => member.kind !== "user")
               .map((member) => {
-              const status = statusOf(member);
+              const status = statusOf(member, HUB_CONNECTED);
               const health = healthLabel(member);
               return (
                 <button
@@ -2381,6 +2411,13 @@ function SheetShell({
   onClose: () => void;
   children: ReactNode;
 }) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/30 backdrop-blur-[2px] sm:items-center sm:p-6"
@@ -2852,6 +2889,7 @@ function MemberPanel({
   onEditMember: (member: Member) => void;
   onAddMember: () => void;
 }) {
+  const HUB_CONNECTED = useHubConnected();
   return (
     <SheetShell label="成员管理" onClose={onClose}>
       <div className="flex items-start">
@@ -2872,7 +2910,7 @@ function MemberPanel({
       </div>
       <div className="mt-5 space-y-0.5">
         {members.map((member) => {
-          const status = statusOf(member);
+          const status = statusOf(member, HUB_CONNECTED);
           return (
             <button
               key={member.id}
@@ -2946,6 +2984,7 @@ function MemberSheet({
   // 1v1 单聊入口：单聊会话不占左侧会话列表，从成员页进。
   onDirect: (member: Member) => void;
 }) {
+  const HUB_CONNECTED = useHubConnected();
   const queryClient = useQueryClient();
   const [values, setValues] = useState<MemberFormValues>({
     name: member?.name ?? "",
@@ -3027,7 +3066,7 @@ function MemberSheet({
             </h2>
             <p className="text-sm text-[var(--dim)]">
               {member
-                ? `${providerLabel(member.providerType)}${member.accountName ? ` · ${member.accountName}` : ""} · ${statusOf(member).label}${member.isBuiltin ? " · 初始成员" : ""}`
+                ? `${providerLabel(member.providerType)}${member.accountName ? ` · ${member.accountName}` : ""} · ${statusOf(member, HUB_CONNECTED).label}${member.isBuiltin ? " · 初始成员" : ""}`
                 : "给圆桌再加一个模型座位"}
             </p>
           </div>
@@ -3277,7 +3316,13 @@ function MemberSheet({
 // warm neutrals. Empty bold markers (****) left by relayed replies
 // are dropped instead of shown as raw symbols.
 
-function InlineTextBase({ content }: { content: string }) {
+function InlineTextBase({
+  content,
+  insideLink = false,
+}: {
+  content: string;
+  insideLink?: boolean;
+}) {
   const cleaned = content.replace(/\*\*\*\*/g, "").replace(/\*\*\s+\*\*/g, " ");
   const parts = cleaned.split(
     /(`[^`\n]+`|\*\*[^*\n]+?\*\*|__[^_\n]+?__|~~[^~\n]+?~~|\*[^*\n]+?\*|\[[^\]\n]+\]\([^)\s]+\)|https?:\/\/[^\s<）)]+)/g,
@@ -3302,25 +3347,29 @@ function InlineTextBase({ content }: { content: string }) {
         ) {
           return (
             <strong key={index} className="font-semibold">
-              <InlineText content={part.slice(2, -2)} />
+              <InlineText content={part.slice(2, -2)} insideLink={insideLink} />
             </strong>
           );
         }
         if (part.startsWith("~~") && part.endsWith("~~") && part.length > 4) {
           return (
             <del key={index}>
-              <InlineText content={part.slice(2, -2)} />
+              <InlineText content={part.slice(2, -2)} insideLink={insideLink} />
             </del>
           );
         }
         if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
           return (
             <em key={index}>
-              <InlineText content={part.slice(1, -1)} />
+              <InlineText content={part.slice(1, -1)} insideLink={insideLink} />
             </em>
           );
         }
         const linkMatch = part.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+        if (linkMatch && insideLink) {
+          // 已在 <a> 内：不再生成嵌套链接（非法 HTML），只显文字。
+          return <span key={index}>{linkMatch[1]}</span>;
+        }
         if (linkMatch) {
           const href = linkMatch[2] ?? "";
           if (/^(https?:\/\/|mailto:)/i.test(href)) {
@@ -3332,11 +3381,14 @@ function InlineTextBase({ content }: { content: string }) {
                 rel="noreferrer"
                 className="font-medium text-[var(--accent-deep)] underline decoration-[var(--border-strong)] underline-offset-2 transition-colors hover:decoration-[var(--accent)]"
               >
-                <InlineText content={linkMatch[1] ?? href} />
+                <InlineText content={linkMatch[1] ?? href} insideLink />
               </a>
             );
           }
           return <span key={index}>{linkMatch[1]}</span>;
+        }
+        if (/^https?:\/\//.test(part) && insideLink) {
+          return <span key={index}>{part}</span>;
         }
         if (/^https?:\/\//.test(part)) {
           const trailing = part.match(/[，。；：、,.!?]+$/)?.[0] ?? "";
@@ -3675,10 +3727,10 @@ function MarkdownTextBase({ content }: { content: string }) {
 
 const MarkdownText = memo(MarkdownTextBase);
 
-function soulSyncLabel(member: Member): string {
+function soulSyncLabel(member: Member, hubConnected: boolean): string {
   if (member.soulSyncStatus === "pending") return "待同步";
   if (member.soulSyncStatus === "synced")
-    return HUB_CONNECTED ? "已直写 Hub SOUL.md" : "已同步到账号";
+    return hubConnected ? "已直写 Hub SOUL.md" : "已同步到账号";
   if (isApiMember(member)) return "调用 API 时生效";
   return member.providerType === "muse" ? "尚未同步" : "保存在空间";
 }
@@ -3700,7 +3752,8 @@ function MemberCard({
   onVm: (member: Member) => void;
   onPickModel: (member: Member) => void;
 }) {
-  const status = statusOf(member);
+  const HUB_CONNECTED = useHubConnected();
+  const status = statusOf(member, HUB_CONNECTED);
   const hubSeat = isHubMember(member);
   return (
     <article className="flex flex-col rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-sm">
@@ -3860,7 +3913,7 @@ function MemberCard({
         </button>
         <button
           type="button"
-          aria-label={`编辑 ${vendorName(member)} 的灵魂与角色，${soulSyncLabel(member)}`}
+          aria-label={`编辑 ${vendorName(member)} 的灵魂与角色，${soulSyncLabel(member, HUB_CONNECTED)}`}
           onClick={() => onSoul(member)}
           className="flex flex-1 items-center justify-center gap-1.5 rounded-full py-2 text-[13px] font-medium text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
         >
@@ -4048,6 +4101,7 @@ function RightPanel({
   onCollapse?: () => void;
   onOpenConsole: () => void;
 }) {
+  const HUB_CONNECTED = useHubConnected();
   const queryClient = useQueryClient();
   // 默认只留审批与等待：有待审批先落在审批页，用户手动切换后尊重选择。
   const [tabChoice, setTabChoice] = useState<PanelTab | null>(null);
@@ -4613,6 +4667,7 @@ function RightPanel({
 // 指挥台里的审批记录：待审批已移到右侧面板（窄屏在顶部「审批」抽屉），
 // 这里只留决定历史与等总管转达的提醒。
 function ApprovalHistory({ approvals }: { approvals: Approval[] }) {
+  const HUB_CONNECTED = useHubConnected();
   const queryClient = useQueryClient();
   const [error, setError] = useState("");
   const retry = useMutation({
@@ -4713,6 +4768,7 @@ function TaskBoard({
   tasks: TaskItem[];
   members: Member[];
 }) {
+  const HUB_CONNECTED = useHubConnected();
   const queryClient = useQueryClient();
   const [title, setTitle] = useState("");
   const [assigneeId, setAssigneeId] = useState<string>("");
@@ -4912,6 +4968,7 @@ function SoulSheet({
   member: Member;
   onClose: () => void;
 }) {
+  const HUB_CONNECTED = useHubConnected();
   const queryClient = useQueryClient();
   const [text, setText] = useState(member.soulText);
   const [error, setError] = useState("");
@@ -4972,7 +5029,7 @@ function SoulSheet({
           </h2>
           <p className="text-sm text-[var(--dim)]">
             {member.accountName ? `${member.accountName} · ` : ""}
-            {soulSyncLabel(member)}
+            {soulSyncLabel(member, HUB_CONNECTED)}
           </p>
         </div>
         <button
@@ -5335,7 +5392,7 @@ function HubConnectCard({ hub }: { hub: HubStatus }) {
             {syncNow.isPending ? "同步中…" : "立即同步"}
           </button>
           <a
-            href={hub.baseUrl}
+            href={safeExternalUrl(hub.baseUrl)}
             target="_blank"
             rel="noreferrer"
             aria-label="打开 Hub 网站（看 VM）"
@@ -6066,6 +6123,7 @@ function ResponderPanel({
   // 键盘流不断裂；手指点外面/完成不抢焦点、不弹键盘。
   onClose: (refocus?: boolean) => void;
 }) {
+  const HUB_CONNECTED = useHubConnected();
   // 第二层当前在为哪位厂商选模型；null = 第一层厂商列表。
   const [modelMemberId, setModelMemberId] = useState<number | null>(null);
   const backRef = useRef<HTMLButtonElement>(null);
@@ -6176,7 +6234,7 @@ function ResponderPanel({
             <div ref={listRef} className="max-h-[46dvh] overflow-y-auto p-1.5">
               {members.map((member) => {
                 const selected = selectedIds.includes(member.id);
-                const status = statusOf(member);
+                const status = statusOf(member, HUB_CONNECTED);
                 const modelOption = hasModelPicker(member)
                   ? currentModelOption(effective(member))
                   : undefined;
@@ -7349,6 +7407,7 @@ export function App() {
       return merged;
     },
     placeholderData: (previous) => previous,
+    refetchIntervalInBackground: false,
     refetchInterval: (query) => {
       const data = query.state.data;
       const busy =
@@ -7412,7 +7471,7 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  HUB_CONNECTED = state.data?.hub.configured ?? false;
+  const HUB_CONNECTED = state.data?.hub.configured ?? false;
   const members = useMemo(() => state.data?.members ?? [], [state.data]);
   const approvals = useMemo(() => state.data?.approvals ?? [], [state.data]);
   const sessionModelSelections = state.data?.sessionModelSelections ?? {};
@@ -7429,6 +7488,21 @@ export function App() {
       ...recentMessages,
     ].sort((a, b) => a.id - b.id);
   }, [olderMessages, recentMessages, state.data?.activeSessionId]);
+  // 每条问题的成员回复数预计算一次，避免消息列表 map 里逐条
+  // messages.filter 的 O(N²)。
+  const replyCountByQuestion = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const reply of messages) {
+      if (
+        reply.replyToId !== null &&
+        reply.senderType === "member" &&
+        !reply.superseded
+      ) {
+        counts.set(reply.replyToId, (counts.get(reply.replyToId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [messages]);
   const sessions = useMemo(() => state.data?.sessions ?? [], [state.data]);
   const displayedSessionId = state.data?.activeSessionId ?? activeSessionId;
   const selectedIds =
@@ -8268,7 +8342,10 @@ export function App() {
     initialHubSyncRef.current = true;
     void runSync(immediate);
     const timer = window.setInterval(
-      () => void runSync(false),
+      () => {
+        // 页面切后台不轮询，回前台靠 getState 轮询与下一次 tick 补上。
+        if (!document.hidden) void runSync(false);
+      },
       pendingTotal > 0 ? 2000 : 30000,
     );
     return () => {
@@ -8317,7 +8394,9 @@ export function App() {
       }
     };
     void runDirect();
-    const timer = window.setInterval(() => void runDirect(), 2000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void runDirect();
+    }, 2000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -9207,7 +9286,9 @@ sessionId,
 draftText: drafts[sessionId]?? "",
 targetMemberIds: selectedIds,
 })
-.catch(() => undefined);
+.catch((error: unknown) => {
+console.error("[roundtable] 草稿保存失败", error);
+});
 }, 800);
 return () => window.clearTimeout(timer);
 }, [draft, drafts, selectedIds, displayedSessionId]);
@@ -9218,28 +9299,85 @@ const migratedLocalQueueRef = useRef(false);
 useEffect(() => {
 if (migratedLocalQueueRef.current || !state.data) return;
 migratedLocalQueueRef.current = true;
+void (async () => {
+let raw: string | null = null;
 try {
-const raw = localStorage.getItem("roundtable:queued-sends");
-if (!raw) return;
-localStorage.removeItem("roundtable:queued-sends");
-const parsed = JSON.parse(raw) as Record<string, string[]>;
-for (const [sessionId, contents] of Object.entries(parsed)) {
-for (const content of (contents ?? []).filter(
-(entry) => entry.trim().length > 0,
-)) {
-void api
-.enqueueSend({
-sessionId: Number(sessionId),
-content,
-targetMemberIds: [],
-})
-.catch(() => undefined);
+raw = localStorage.getItem("roundtable:queued-sends");
+} catch {
+return;
 }
+if (!raw) return;
+// 运行时校验结构：只接受 { [sessionId: string]: string[] }。
+let parsed: unknown;
+try {
+parsed = JSON.parse(raw);
+} catch {
+console.error("[roundtable] 本地排队数据损坏，已保留原样待人工处理");
+return;
+}
+if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+const entries: { sessionId: number; content: string }[] = [];
+for (const [sessionKey, contents] of Object.entries(
+parsed as Record<string, unknown>,
+)) {
+const sessionId = Number(sessionKey);
+if (!Number.isInteger(sessionId) || sessionId <= 0) continue;
+if (!Array.isArray(contents)) continue;
+for (const content of contents) {
+if (typeof content === "string" && content.trim().length > 0) {
+entries.push({ sessionId, content });
+}
+}
+}
+if (entries.length === 0) {
+try {
+localStorage.removeItem("roundtable:queued-sends");
+} catch {
+// 忽略：下次打开再清。
+}
+return;
+}
+// 先全部迁到服务端，只移除成功迁移的条目；失败的写回
+// 本地等下次打开重试，绝不先删后发静默丢消息，也不重复
+// 迁移已成功的条目。
+const results = await Promise.allSettled(
+entries.map((entry) =>
+api.enqueueSend({
+sessionId: entry.sessionId,
+content: entry.content,
+targetMemberIds: [],
+}),
+),
+);
+const remaining: Record<string, string[]> = {};
+let failedCount = 0;
+results.forEach((result, index) => {
+if (result.status === "rejected") {
+failedCount += 1;
+const entry = entries[index];
+if (entry) {
+(remaining[String(entry.sessionId)] ??= []).push(entry.content);
+}
+}
+});
+try {
+if (failedCount === 0) {
+localStorage.removeItem("roundtable:queued-sends");
+} else {
+localStorage.setItem(
+"roundtable:queued-sends",
+JSON.stringify(remaining),
+);
+console.error(
+`[roundtable] 本地排队迁移 ${failedCount}/${entries.length} 条失败，失败条目已保留本地下次重试`,
+);
+migratedLocalQueueRef.current = false;
+}
+} catch (error) {
+console.error("[roundtable] 本地排队迁移后清理本地数据失败", error);
 }
 void invalidate();
-} catch {
-// 本地队列读不出来就跳过，不阻断使用。
-}
+})();
 // eslint-disable-next-line react-hooks/exhaustive-deps
 }, [state.data]);
 
@@ -9739,9 +9877,11 @@ return true;
         const onUp = () => {
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
         };
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
       }}
       className="group relative z-20 hidden w-1.5 shrink-0 cursor-col-resize touch-none outline-none lg:block"
     >
@@ -9753,6 +9893,7 @@ return true;
   );
 
   return (
+    <HubConnectedContext.Provider value={HUB_CONNECTED}>
     <div className="flex h-[100dvh] bg-[var(--bg)] text-[var(--text)]">
       {/* 桌面端会话侧栏（可折叠：宽度平滑收起，聊天区随之变宽） */}
       <aside
@@ -11295,12 +11436,8 @@ return true;
                             </button>
                           )}
                           {!message.superseded &&
-                            messages.filter(
-                              (reply) =>
-                                reply.replyToId === message.id &&
-                                reply.senderType === "member" &&
-                                !reply.superseded,
-                            ).length >= 2 && (
+                            (replyCountByQuestion.get(message.id) ?? 0) >=
+                              2 && (
                               <button
                                 type="button"
                                 aria-label="并排对比这条问题的多个回复"
@@ -11529,7 +11666,7 @@ return true;
                 className="panel-in mb-2 max-h-80 overflow-y-auto overscroll-contain rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-pop)]"
               >
                 {mentionCandidates.map((member, index) => {
-                  const status = statusOf(member);
+                  const status = statusOf(member, HUB_CONNECTED);
                   const highlighted = index === mentionIndex;
                   return (
                     <button
@@ -12742,7 +12879,7 @@ return true;
           </p>
           {state.data?.hub.configured && (
             <a
-              href={state.data.hub.baseUrl}
+              href={safeExternalUrl(state.data.hub.baseUrl)}
               target="_blank"
               rel="noreferrer"
               aria-label="打开 Hub 网站看 VM"
@@ -13157,5 +13294,6 @@ return true;
         </SheetShell>
       )}
     </div>
+    </HubConnectedContext.Provider>
   );
 }
