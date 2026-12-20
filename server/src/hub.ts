@@ -635,6 +635,70 @@ export async function uploadHubMedia(
   return data.file_id;
 }
 
+
+// 诊断用：上传一张 1px 测试图，报告 Hub 上传响应的字段形态
+// （有没有公开/签名 url 字段），不回传 token。成员文件交付
+// 可靠性判断靠它：只有 file_id 且下载要登录 = 成员下不了。
+export async function probeHubMediaUpload(
+  ctx: Ctx,
+): Promise<{ fileId: string; responseKeys: string[]; urlShape: string }> {
+  const config = await loadHubConfig(ctx);
+  if (!hubConfigured(config) || !config) {
+    throw new HubError("还没有完成 Hub 直连设置");
+  }
+  const baseUrl = config.baseUrl.replace(/\/+$/, "");
+  const png1px =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  const attempt = async (token: string) =>
+    ctx.executePrivileged(privileged.hubUpload, {
+      url: `${baseUrl}/api/media/upload`,
+      token,
+      filename: "roundtable-probe-1px.png",
+      mimeType: "image/png",
+      dataBase64: png1px,
+      allowedHost: new URL(baseUrl).hostname,
+    });
+  let token = await validToken(ctx, config);
+  let result = await attempt(token);
+  if (result.status === 401) {
+    token = await login(ctx, { ...config, jwt: null });
+    result = await attempt(token);
+  }
+  let parsed: unknown = null;
+  try {
+    parsed = result.bodyText ? JSON.parse(result.bodyText) : null;
+  } catch {
+    parsed = null;
+  }
+  const data = unwrap(result.status, parsed, "向 Hub 上传测试图片") as Record<
+    string,
+    unknown
+  >;
+  const urlValue =
+    typeof data.url === "string"
+      ? data.url
+      : typeof data.download_url === "string"
+        ? data.download_url
+        : "";
+  return {
+    fileId: typeof data.file_id === "string" ? data.file_id : "",
+    responseKeys: Object.keys(data),
+    urlShape: urlValue
+      ? urlValue.startsWith("http")
+        ? `absolute url, host=${safeHost(urlValue)}, hasQuery=${urlValue.includes("?")}`
+        : `relative: ${urlValue.slice(0, 60)}`
+      : "no url field",
+  };
+}
+
+function safeHost(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "?";
+  }
+}
+
 export async function touchHubSync(ctx: Ctx): Promise<void> {
   await saveConfig(ctx, { lastSyncAt: new Date() });
 }

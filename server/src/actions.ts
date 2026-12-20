@@ -47,6 +47,7 @@ disconnectHub,
 encryptSecret,
 ensureGeneralChannelId,
 fetchHubMedia,
+probeHubMediaUpload,
 hubCall,
 hubConfigured,
 HOST_KEY_MARKER,
@@ -108,6 +109,15 @@ function backgroundError<T>(label: string, fallback: T) {
 
 type MemberRow = typeof schema.members.$inferSelect;
 type MessageRow = typeof schema.messages.$inferSelect;
+// 多引用：一条用户消息可引用多条/多段（整条或划选），上限 8 条，
+// 输入框逐个删、消息上逐个挂、上下文带全部原文+图片、预览可见。
+type QuoteRef = { messageId: number; senderName: string; excerpt: string };
+const MAX_QUOTES = 8;
+const quoteRefSchema = z.object({
+  messageId: z.number().int().positive(),
+  senderName: z.string().trim().max(60).default(""),
+  excerpt: z.string().trim().max(1000).default(""),
+});
 type SkillRow = typeof schema.skills.$inferSelect;
 type SessionRow = typeof schema.sessions.$inferSelect;
 type ApprovalRow = typeof schema.approvals.$inferSelect;
@@ -291,6 +301,18 @@ const assembledContextSchema = z.object({
     })
     .nullable()
     .default(null),
+  // 多引用全部条目（quote 为第一条的镜像，旧快照只有 quote 时
+  // 此处为空，预览回退显示 quote）。
+  quotes: z
+    .array(
+      z.object({
+        messageId: z.number(),
+        senderName: z.string(),
+        excerpt: z.string(),
+        fullText: z.string().default(""),
+      }),
+    )
+    .default([]),
   // 这份组装走哪条路：api = 外部模型 API（直连或总管中转）；
   // hub = 经 Hub 派发给 Muse 座位，assembledText 就是实际发进
   // Hub 频道的全文。trimNote 标明 Hub 长度上限裁剪了什么（没裁
@@ -420,6 +442,16 @@ const messageSchema = z.object({
   quoteMessageId: z.number().nullable(),
   quoteSenderName: z.string(),
   quoteExcerpt: z.string(),
+  // 多引用全部条目（上面三列为第一条镜像）；历史消息由单引用列合成。
+  quotes: z
+    .array(
+      z.object({
+        messageId: z.number(),
+        senderName: z.string(),
+        excerpt: z.string(),
+      }),
+    )
+    .default([]),
   contextScope: contextScopeSchema,
   contextEstimatedTokens: z.number().nullable(),
   hasContextPreview: z.boolean(),
@@ -458,6 +490,10 @@ const messageSchema = z.object({
   usageOutputTokens: z.number().nullable(),
   usageTotalTokens: z.number().nullable(),
   durationMs: z.number().nullable(),
+  // 回复耗时拆分（派发等待 vs 模型生成）：直连=派发记录→开始
+  // 调用 / 调用耗时；Hub=消息落库→发进 Hub / 发进→回复落地。
+  dispatchWaitMs: z.number().nullable(),
+  generationMs: z.number().nullable(),
   route: z.string(),
   reasoningText: z.string(),
   roundKind: z.string(),
@@ -1774,6 +1810,84 @@ function parseToolTrace(raw: string): ToolStep[] {
   }
 }
 
+// 多引用解析：优先 quotes_json（新），空/坏时回退单引用列合成
+// 一条（历史消息）。同消息同摘录去重，上限 MAX_QUOTES。
+function parseQuotesJson(raw: string | null | undefined): QuoteRef[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: QuoteRef[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== "object") continue;
+      const item = entry as Partial<QuoteRef>;
+      if (typeof item.messageId !== "number" || item.messageId <= 0) continue;
+      const quote: QuoteRef = {
+        messageId: item.messageId,
+        senderName: String(item.senderName ?? "").slice(0, 60),
+        excerpt: String(item.excerpt ?? "").slice(0, 1000),
+      };
+      const key = `${quote.messageId}:${quote.excerpt}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(quote);
+      if (out.length >= MAX_QUOTES) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+function quotesOfRow(row: {
+  quotesJson?: string | null;
+  quoteMessageId?: number | null;
+  quoteSenderName?: string | null;
+  quoteExcerpt?: string | null;
+}): QuoteRef[] {
+  const parsed = parseQuotesJson(row.quotesJson);
+  if (parsed.length > 0) return parsed;
+  if (row.quoteMessageId != null && (row.quoteExcerpt ?? "").trim()) {
+    return [
+      {
+        messageId: row.quoteMessageId,
+        senderName: row.quoteSenderName ?? "",
+        excerpt: row.quoteExcerpt ?? "",
+      },
+    ];
+  }
+  return [];
+}
+// 历史行渲染：这条消息当时引用的全部条目逐行标明出处。
+function quoteLinesOfRow(row: {
+  quotesJson?: string | null;
+  quoteMessageId?: number | null;
+  quoteSenderName?: string | null;
+  quoteExcerpt?: string | null;
+}): string {
+  return quotesOfRow(row)
+    .filter((quote) => quote.excerpt && quote.senderName)
+    .map((quote) => `（引用 ${quote.senderName} 的消息：「${quote.excerpt}」）\n`)
+    .join("");
+}
+// 当前问题引用块：每条引用整条原文带上（划选时标明划选部分），
+// 多条依次编号呈现，成员能分清用户在问哪几条。
+function quoteBlocksText(
+  quotes: (QuoteRef & { fullText: string })[],
+): string {
+  return quotes
+    .map((quote, index) => {
+      const label =
+        quotes.length > 1 ? `引用 ${index + 1}/${quotes.length} · ` : "";
+      return quote.fullText &&
+        quote.fullText !== quote.excerpt &&
+        !quote.fullText.startsWith(quote.excerpt)
+        ? `「${label}引用 ${quote.senderName} 的消息 #${quote.messageId}（用户划选了其中一段，下面是被引用消息全文）」\n划选部分：「${quote.excerpt}」\n全文：\n${quote.fullText}\n\n`
+        : `「${label}引用 ${quote.senderName} 的消息 #${quote.messageId}（用户引用这条在问，下面是全文）」\n${quote.fullText || quote.excerpt}\n\n`;
+    })
+    .join("");
+}
+
 function toMessage(row: MessageRow): z.infer<typeof messageSchema> {
   return {
     id: row.id,
@@ -1789,6 +1903,7 @@ function toMessage(row: MessageRow): z.infer<typeof messageSchema> {
     quoteMessageId: row.quoteMessageId,
     quoteSenderName: row.quoteSenderName,
     quoteExcerpt: row.quoteExcerpt,
+    quotes: quotesOfRow(row),
     contextScope: row.contextScope,
     contextEstimatedTokens: row.contextEstimatedTokens,
     hasContextPreview: row.contextSnapshot.length > 0,
@@ -1801,6 +1916,8 @@ function toMessage(row: MessageRow): z.infer<typeof messageSchema> {
     usageOutputTokens: row.usageOutputTokens,
     usageTotalTokens: row.usageTotalTokens,
     durationMs: row.durationMs,
+    dispatchWaitMs: null,
+    generationMs: null,
     route: row.route,
     reasoningText: row.reasoningText,
     roundKind: row.roundKind,
@@ -1854,6 +1971,7 @@ type ContextRow = {
   quoteMessageId?: number | null;
   quoteSenderName?: string;
   quoteExcerpt?: string;
+  quotesJson?: string;
   roundKind?: string;
 };
 
@@ -2156,6 +2274,7 @@ function defaultIdentityDoc(
     "- 群聊里所有成员在同一个会话开会：你的发言会原样发进圆桌，Wang 和其他成员都能看到，下一位会直接拿你的发言接着做；你看到的带署名对话原文就是大家共享的同一份材料。",
     "- 不要说「你可以把这段发给另一个模型看」——他们就在桌上、已经能看到；需要谁接着做，就点名说清要交接什么。引用或评价他人观点时点名（如「Gemini 刚才的方案…」），不要含糊说「有人认为」。",
     "- 单聊会话里其他成员不在场：需要其他成员参与时说明建议叫谁、为什么，由 Wang 决定，不要假装已转交。",
+    "- 图片文件规矩：看得见图不等于你工作区里有原图文件。派发材料里带「图片文件交付」下载链接时，先把原图下载到 workspace/your_files/ 并校验大小与 sha256，一致后以该文件为唯一参考；任务需要以图为参考生成（生图/视频/改图）时，必须先确认原图文件已落工作区，文件没到或校验不一致就明确报告卡点，禁止按画面描述复刻冒充原图；Hub 媒体链接下载返回 401 时等总管在圆桌发的原图文件链接，收到后下载校验再开工。",
     "",
     "## 输出规范",
     `- ${OUTPUT_NORMS.replace(/^输出规范：/, "")}`,
@@ -2556,11 +2675,8 @@ targetMemberName: string;
 currentContent: string;
 currentSenderName: string;
 currentAttachments?: AttachmentInfo[];
-currentQuote?: {
-messageId: number;
-senderName: string;
-excerpt: string;
-} | null;
+currentQuote?: QuoteRef | null;
+currentQuotes?: QuoteRef[] | null;
 // 目标成员的视觉支持，决定图片附件占位文案是否诚实。
 vision?: VisionSupport;
 // 全局圆桌背景（跨会话，调用方从 global_context 读入）。
@@ -2642,11 +2758,7 @@ Math.max(8000, session.contextWarnTokens),
 )
 : null;
 const rowText = (row: ContextRow): string => {
-const quoteLine =
-row.quoteExcerpt && row.quoteSenderName
-? `（引用 ${row.quoteSenderName} 的消息：「${row.quoteExcerpt}」）\n`
-: "";
-const base = `${row.senderName}：${quoteLine}${row.content}`;
+const base = `${row.senderName}：${quoteLinesOfRow(row)}${row.content}`;
 const blocks = (row.attachments?? []).map((attachment) =>
 attachmentBlock(attachment, options.vision?? "unknown"),
 );
@@ -2767,33 +2879,43 @@ parts.push(
 );
 }
 const currentAttachments = options.currentAttachments?? [];
-const currentQuoteInput = options.currentQuote?? null;
-// Codex 式引用：被引用消息在历史里就整条带上全文（摘录只是
-// 划选/开头，模型要看的是原文；超 6000 字截取并标注）。引用
-// 的图片附件一并进附件集合，视觉座位能看到原图。
-const quotedRow = currentQuoteInput
-? history.find((row) => row.id === currentQuoteInput.messageId)
-: undefined;
-const quoteFullRaw = quotedRow ? rowText(quotedRow) : "";
-const quoteFullText =
-quoteFullRaw.length > 6000
-? `${quoteFullRaw.slice(0, 6000)}…（被引用消息较长，截取前 6000 字）`
-: quoteFullRaw;
-const currentQuote = currentQuoteInput
-? { ...currentQuoteInput, fullText: quoteFullText }
-: null;
+const currentQuoteInputs = (
+options.currentQuotes && options.currentQuotes.length > 0
+? options.currentQuotes
+: options.currentQuote
+? [options.currentQuote]
+: []
+).slice(0, MAX_QUOTES);
+// Codex 式多引用：每条被引用消息在历史里就整条带上全文（摘录
+// 只是划选/开头）；单条上限 6000 字，多条时总预算约 16000 字
+// 均分（至少 1500/条），截取如实标注。全部引用的图片附件一并
+// 进附件集合，视觉座位能看到每张原图。
+const perQuoteCap =
+currentQuoteInputs.length <= 1
+? 6000
+: Math.max(1500, Math.min(6000, Math.floor(16000 / currentQuoteInputs.length)));
+const quotedRows = currentQuoteInputs.flatMap((input) => {
+const row = history.find((entry) => entry.id === input.messageId);
+return row ? [row] : [];
+});
+const currentQuotes = currentQuoteInputs.map((input) => {
+const quotedRow = history.find((row) => row.id === input.messageId);
+const raw = quotedRow ? rowText(quotedRow) : "";
+return {
+...input,
+fullText:
+raw.length > perQuoteCap
+? `${raw.slice(0, perQuoteCap)}…（被引用消息较长，截取前 ${perQuoteCap} 字）`
+: raw,
+};
+});
+const currentQuote = currentQuotes[0] ?? null;
 let currentText = "";
 if (options.currentContent || currentAttachments.length > 0 || currentQuote) {
 const blocks = currentAttachments.map((attachment) =>
 attachmentBlock(attachment, options.vision?? "unknown"),
 );
-const quoteBlock = currentQuote
-? quoteFullText &&
-quoteFullText !== currentQuote.excerpt &&
-!quoteFullText.startsWith(currentQuote.excerpt)
-? `「引用 ${currentQuote.senderName} 的消息 #${currentQuote.messageId}（用户划选了其中一段，下面是被引用消息全文）」\n划选部分：「${currentQuote.excerpt}」\n全文：\n${quoteFullText}\n\n`
-: `「引用 ${currentQuote.senderName} 的消息 #${currentQuote.messageId}（用户引用这条在问，下面是全文）」\n${quoteFullText || currentQuote.excerpt}\n\n`
-: "";
+const quoteBlock = quoteBlocksText(currentQuotes);
 currentText = `${quoteBlock}${options.currentSenderName}：${options.currentContent}${
 blocks.length > 0? `\n${blocks.join("\n")}`: ""
 }`;
@@ -2804,7 +2926,7 @@ const allAttachments = [
 [
 ...rows.flatMap((row) => row.attachments?? []),
 ...recallRows.flatMap((row) => row.attachments ?? []),
-...(quotedRow?.attachments ?? []),
+...quotedRows.flatMap((row) => row.attachments ?? []),
 ...currentAttachments,
 ].map((attachment) => [attachment.id, attachment]),
 ).values(),
@@ -2843,6 +2965,7 @@ estimatedTokens,
 assembledText,
 attachments: allAttachments,
 quote: currentQuote,
+quotes: currentQuotes,
 route: "api" as const,
 trimNote: "",
 globalContext,
@@ -3209,7 +3332,13 @@ function extractImagePromptPlan(
   userContent: string,
   quoteExcerpt = "",
   quoteMessageId: number | null = null,
+  // 多引用：全部被引用消息都作高优先候选（不只第一条）。
+  quotes: QuoteRef[] = [],
 ): ImagePromptPlan {
+  const quotedIds = new Set<number>([
+    ...(quoteMessageId !== null ? [quoteMessageId] : []),
+    ...quotes.map((quote) => quote.messageId),
+  ]);
   const cleanedUser = stripSeatMentions(userContent);
   // 引用式指令：「根据建议，帮我再生成一版」+ 引用了成员消息
   // （2026-12-20 实证：旧规则不认「建议」、引用只传截断开头，
@@ -3226,7 +3355,7 @@ function extractImagePromptPlan(
     /(上面|刚才|之前|那份|这个|这份).{0,12}(提示词|方案|内容|建议|要求)/.test(cleanedUser) ||
     /提示词/.test(cleanedUser) ||
     /你们.{0,8}(可以|能).{0,12}生成/.test(cleanedUser) ||
-    ((quoteMessageId !== null || quoteExcerpt.trim().length > 0) &&
+    ((quotedIds.size > 0 || quoteExcerpt.trim().length > 0) &&
       !ownExplicitPrompt);
   const wantsGpt = /gpt|openai/i.test(cleanedUser);
   const wantsGemini = /gemini/i.test(cleanedUser);
@@ -3235,20 +3364,32 @@ function extractImagePromptPlan(
   let sourceLabel = "用户当前消息原文";
   if (referenceStyle) {
     const candidates: PromptCandidate[] = [];
-    // 用户划选引用的摘录本身可能就是一段提示词，作高优先候选。
-    if (quoteExcerpt.trim().length >= 60) {
+    // 用户划选引用的摘录本身可能就是一段提示词，作高优先候选；
+    // 多引用时每条摘录都算。
+    const excerptCandidates =
+      quotes.length > 0
+        ? quotes
+        : quoteExcerpt.trim()
+          ? [{ messageId: quoteMessageId ?? 0, senderName: "引用", excerpt: quoteExcerpt }]
+          : [];
+    for (const quote of excerptCandidates) {
+      if (quote.excerpt.trim().length < 60) continue;
       for (const candidate of promptCandidatesFromMessage({
-        id: quoteMessageId ?? 0,
+        id: quote.messageId,
         senderName: "引用",
-        content: quoteExcerpt,
+        content: quote.excerpt,
       })) {
         candidates.push({ ...candidate, score: candidate.score + 200 });
       }
     }
-    let quoteSeen = quoteMessageId === null;
+    const unseenQuoted = new Set(quotedIds);
+    let quoteSeen = unseenQuoted.size === 0;
     for (const row of [...history].reverse()) {
-      const isQuoted = quoteMessageId !== null && row.id === quoteMessageId;
-      if (isQuoted) quoteSeen = true;
+      const isQuoted = quotedIds.has(row.id);
+      if (isQuoted) {
+        unseenQuoted.delete(row.id);
+        quoteSeen = unseenQuoted.size === 0;
+      }
       if (row.senderType !== "member" && !isQuoted) continue;
       for (const candidate of promptCandidatesFromMessage(row)) {
         let score = candidate.score;
@@ -3309,18 +3450,14 @@ function extractImagePromptPlan(
           .replace(/full body/gi, "half body");
         prompt = `${prompt.trim()}\n构图：半身定妆，腰部以上入镜。`;
       }
-      if (
-        quoteMessageId !== null &&
-        best.messageId === quoteMessageId &&
-        cleanedUser
-      ) {
+      if (quotedIds.has(best.messageId) && cleanedUser) {
         // 引用要求里可能混着视频/动态测试等非生图步骤：本次只
         // 做图片部分，用户短指令原样附上定范围。
         prompt = `${prompt.trim()}\n用户本次指令：${cleanedUser}。只生成一张图片；引用要求中涉及视频或动态测试的步骤本次不执行，只做其中图片生成部分，参考图见随附图片。`;
       }
       source = "extracted";
       sourceLabel =
-        quoteMessageId !== null && best.messageId === quoteMessageId
+        quotedIds.has(best.messageId)
           ? `提炼自引用的 ${best.senderName} 消息 #${best.messageId} 的要求${best.label ? `（${best.label.replace(/[*#]/g, "").slice(0, 40)}）` : ""}`
           : `提炼自 ${best.senderName} 的提示词（消息 #${best.messageId}${best.label ? `，${best.label.replace(/[*#]/g, "").slice(0, 40)}` : ""}）`;
     }
@@ -3366,12 +3503,14 @@ function imageSeatAssembly(
   userContent: string,
   quoteExcerpt = "",
   quoteMessageId: number | null = null,
+  quotes: QuoteRef[] = [],
 ): Assembly {
   const plan = extractImagePromptPlan(
     history,
     userContent,
     quoteExcerpt,
     quoteMessageId,
+    quotes,
   );
   return {
     ...base,
@@ -3437,7 +3576,7 @@ if (attachment.kind === "text" && attachment.textContent.length > 1500) {
 return `「附件文本：${attachment.filename}（正文较长，附前 1500 字）」\n${attachment.textContent.slice(0, 1500)}…`;
 }
 if (attachment.kind === "image") {
-return `「图片附件：${attachment.filename}（图片本体随这条 Hub 消息的附件一同发送，请直接看附件图回答；若你那边没看到附件图片，请明确说明没收到，不要假装看过）」`;
+return `「图片附件：${attachment.filename}（Hub 附件解析不了图片、你看不到这张图，工作区里也没有原图文件；原图文件由总管另行把下载链接+sha256 发到圆桌会话，下载落 workspace/your_files/ 校验一致后以该文件为参考。链接没到之前不要假装看过、不要按描述复刻冒充原图）」`;
 }
 return attachmentBlock(attachment, "yes");
 }
@@ -3450,11 +3589,8 @@ targetMember: MemberRow;
 currentContent: string;
 currentSenderName: string;
 currentAttachments?: AttachmentInfo[];
-currentQuote?: {
-messageId: number;
-senderName: string;
-excerpt: string;
-} | null;
+currentQuote?: QuoteRef | null;
+currentQuotes?: QuoteRef[] | null;
 // @handle routing line; the real Hub handle replaces the account
 // name placeholder at dispatch time.
 mentionText: string;
@@ -3530,6 +3666,7 @@ currentContent: options.currentContent,
 currentSenderName: options.currentSenderName,
 currentAttachments: options.currentAttachments,
 currentQuote: options.currentQuote,
+currentQuotes: options.currentQuotes,
 vision: "yes",
 globalContext: options.globalContext,
 windowTokens: contextWindowOf(options.targetMember),
@@ -3579,24 +3716,18 @@ const budget = questionOnly
 ? HUB_SLIM_CHAR_BUDGET
 : HUB_MESSAGE_CHAR_BUDGET;
 const header = questionOnly
-? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 仅当前问题」\n你近期带上下文派发时生成失败过，这次只带用户当前问题原文。结合你会话里已有的记忆回答；关键信息确实缺失时明确说缺什么，不要编造。图片附件本体随这条消息的附件发送，请直接看图。`
+? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 仅当前问题」\n你近期带上下文派发时生成失败过，这次只带用户当前问题原文。结合你会话里已有的记忆回答；关键信息确实缺失时明确说缺什么，不要编造。图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载校验后再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
 : incremental && plan
-? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 增量」\n你已经收到过本会话截至消息 #${plan.sinceMessageId} 的内容，你的会话里有之前的上下文。这次只发那之后新增的消息 + 用户当前问题原文（在最后），不再重复发送背景/摘要/旧对话。结合你已有的上下文连贯回答；关键信息确实缺失时明确说缺什么，不要编造。图片附件本体随这条消息的附件发送，请直接看图。`
+? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 增量」\n你已经收到过本会话截至消息 #${plan.sinceMessageId} 的内容，你的会话里有之前的上下文。这次只发那之后新增的消息 + 用户当前问题原文（在最后），不再重复发送背景/摘要/旧对话。结合你已有的上下文连贯回答；关键信息确实缺失时明确说缺什么，不要编造。图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载校验后再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
 : background && plan
-? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 精简背景」\n${plan.reasonText}下面是本会话的精简背景（圆桌/置顶背景节选 + 早期摘要节选 + 最近对话节选）+ 用户当前问题原文（在最后）。以本条背景为当前会话的上下文，不要把其他会话的内容混进来；节选可能省略细节，关键信息确实缺失时明确说缺什么，不要编造。图片附件本体随这条消息的附件发送，请直接看图。`
+? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 精简背景」\n${plan.reasonText}下面是本会话的精简背景（圆桌/置顶背景节选 + 早期摘要节选 + 最近对话节选）+ 用户当前问题原文（在最后）。以本条背景为当前会话的上下文，不要把其他会话的内容混进来；节选可能省略细节，关键信息确实缺失时明确说缺什么，不要编造。图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载校验后再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
 : slim
-? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 精简上下文」\n你近期在 Hub 生成失败过，这次只带精简材料：背景/摘要节选 + 最近对话节选 + 用户当前问题原文（在最后）。节选可能省略了细节；结合你会话里已有的记忆回答，关键信息确实缺失时明确说缺什么，不要编造。图片附件本体随这条消息的附件发送，请直接看图。`
-: `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」」\n下面是按上下文管理组装的完整材料（圆桌背景 + 置顶背景 + 早期摘要（如有）+ 回读原文/旧消息索引（如有）+ 最近对话原文 + 引用 + 附件说明），用户当前问题原文在最后。请结合原文里的指代、提示词和链接回答，不要说没收到原文。文本附件正文已附在上下文里；图片附件的本体随这条 Hub 消息的附件一同发送，请直接看图；PDF 等未提取正文的文件看不到时请说明，不要假装已经看过。`;
+? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 精简上下文」\n你近期在 Hub 生成失败过，这次只带精简材料：背景/摘要节选 + 最近对话节选 + 用户当前问题原文（在最后）。节选可能省略了细节；结合你会话里已有的记忆回答，关键信息确实缺失时明确说缺什么，不要编造。图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载校验后再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
+: `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」」\n下面是按上下文管理组装的完整材料（圆桌背景 + 置顶背景 + 早期摘要（如有）+ 回读原文/旧消息索引（如有）+ 最近对话原文 + 引用 + 附件说明），用户当前问题原文在最后。请结合原文里的指代、提示词和链接回答，不要说没收到原文。文本附件正文已附在上下文里；图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载落工作区校验后再以原图为参考，没拿到文件前不要假装看过或按描述复刻；PDF 等未提取正文的文件看不到时请说明，不要假装已经看过。`;
 const questionBlock = (() => {
-const quote = options.currentQuote?? null;
-const quoteFull = base.quote?.fullText ?? "";
-const quoteBlock = quote
-? quoteFull &&
-quoteFull !== quote.excerpt &&
-!quoteFull.startsWith(quote.excerpt)
-? `「引用 ${quote.senderName} 的消息 #${quote.messageId}（用户划选了其中一段，下面是被引用消息全文）」\n划选部分：「${quote.excerpt}」\n全文：\n${quoteFull}\n\n`
-: `「引用 ${quote.senderName} 的消息 #${quote.messageId}（用户引用这条在问，下面是全文）」\n${quoteFull || quote.excerpt}\n\n`
-: "";
+const quoteBlock = quoteBlocksText(
+base.quotes.length > 0 ? base.quotes : base.quote ? [base.quote] : [],
+);
 const blocks = currentAttachments.map(hubAttachmentBlock);
 return `「用户当前问题（原文，未改写）」\n${quoteBlock}${options.currentSenderName}：${options.currentContent}${
 blocks.length > 0? `\n${blocks.join("\n")}`: ""
@@ -3604,12 +3735,8 @@ blocks.length > 0? `\n${blocks.join("\n")}`: ""
 })();
 
 const rowBlock = (row: ContextRow): string => {
-const quoteLine =
-row.quoteExcerpt && row.quoteSenderName
-? `（引用 ${row.quoteSenderName} 的消息：「${row.quoteExcerpt}」）\n`
-: "";
 const blocks = (row.attachments?? []).map(hubAttachmentBlock);
-return `${row.senderName}：${quoteLine}${row.content}${
+return `${row.senderName}：${quoteLinesOfRow(row)}${row.content}${
 blocks.length > 0? `\n${blocks.join("\n")}`: ""
 }`;
 };
@@ -3767,10 +3894,10 @@ const recallAttachmentRows = recall
 const planAttachments = [
   ...keptRows.flatMap((row) => row.attachments ?? []),
   ...recallAttachmentRows.flatMap((row) => row.attachments ?? []),
-  ...(base.quote
-    ? (history.find((row) => row.id === base.quote?.messageId)?.attachments ??
-      [])
-    : []),
+  ...(base.quotes.length > 0 ? base.quotes : base.quote ? [base.quote] : []).flatMap(
+    (quote) =>
+      history.find((row) => row.id === quote.messageId)?.attachments ?? [],
+  ),
   ...currentAttachments,
 ].filter(
   (attachment, index, all) =>
@@ -5602,6 +5729,18 @@ function hubAgentStatusLabel(status: string): string {
 // conversation last failed generation is routed via its DM channel
 // instead (see dmStickyMemberIds below) — the reply still lands in
 // the originating session either way.
+// 图片字节 sha256（文件交付校验：成员下载落工作区后核对，
+// 不一致就不是原图，必须报告卡点而不是按描述复刻）。
+async function sha256HexOfBase64(dataBase64: string): Promise<string> {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 async function dispatchToHub(
   ctx: Ctx,
   args: {
@@ -5618,10 +5757,25 @@ async function dispatchToHub(
     // 说明同一次尝试已被并发推进派发过，直接跳过不重复发 Hub。
     chainStepId?: number;
     chainAttempt?: number;
+    // 发送同步段预先落的认领行（memberId -> hubDispatches.id）：
+    // sendMessage 落库+建派发记录就返回、派发后台跑，预认领行
+    // 让重新发送/停止/结算在派发完成前就有据、防重复派发。
+    preclaimIds?: Map<number, number>;
   },
 ): Promise<{
   dispatched: MemberRow[];
   missing: MemberRow[];
+  // 派发前已被用户停止等待的座位：不发、不算失败、不另发说明。
+  stopped: MemberRow[];
+  // 图片文件交付结果：delivered=已上传 Hub 媒体并随派发文本下发
+  // 下载链接+sha256 的张数；failed=取图/上传失败没交付的张数。
+  imageDelivery: { delivered: number; failed: number };
+  imageFiles: {
+    attachmentId: number;
+    filename: string;
+    sizeBytes: number;
+    sha256: string;
+  }[];
   // 逐座位派发失败（POST 失败/结果未知）：其他座位照常派发，
   // 调用方据此如实说明谁没发出去，不把已派发的也误报失败、
   // 不把失败座位再塞进总管中转重复派活。
@@ -5640,6 +5794,24 @@ async function dispatchToHub(
   // 结算/状态文案/对账都有据，不让它在等待集合里无声卡死，
   // 重新发送时 outstanding 仍包含它可补发。
   for (const seat of missing) {
+    const preclaimId = args.preclaimIds?.get(seat.id);
+    if (preclaimId) {
+      await db
+        .update(schema.hubDispatches)
+        .set({
+          status: "failed",
+          error: "Hub 里没找到对应成员",
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.hubDispatches.id, preclaimId),
+            eq(schema.hubDispatches.status, "processing"),
+          ),
+        )
+        .catch(() => undefined);
+      continue;
+    }
     await db
       .insert(schema.hubDispatches)
       .values({
@@ -5656,7 +5828,7 @@ async function dispatchToHub(
       })
       .catch(() => undefined);
   }
-  if (matched.length === 0) return { dispatched: [], missing, failed: [] };
+  if (matched.length === 0) return { dispatched: [], missing, stopped: [], failed: [], imageDelivery: { delivered: 0, failed: 0 }, imageFiles: [] };
 
   // 图片本体随 Hub 消息附件发送：把组装上下文里的图片（最近 4 张）
   // 上传到 Hub 媒体库，派发消息带 attachment_ids，执行号直接看图，
@@ -5673,20 +5845,42 @@ async function dispatchToHub(
     .sort((a, b) => a.id - b.id)
     .slice(-4);
   const hubFileIdByAttachmentId = new Map<number, string>();
-  for (const attachment of recentImages) {
-    try {
-      const image = await fetchAttachmentImage(ctx, attachment);
-      if (!image) continue;
-      const fileId = await uploadHubMedia(ctx, {
-        filename: attachment.filename,
-        mimeType: image.mimeType,
-        dataBase64: image.dataBase64,
-      });
-      hubFileIdByAttachmentId.set(attachment.id, fileId);
-    } catch {
-      // 单张上传失败不挡派发；文本里标注没送达。
-    }
-  }
+  // 文件交付信息：视觉可见 ≠ 文件可达。图片除随消息附件给成员
+  // 看之外，还把 Hub 媒体下载链接+大小+sha256 写进派发文本，
+  // 成员先下载落 workspace/your_files/ 并校验后才能以原图为
+  // 参考开工（2026-12-20 实证：只给看图，执行号工作区里没有
+  // 原图文件，只能按描述复刻，等于换脸）。
+  const hubConfigForFiles = await loadHubConfig(ctx);
+  const hubBaseUrl = (hubConfigForFiles?.baseUrl ?? "").replace(/\/+$/, "");
+  const fileDeliveryByAttachmentId = new Map<
+    number,
+    { filename: string; sizeBytes: number; sha256: string; url: string }
+  >();
+  await Promise.all(
+    recentImages.map(async (attachment) => {
+      try {
+        const image = await fetchAttachmentImage(ctx, attachment);
+        if (!image) return;
+        const [fileId, sha256] = await Promise.all([
+          uploadHubMedia(ctx, {
+            filename: attachment.filename,
+            mimeType: image.mimeType,
+            dataBase64: image.dataBase64,
+          }),
+          sha256HexOfBase64(image.dataBase64),
+        ]);
+        hubFileIdByAttachmentId.set(attachment.id, fileId);
+        fileDeliveryByAttachmentId.set(attachment.id, {
+          filename: attachment.filename,
+          sizeBytes: attachment.sizeBytes,
+          sha256,
+          url: `${hubBaseUrl}/api/media/${fileId}`,
+        });
+      } catch {
+        // 单张上传失败不挡派发；文本与会话提示里如实标注没交付。
+      }
+    }),
+  );
   const omittedImages =
     imageAttachmentsById.size - hubFileIdByAttachmentId.size;
 
@@ -5750,7 +5944,10 @@ async function dispatchToHub(
   }
   const dispatched: MemberRow[] = [];
   const failed: { member: MemberRow; error: string }[] = [];
-  for (const { member, agent } of matched) {
+  const stopped: MemberRow[] = [];
+  // 多位 Muse 座位并行派发：一位 Hub POST 慢不拖住其他座位
+  // （混派时外部座位更不能被 Hub 串行拖住，见 performSend 后台化）。
+  await Promise.all(matched.map(async ({ member, agent }) => {
     let channelId: number;
     try {
       if (sessionChannelId !== null) {
@@ -5776,7 +5973,7 @@ async function dispatchToHub(
         member,
         error: error instanceof Error ? error.message : "Hub 频道打不开",
       });
-      continue;
+      return;
     }
     const assembly = args.assemblies.get(member.id);
     const placeholder = `@${member.accountName ?? member.name}`;
@@ -5785,17 +5982,47 @@ async function dispatchToHub(
       .map((attachment) => hubFileIdByAttachmentId.get(attachment.id))
       .filter((fileId): fileId is string => Boolean(fileId))
       .slice(0, 6);
+    const deliveredFiles = (assembly?.attachments ?? [])
+      .map((attachment) => fileDeliveryByAttachmentId.get(attachment.id))
+      .filter((file): file is NonNullable<typeof file> => Boolean(file));
     const imageNote =
       imageAttachmentsById.size > 0
         ? attachmentIds.length > 0
-          ? `\n\n「图片附件说明」本条 Hub 消息附带 ${attachmentIds.length} 张图片本体（附件），请直接看图回答${omittedImages > 0 ? `；另有 ${omittedImages} 张图片没能随附（取图/上传失败或超过单次上限），那些图你看不到，不要假装看过` : ""}。`
-          : `\n\n「图片附件说明」上下文里有 ${imageAttachmentsById.size} 张图片，但没能随这条 Hub 消息附上本体，你看不到这些图；请明确说明看不到，不要假装看过，也不要根据文件名猜测画面。可以请总管转交图片或转述画面要点。`
+          ? `\n\n「图片文件交付」上下文里有 ${attachmentIds.length} 张图片，但 Hub 附件解析不了图片（频道里只显示「找不到图片」占位框），你看不到图、工作区里也没有原图文件——不要假装看过。${deliveredFiles.length > 0 ? `原图文件本体请先下载落盘再开工：${deliveredFiles.map((file) => `\n- ${file.filename}（${file.sizeBytes} 字节，sha256 ${file.sha256}）下载链接 ${file.url} —— 用 curl -L -o workspace/your_files/${file.filename} 下载，下载后校验文件大小与 sha256 与此处一致，一致才算拿到原图；任务需要以图为参考生成（生图/视频/改图）时必须以落盘的这个文件为唯一参考。下载失败或校验不一致就明确报告卡点（把报错原文发回圆桌），禁止按画面描述复刻冒充原图。注意 Hub 媒体下载需要登录、你那边 curl 可能返回 401——那不是你的错，总管会另行把原图文件下载链接发到圆桌会话并点名你，你收到链接后下载落盘、校验 sha256 一致再以原图为参考开工；链接没到之前不要用复刻图冒充。`).join("")}` : "这次没能生成原图文件信息：你看不到图、工作区里也没有原图文件；总管会另行把原图下载链接发到圆桌会话，链接没到请明确报告文件没到、不要按描述复刻冒充。"}${omittedImages > 0 ? `另有 ${omittedImages} 张图片没能随附（取图/上传失败或超过单次上限），那些图你看不到也拿不到文件，不要假装看过。` : ""}`
+          : `\n\n「图片文件交付」上下文里有 ${imageAttachmentsById.size} 张图片，你看不到这些图、工作区里也没有原图文件；总管会另行把原图下载链接+sha256 发到圆桌会话，链接没到请明确说明文件没到，不要假装看过，也不要根据文件名或描述复刻冒充原图。`
         : "";
     // 先落 claim 行再 POST：(userMessageId, memberId) 活跃唯一
     // 索引 + 链 attempt 唯一键保证并发派发只有一个能发进 Hub；
     // POST 成功但响应/落库失败时 claim 行留痕，不会无痕重派。
     let claimRowId: number;
-    try {
+    const preclaimId = args.preclaimIds?.get(member.id);
+    if (preclaimId) {
+      // 复用发送同步段的预认领行：先核实它仍在 processing
+      // （用户已停止等待则行已标 failed，此时绝不发进 Hub）。
+      const [preclaim] = await db
+        .select({
+          status: schema.hubDispatches.status,
+          hubMessageId: schema.hubDispatches.hubMessageId,
+        })
+        .from(schema.hubDispatches)
+        .where(eq(schema.hubDispatches.id, preclaimId))
+        .limit(1)
+        .catch(() => [undefined]);
+      if (!preclaim || preclaim.status !== "processing" || preclaim.hubMessageId !== 0) {
+        stopped.push(member);
+        return;
+      }
+      await db
+        .update(schema.hubDispatches)
+        .set({ hubAgentId: agent.id, hubChannelId: channelId, updatedAt: new Date() })
+        .where(
+          and(
+            eq(schema.hubDispatches.id, preclaimId),
+            eq(schema.hubDispatches.status, "processing"),
+          ),
+        );
+      claimRowId = preclaimId;
+    } else try {
       const [claim] = await db
         .insert(schema.hubDispatches)
         .values({
@@ -5839,7 +6066,7 @@ async function dispatchToHub(
               : "Hub 派发认领失败",
         });
       }
-      continue;
+      return;
     }
     let content =
       (assembly
@@ -5911,13 +6138,13 @@ async function dispatchToHub(
         member,
         error: error instanceof Error ? error.message : "向 Hub 发送失败",
       });
-      continue;
+      return;
     }
     // 先记 Hub 消息 id（哪怕用户在 POST 期间点了停止、行已
     // 被标失败，也要留绑定供入站预留/对账），再条件转 pending。
     await db
       .update(schema.hubDispatches)
-      .set({ hubMessageId: created.id, updatedAt: new Date() })
+      .set({ hubMessageId: created.id, sentAt: new Date(), updatedAt: new Date() })
       .where(eq(schema.hubDispatches.id, claimRowId))
       .catch(() => undefined);
     await db
@@ -5956,8 +6183,25 @@ async function dispatchToHub(
       });
     }
     dispatched.push(member);
-  }
-  return { dispatched, missing, failed };
+  }));
+  return {
+    dispatched,
+    missing,
+    stopped,
+    failed,
+    imageDelivery: {
+      delivered: fileDeliveryByAttachmentId.size,
+      failed: Math.max(0, imageAttachmentsById.size - fileDeliveryByAttachmentId.size),
+    },
+    imageFiles: [...fileDeliveryByAttachmentId.entries()].map(
+      ([attachmentId, file]) => ({
+        attachmentId,
+        filename: file.filename,
+        sizeBytes: file.sizeBytes,
+        sha256: file.sha256,
+      }),
+    ),
+  };
 }
 
 // Hub reply attachments: agent replies that generate images/files
@@ -9448,6 +9692,7 @@ async function planImageCall(
     userMessage.content,
     userMessage.quoteExcerpt ?? "",
     userMessage.quoteMessageId ?? null,
+    quotesOfRow(userMessage),
   );
 }
 
@@ -10388,14 +10633,7 @@ async function executeDirectDispatch(
             skillAuto: userMessage.skillId !== null ? false : true,
             matchText: userMessage.content,
           }),
-          currentQuote:
-            userMessage.quoteMessageId !== null && userMessage.quoteExcerpt
-              ? {
-                  messageId: userMessage.quoteMessageId,
-                  senderName: userMessage.quoteSenderName,
-                  excerpt: userMessage.quoteExcerpt,
-                }
-              : null,
+          currentQuotes: quotesOfRow(userMessage),
         });
       }
       const result = await directChatCall(
@@ -11338,14 +11576,7 @@ if (claudeOutstanding.length > 0 && hubConfigured(config) && session) {
         currentContent: message.content,
         currentSenderName: message.senderName,
         currentAttachments: messageAttachments,
-        currentQuote:
-          message.quoteMessageId !== null && message.quoteExcerpt
-            ? {
-                messageId: message.quoteMessageId,
-                senderName: message.quoteSenderName,
-                excerpt: message.quoteExcerpt,
-              }
-            : null,
+        currentQuotes: quotesOfRow(message),
         mentionText: `@${member.accountName ?? member.name}`,
       }),
     );
@@ -11461,6 +11692,8 @@ type SendArgs = {
   attachmentIds: number[];
   quoteMessageId: number | null;
   quoteExcerpt: string;
+  // 多引用（优先于上面单引用字段）：全部条目逐条校验落库。
+  quotes?: QuoteRef[];
   roundKind: "" | "review" | "synthesis" | "steer" | "template" | "chain" | "discussion";
   // 流水线内部发送的单步消息：不再按链解析（步骤内容里可能带
   // 上一步成果全文，不能误切）。
@@ -11569,41 +11802,63 @@ async function performSend(
       if (!args.content && attachmentRows.length === 0) {
         throw new Error("先写点什么再发送");
       }
-      // 引用回复：被引用消息必须在本会话里；摘录优先用用户选中的
-      // 文字，没传就取原消息正文开头（纯图片消息用文件名说明）。
-      let quote: {
-        messageId: number;
-        senderName: string;
-        excerpt: string;
-      } | null = null;
-      if (args.quoteMessageId !== null) {
-        const [quoted] = await db
+      // 多引用回复：每条被引用消息必须在本会话里；摘录优先用用户
+      // 选中的文字，没传就取原消息正文开头（纯图片消息用文件名
+      // 说明）。同消息同摘录去重，上限 MAX_QUOTES 条。
+      const quoteInputs: QuoteRef[] = (
+        args.quotes && args.quotes.length > 0
+          ? args.quotes
+          : args.quoteMessageId !== null
+            ? [
+                {
+                  messageId: args.quoteMessageId,
+                  senderName: "",
+                  excerpt: args.quoteExcerpt,
+                },
+              ]
+            : []
+      ).slice(0, MAX_QUOTES);
+      const quotes: QuoteRef[] = [];
+      if (quoteInputs.length > 0) {
+        const quotedRows = await db
           .select()
           .from(schema.messages)
-          .where(eq(schema.messages.id, args.quoteMessageId))
-          .limit(1);
-        if (!quoted || quoted.sessionId !== session.id) {
-          throw new Error("被引用的消息不在这个会话里，请取消引用再发");
+          .where(
+            inArray(
+              schema.messages.id,
+              [...new Set(quoteInputs.map((input) => input.messageId))],
+            ),
+          );
+        const quotedById = new Map(quotedRows.map((row) => [row.id, row]));
+        const seenQuotes = new Set<string>();
+        for (const input of quoteInputs) {
+          const quoted = quotedById.get(input.messageId);
+          if (!quoted || quoted.sessionId !== session.id) {
+            throw new Error("有被引用的消息不在这个会话里，请取消那条引用再发");
+          }
+          let excerpt = input.excerpt.trim();
+          if (!excerpt) excerpt = quoted.content.trim().slice(0, 300);
+          if (!excerpt) {
+            const quotedAttachments = (
+              await loadAttachmentsByMessage(ctx, [quoted.id], false)
+            ).get(quoted.id) ?? [];
+            excerpt =
+              quotedAttachments.length > 0
+                ? `[附件] ${quotedAttachments.map((a) => a.filename).join("、")}`
+                : "（空消息）";
+          }
+          const resolved: QuoteRef = {
+            messageId: quoted.id,
+            senderName: quoted.senderName,
+            excerpt: excerpt.slice(0, 1000),
+          };
+          const key = `${resolved.messageId}:${resolved.excerpt}`;
+          if (seenQuotes.has(key)) continue;
+          seenQuotes.add(key);
+          quotes.push(resolved);
         }
-        let excerpt = args.quoteExcerpt.trim();
-        if (!excerpt) {
-          excerpt = quoted.content.trim().slice(0, 300);
-        }
-        if (!excerpt) {
-          const quotedAttachments = (
-            await loadAttachmentsByMessage(ctx, [quoted.id], false)
-          ).get(quoted.id) ?? [];
-          excerpt =
-            quotedAttachments.length > 0
-              ? `[附件] ${quotedAttachments.map((a) => a.filename).join("、")}`
-              : "（空消息）";
-        }
-        quote = {
-          messageId: quoted.id,
-          senderName: quoted.senderName,
-          excerpt: excerpt.slice(0, 1000),
-        };
       }
+      const quote: QuoteRef | null = quotes[0] ?? null;
       const currentAttachments: AttachmentInfo[] = [];
       for (const row of attachmentRows) {
         currentAttachments.push(await toAttachment(ctx, row, true));
@@ -11732,6 +11987,7 @@ async function performSend(
           quoteMessageId: quote?.messageId ?? null,
           quoteSenderName: quote?.senderName ?? "",
           quoteExcerpt: quote?.excerpt ?? "",
+          quotesJson: quotes.length > 0 ? JSON.stringify(quotes) : "",
           roundKind: args.roundKind,
             // 工具开关快照：直连/中转/重试都按发送时这一份。
             toolsEnabled: session.toolsEnabled,
@@ -11842,6 +12098,7 @@ async function performSend(
                 currentSenderName: userSeat?.name ?? "Wang",
                 currentAttachments,
                 currentQuote: quote,
+                currentQuotes: quotes,
                 mentionText: `@${member.accountName ?? member.name}`,
                 globalContext,
               })
@@ -11853,6 +12110,7 @@ async function performSend(
                 currentSenderName: userSeat?.name ?? "Wang",
                 currentAttachments,
                 currentQuote: quote,
+                currentQuotes: quotes,
                 vision: visionSupportOf(member),
                 globalContext,
                 windowTokens: contextWindowOf(
@@ -11884,6 +12142,7 @@ async function performSend(
                 args.content,
                 quote?.excerpt ?? "",
                 quote?.messageId ?? null,
+                quotes,
               )
             : entry;
         });
@@ -11900,8 +12159,9 @@ async function performSend(
             ),
           })
           .where(eq(schema.messages.id, inserted.id));
-        // 上下文账本影子记录（只记录不生效，失败不影响发送）。
-        await recordContextLedgerShadow(ctx, {
+        // 上下文账本影子记录（只记录不生效）：后台执行不阻塞发送
+        // 返回，失败只记日志。
+        void recordContextLedgerShadow(ctx, {
           session,
           userMessageId: inserted.id,
           history: sessionHistory,
@@ -11909,7 +12169,7 @@ async function performSend(
           assemblies: contextAssemblies,
           modelOf: (member) =>
             targetModels[String(member.id)] ?? selectedModelOf(member),
-        });
+        }).catch(backgroundError("上下文账本影子记录", undefined));
       }
 
       // 超窗保护（叠加层，不改用户阈值）：校准后估算超过该成员
@@ -11948,122 +12208,17 @@ async function performSend(
         });
       }
 
-      // Muse seats go straight through the Hub when direct connection
-      // is configured — no manager relay. Without it, fall back to the
-      // manager queue with an honest note.
+      // 异步派发解耦（2026-12-20）：同步段只做落库+建派发记录
+      // 就快速返回；Hub 派发（实测混派时 8–15 秒）与总管通知、
+      // 结算放后台，与外部直连调用并行启动、互不等待——任一路
+      // 线慢/失败不阻塞其他座位开始生成。认领/幂等/lease 语义
+      // 不变：Hub 座位先落 processing 预认领行，重新发送撞活跃
+      // 唯一索引不会重复派发，停止等待标失败后后台绝不发进 Hub。
       const claudeTargets = queuedTargets.filter((member) =>
         isClaudeSeat(member),
       );
       const hubConfig = await loadHubConfig(ctx);
       const directReady = hubConfigured(hubConfig);
-      let dispatchedSeats: MemberRow[] = [];
-      // Hub 里找不到成员 / 逐座位发送失败：不进总管中转（发送
-      // 结果未知时中转会重复派活），移出结算集合并如实说明。
-      const hubUndeliveredIds = new Set<number>();
-      let dispatchError: string | null = null;
-      if (claudeTargets.length > 0 && directReady) {
-        try {
-          const result = await dispatchToHub(ctx, {
-            userMessageId: inserted.id,
-            session,
-            seats: claudeTargets,
-            assemblies: new Map(
-              contextAssemblies
-                .filter((entry) => entry.memberId !== null)
-                .map((entry) => [entry.memberId as number, entry]),
-            ),
-            chainStepId: args.chainStepId,
-            chainAttempt: args.chainAttempt,
-          });
-          dispatchedSeats = result.dispatched;
-          for (const seat of result.missing) hubUndeliveredIds.add(seat.id);
-          for (const entry of result.failed) {
-            hubUndeliveredIds.add(entry.member.id);
-          }
-          if (result.failed.length > 0) {
-            await db.insert(schema.messages).values({
-              sessionId: session.id,
-              senderType: "system",
-              memberId: null,
-              senderName: "系统",
-              content: `Hub 直发给 ${result.failed.map((entry) => seatLabel(entry.member)).join("、")} 没成功（${result.failed[0]?.error ?? "发送失败"}）。为避免重复派活没有改走总管中转；其他被叫成员不受影响，稍后点「重新发送」可只补这几位。`,
-              targetMemberIds: "[]",
-              hostStatus: null,
-              replyToId: inserted.id,
-            });
-          }
-          if (result.missing.length > 0) {
-            await db.insert(schema.messages).values({
-              sessionId: session.id,
-              senderType: "system",
-              memberId: null,
-              senderName: "系统",
-              content: `Hub 里没找到 ${result.missing.map(seatLabel).join("、")} 对应的成员，这条没能直发给他们；请确认 Hub 军团里有这个账号。`,
-              targetMemberIds: "[]",
-              hostStatus: null,
-              replyToId: inserted.id,
-            });
-          }
-        } catch (error) {
-          dispatchError = await noteHubError(ctx, error);
-        }
-      }
-      const relayTargets = claudeTargets.filter(
-        (member) => !dispatchedSeats.some((seat) => seat.id === member.id),
-      );
-      if (dispatchedSeats.length > 0) {
-        const slimDispatched = dispatchedSeats.filter((seat) =>
-          contextAssemblies.some(
-            (entry) =>
-              entry.memberId === seat.id &&
-              (entry.trimNote.includes("精简派发") ||
-                entry.trimNote.includes("仅问题派发")),
-          ),
-        );
-        for (const seat of slimDispatched) {
-          const entry = contextAssemblies.find(
-            (item) => item.memberId === seat.id,
-          );
-          await markHubLevel(
-            ctx,
-            seat.id,
-            entry?.trimNote.includes("仅问题派发") ? 2 : 1,
-          ).catch(() => undefined);
-        }
-        await db.insert(schema.messages).values({
-          sessionId: session.id,
-          senderType: "system",
-          memberId: null,
-          senderName: "系统",
-          content: `已直发 Hub 给 ${dispatchedSeats.map(seatLabel).join("、")}${slimDispatched.length > 0 ? `（${slimDispatched.map((seat) => seat.name).join("、")} 近期生成失败过，这次降级上下文派发）` : ""}，等他们回复后会以各自身份显示在这里。`,
-          targetMemberIds: "[]",
-          hostStatus: null,
-          replyToId: inserted.id,
-        });
-      }
-      if (dispatchError) {
-        await db.insert(schema.messages).values({
-          sessionId: session.id,
-          senderType: "system",
-          memberId: null,
-          senderName: "系统",
-          content: `Hub 直发失败：${dispatchError}。消息已保存在这里，修好连接后点「重新发送」。`,
-          targetMemberIds: "[]",
-          hostStatus: null,
-          replyToId: inserted.id,
-        });
-      } else if (!directReady && relayTargets.length > 0) {
-        await db.insert(schema.messages).values({
-          sessionId: session.id,
-          senderType: "system",
-          memberId: null,
-          senderName: "系统",
-          content: `还没完成 Hub 直连设置，这条先由总管经 Muse Hub 转发给 ${relayTargets.map(seatLabel).join("、")}；在指挥台输入 Hub 管理员密码后，@谁就能直达谁。`,
-          targetMemberIds: "[]",
-          hostStatus: null,
-          replyToId: inserted.id,
-        });
-      }
       const externalTargets = queuedTargets.filter((member) =>
         isExternalConnected(member),
       );
@@ -12176,6 +12331,50 @@ async function performSend(
         });
       }
 
+      const preclaimIds = new Map<number, number>();
+      const preclaimedSeats: MemberRow[] = [];
+      const alreadyDispatchingSeats: MemberRow[] = [];
+      if (claudeTargets.length > 0 && directReady) {
+        for (const seat of claudeTargets) {
+          try {
+            const [claim] = await db
+              .insert(schema.hubDispatches)
+              .values({
+                userMessageId: inserted.id,
+                sessionId: session.id,
+                memberId: seat.id,
+                hubAgentId: 0,
+                hubChannelId: 0,
+                hubMessageId: 0,
+                status: "processing",
+                chainStepId: args.chainStepId ?? null,
+                chainAttempt: args.chainAttempt ?? null,
+              })
+              .returning({ id: schema.hubDispatches.id });
+            if (!claim) throw new Error("Hub 派发预认领失败");
+            preclaimIds.set(seat.id, claim.id);
+            preclaimedSeats.push(seat);
+          } catch {
+            // 撞活跃唯一索引 = 同一座位已有派发在途（并发发送/
+            // 链重试）：不重复派发，结算按已派发计；核实不到活跃
+            // 行则交给后台 dispatchToHub 自行认领/如实失败。
+            const [active] = await db
+              .select({ id: schema.hubDispatches.id })
+              .from(schema.hubDispatches)
+              .where(
+                and(
+                  eq(schema.hubDispatches.userMessageId, inserted.id),
+                  eq(schema.hubDispatches.memberId, seat.id),
+                  inArray(schema.hubDispatches.status, ["pending", "processing"]),
+                ),
+              )
+              .limit(1)
+              .catch(() => [undefined]);
+            if (active) alreadyDispatchingSeats.push(seat);
+            else preclaimedSeats.push(seat);
+          }
+        }
+      }
       // An auto-named session takes its title from the first user message.
       if (isAutoTitle(session.title)) {
         const userMessages = await db
@@ -12205,27 +12404,15 @@ async function performSend(
         .set({ draftText: "" })
         .where(eq(schema.sessions.id, session.id));
 
+      // 同步段结算口径：有座位在派发/生成就是 pending（后台
+      // 结算会改 failed/null）；全部被超窗拦下或无人可派才 null。
       let hostStatus: z.infer<typeof hostStatusSchema> | null = queued
         ? "pending"
         : null;
-      // The manager is woken only for seats that were not dispatched
-      // directly: external models without a saved key (manager relay via
-      // secure connector) and, when Hub direct is not configured,
-      // Muse seats. API-direct seats are called by this backend.
-      const managerTargets = queuedTargets.filter(
-        (member) =>
-          !overWindow.has(member.id) &&
-          !hubUndeliveredIds.has(member.id) &&
-          !dispatchedSeats.some((seat) => seat.id === member.id) &&
-          !directTargets.some((seat) => seat.id === member.id) &&
-          (!dispatchError || isExternalConnected(member)),
-      );
-      // 全部被叫座位都被超窗保护拦下：消息已保存等压缩，不挂队列。
       if (
-        overWindow.size > 0 &&
-        managerTargets.length === 0 &&
-        dispatchedSeats.length === 0 &&
-        directTargets.length === 0
+        queued &&
+        queuedTargets.length > 0 &&
+        queuedTargets.every((member) => overWindow.has(member.id))
       ) {
         hostStatus = null;
         await db
@@ -12233,144 +12420,389 @@ async function performSend(
           .set({ hostStatus: null })
           .where(eq(schema.messages.id, inserted.id));
       }
-      if (
-        (dispatchError &&
-          managerTargets.length === claudeTargets.length &&
-          externalTargets.length === 0) ||
-        (hubUndeliveredIds.size > 0 &&
-          dispatchedSeats.length === 0 &&
-          directTargets.length === 0 &&
-          managerTargets.length === 0 &&
-          externalTargets.length === 0)
-      ) {
-        hostStatus = "failed";
-        await db
-          .update(schema.messages)
-          .set({ hostStatus: "failed" })
-          .where(eq(schema.messages.id, inserted.id));
-      } else if (managerTargets.length > 0) {
-        const notified = await notifyManager(
-          ctx,
-          inserted.id,
-          { id: session.id, title: session.title },
-          managerTargets.map(snapshotOf),
-          `roundtable-dispatch-${inserted.id}`,
+      ctx.invalidateQueries();
+      // 后台派发阶段：Hub 派发+总管通知+结算+压缩触发。直连
+      // 调用同一时刻踢出并行跑，谁也不等谁。
+      const runDispatchPhase = async (): Promise<void> => {
+        let dispatchedSeats: MemberRow[] = [...alreadyDispatchingSeats];
+        const stoppedIds = new Set<number>();
+        let imageDeliveredCount = 0;
+        let imageDeliveryFailedCount = 0;
+        let deliveredImageFiles: {
+          attachmentId: number;
+          filename: string;
+          sizeBytes: number;
+          sha256: string;
+        }[] = [];
+        // Hub 里找不到成员 / 逐座位发送失败：不进总管中转（发送
+        // 结果未知时中转会重复派活），移出结算集合并如实说明。
+        const hubUndeliveredIds = new Set<number>();
+        let dispatchError: string | null = null;
+        if (preclaimedSeats.length > 0 && directReady) {
+          try {
+            const result = await dispatchToHub(ctx, {
+              userMessageId: inserted.id,
+              session,
+              seats: preclaimedSeats,
+              preclaimIds,
+              assemblies: new Map(
+                contextAssemblies
+                  .filter((entry) => entry.memberId !== null)
+                  .map((entry) => [entry.memberId as number, entry]),
+              ),
+              chainStepId: args.chainStepId,
+              chainAttempt: args.chainAttempt,
+            });
+            dispatchedSeats = [...alreadyDispatchingSeats, ...result.dispatched];
+            for (const seat of result.stopped) stoppedIds.add(seat.id);
+            imageDeliveredCount = result.imageDelivery.delivered;
+            imageDeliveryFailedCount = result.imageDelivery.failed;
+            deliveredImageFiles = result.imageFiles;
+            for (const seat of result.missing) hubUndeliveredIds.add(seat.id);
+            for (const entry of result.failed) {
+              hubUndeliveredIds.add(entry.member.id);
+            }
+            if (result.failed.length > 0) {
+              await db.insert(schema.messages).values({
+                sessionId: session.id,
+                senderType: "system",
+                memberId: null,
+                senderName: "系统",
+                content: `Hub 直发给 ${result.failed.map((entry) => seatLabel(entry.member)).join("、")} 没成功（${result.failed[0]?.error ?? "发送失败"}）。为避免重复派活没有改走总管中转；其他被叫成员不受影响，稍后点「重新发送」可只补这几位。`,
+                targetMemberIds: "[]",
+                hostStatus: null,
+                replyToId: inserted.id,
+              });
+            }
+            if (result.missing.length > 0) {
+              await db.insert(schema.messages).values({
+                sessionId: session.id,
+                senderType: "system",
+                memberId: null,
+                senderName: "系统",
+                content: `Hub 里没找到 ${result.missing.map(seatLabel).join("、")} 对应的成员，这条没能直发给他们；请确认 Hub 军团里有这个账号。`,
+                targetMemberIds: "[]",
+                hostStatus: null,
+                replyToId: inserted.id,
+              });
+            }
+            if (imageDeliveryFailedCount > 0) {
+              await db.insert(schema.messages).values({
+                sessionId: session.id,
+                senderType: "system",
+                memberId: null,
+                senderName: "系统",
+                content: `有 ${imageDeliveryFailedCount} 张图片的原图文件没能交付给 Hub 成员（取图或上传 Hub 媒体失败）：成员可能只能看图、工作区里没有原图文件。需要以原图为参考生成时请先确认文件到位，不要按描述复刻。`,
+                targetMemberIds: "[]",
+                hostStatus: null,
+                replyToId: inserted.id,
+              });
+            }
+          } catch (error) {
+            dispatchError = await noteHubError(ctx, error);
+            // 派发整体抛错：预认领行不能永远 processing 卡住结算。
+            for (const preclaimId of preclaimIds.values()) {
+              await db
+                .update(schema.hubDispatches)
+                .set({ status: "failed", error: dispatchError, updatedAt: new Date() })
+                .where(and(eq(schema.hubDispatches.id, preclaimId), eq(schema.hubDispatches.status, "processing"), eq(schema.hubDispatches.hubMessageId, 0)))
+                .catch(() => undefined);
+            }
+          }
+        }
+        const relayTargets = claudeTargets.filter(
+          (member) => !dispatchedSeats.some((seat) => seat.id === member.id),
         );
+        if (dispatchedSeats.length > 0) {
+          const slimDispatched = dispatchedSeats.filter((seat) =>
+            contextAssemblies.some(
+              (entry) =>
+                entry.memberId === seat.id &&
+                (entry.trimNote.includes("精简派发") ||
+                  entry.trimNote.includes("仅问题派发")),
+            ),
+          );
+          for (const seat of slimDispatched) {
+            const entry = contextAssemblies.find(
+              (item) => item.memberId === seat.id,
+            );
+            await markHubLevel(
+              ctx,
+              seat.id,
+              entry?.trimNote.includes("仅问题派发") ? 2 : 1,
+            ).catch(() => undefined);
+          }
+          await db.insert(schema.messages).values({
+            sessionId: session.id,
+            senderType: "system",
+            memberId: null,
+            senderName: "系统",
+            content: `已直发 Hub 给 ${dispatchedSeats.map(seatLabel).join("、")}${slimDispatched.length > 0 ? `（${slimDispatched.map((seat) => seat.name).join("、")} 近期生成失败过，这次降级上下文派发）` : ""}，等他们回复后会以各自身份显示在这里。${imageDeliveredCount > 0 ? `其中 ${imageDeliveredCount} 张图片 Hub 附件解析不了、成员看不到图，已请总管转交原图文件下载链接+sha256 到本会话，成员下载落工作区校验后再以原图为参考开工。` : ""}`,
+            targetMemberIds: "[]",
+            hostStatus: null,
+            replyToId: inserted.id,
+          });
+        }
+        // 原图文件转交（2026-12-20 实证）：Hub 媒体下载需登录
+        // （未登录 401），成员在自己工作区 curl 下不了原图，
+        // 只能看图。带图派发给 Hub 成员时自动唤醒总管：取原图
+        // 字节生成可下载链接发回本会话点名成员，成员下载落
+        // workspace/your_files/ 校验 sha256 后以原图为唯一参考。
+        const hubImageAttachments = [
+          ...new Map(
+            contextAssemblies
+              .filter((entry) =>
+                dispatchedSeats.some((seat) => seat.id === entry.memberId),
+              )
+              .flatMap((entry) => entry.attachments)
+              .filter((attachment) => attachment.kind === "image")
+              .map((attachment) => [attachment.id, attachment]),
+          ).values(),
+        ];
+        const transferFiles = hubImageAttachments.map((attachment) => {
+          const delivered = deliveredImageFiles.find(
+            (file) => file.attachmentId === attachment.id,
+          );
+          return {
+            attachmentId: attachment.id,
+            filename: attachment.filename,
+            sizeBytes: attachment.sizeBytes,
+            sha256: delivered?.sha256 ?? "",
+          };
+        });
+        if (dispatchedSeats.length > 0 && transferFiles.length > 0) {
+          await db.insert(schema.messages).values({
+            sessionId: session.id,
+            senderType: "system",
+            memberId: null,
+            senderName: "系统",
+            content: `原图文件转交：Hub 媒体下载需要登录、成员在自己工作区直下不了，已请总管另行把 ${transferFiles.length} 张原图的文件下载链接发到本会话（带 sha256 校验），${dispatchedSeats.map(seatLabel).join("、")} 收到链接后下载落 workspace/your_files/ 校验一致再以原图为参考开工。`,
+            targetMemberIds: "[]",
+            hostStatus: null,
+            replyToId: inserted.id,
+          });
+          void notifyConsole(
+            ctx,
+            `AI 圆桌空间（slug: ai-yuan-zhuo-kong-jian）原图文件转交任务：会话「${session.title}」（sessionId: ${session.id}）刚把带图片的任务直发 Hub 给 ${dispatchedSeats.map(seatLabel).join("、")}。Hub 媒体下载需要登录（未登录 401），成员在自己工作区下不了原图文件、只能看图，做生图/视频参考必须拿到文件本体。请立即：1）对每个附件用 getAttachmentImage(attachmentId) 取原图字节：${transferFiles.map((file) => `附件${file.attachmentId} ${file.filename}（${file.sizeBytes} 字节${file.sha256 ? `，sha256 ${file.sha256}` : "，sha256 请取图后自行计算并写进消息"}）`).join("；")}；2）把原图文件放到成员能真正下载的渠道并生成任何人凭链接可下载的分享链接（链接不可枚举）。注意实证：muse.ai 域名临时文件链接与 Google Drive 链接都被执行号 VM 代理隧道 403 拒绝、浏览器通道也被拦截，这两个域名不要用；优先选成员 VM 可达的渠道（如直接把文件发进成员的 Muse 对话 your_files/、或成员能访问的文件托管），发链接前先自测未登录可下载；若没有可达渠道，明确在会话里报告 Wang 需要在 Muse 对话里直接把原图文件发给该成员，不要假装已交付；3）用 sendMessage 在 sessionId ${session.id} 发一条消息 @${dispatchedSeats.map((seat) => seatLabel(seat)).join(" @")}，写清：原图文件下载链接、文件名、sha256，要求先 curl -L 下载到 workspace/your_files/<文件名> 并校验大小与 sha256 一致，一致后以该文件为唯一参考继续原任务，下载/校验失败明确报告、禁止按描述复刻冒充；4）提醒 Wang 成员确认收到后可删除 Drive 上的转交文件。不要替成员做原任务本身。`,
+            `roundtable-file-transfer-${inserted.id}`,
+          ).catch(backgroundError("原图文件转交通知总管", false));
+        }
+        if (dispatchError) {
+          await db.insert(schema.messages).values({
+            sessionId: session.id,
+            senderType: "system",
+            memberId: null,
+            senderName: "系统",
+            content: `Hub 直发失败：${dispatchError}。消息已保存在这里，修好连接后点「重新发送」。`,
+            targetMemberIds: "[]",
+            hostStatus: null,
+            replyToId: inserted.id,
+          });
+        } else if (!directReady && relayTargets.length > 0) {
+          await db.insert(schema.messages).values({
+            sessionId: session.id,
+            senderType: "system",
+            memberId: null,
+            senderName: "系统",
+            content: `还没完成 Hub 直连设置，这条先由总管经 Muse Hub 转发给 ${relayTargets.map(seatLabel).join("、")}；在指挥台输入 Hub 管理员密码后，@谁就能直达谁。`,
+            targetMemberIds: "[]",
+            hostStatus: null,
+            replyToId: inserted.id,
+          });
+        }
+        let hostStatus: z.infer<typeof hostStatusSchema> | null = queued
+          ? "pending"
+          : null;
+        // The manager is woken only for seats that were not dispatched
+        // directly: external models without a saved key (manager relay via
+        // secure connector) and, when Hub direct is not configured,
+        // Muse seats. API-direct seats are called by this backend.
+        const managerTargets = queuedTargets.filter(
+          (member) =>
+            !overWindow.has(member.id) &&
+            !hubUndeliveredIds.has(member.id) &&
+            !stoppedIds.has(member.id) &&
+            !dispatchedSeats.some((seat) => seat.id === member.id) &&
+            !directTargets.some((seat) => seat.id === member.id) &&
+            (!dispatchError || isExternalConnected(member)),
+        );
+        // 全部被叫座位都被超窗保护拦下：消息已保存等压缩，不挂队列。
         if (
-          !notified &&
+          overWindow.size > 0 &&
+          managerTargets.length === 0 &&
           dispatchedSeats.length === 0 &&
           directTargets.length === 0
+        ) {
+          hostStatus = null;
+          await db
+            .update(schema.messages)
+            .set({ hostStatus: null })
+            .where(eq(schema.messages.id, inserted.id));
+        }
+        if (
+          (dispatchError &&
+            managerTargets.length === claudeTargets.length &&
+            externalTargets.length === 0) ||
+          (hubUndeliveredIds.size > 0 &&
+            dispatchedSeats.length === 0 &&
+            directTargets.length === 0 &&
+            managerTargets.length === 0 &&
+            externalTargets.length === 0)
         ) {
           hostStatus = "failed";
           await db
             .update(schema.messages)
             .set({ hostStatus: "failed" })
             .where(eq(schema.messages.id, inserted.id));
+        } else if (managerTargets.length > 0) {
+          const notified = await notifyManager(
+            ctx,
+            inserted.id,
+            { id: session.id, title: session.title },
+            managerTargets.map(snapshotOf),
+            `roundtable-dispatch-${inserted.id}`,
+          );
+          if (
+            !notified &&
+            dispatchedSeats.length === 0 &&
+            directTargets.length === 0
+          ) {
+            hostStatus = "failed";
+            await db
+              .update(schema.messages)
+              .set({ hostStatus: "failed" })
+              .where(eq(schema.messages.id, inserted.id));
+          }
         }
-      }
 
-      // 超窗拦发的目标移出结算集合（等压缩后重发新消息）；
-      // Hub 未送达（找不到成员/发送失败）保留在 targetMemberIds
-      // 里：失败派发行让结算不被永久阻塞，「重新发送」也能只
-      // 补这几位。系统提示已说明谁没发、为什么。
-      const effectiveTargetIds = [
-        ...new Set([
-          ...dispatchedSeats.map((member) => member.id),
-          ...directTargets.map((member) => member.id),
-          ...managerTargets.map((member) => member.id),
-          ...hubUndeliveredIds,
-        ]),
-      ];
-      if (effectiveTargetIds.length !== targets.length) {
-        await db
-          .update(schema.messages)
-          .set({ targetMemberIds: JSON.stringify(effectiveTargetIds) })
-          .where(eq(schema.messages.id, inserted.id));
-      }
-      if (
-        effectiveTargetIds.length > 0 &&
-        contextAssemblies.some((entry) => entry.recallMessageIds.length > 0)
-      ) {
-        await db
-          .update(schema.sessions)
-          .set({ recallMessageIds: "[]", updatedAt: new Date() })
-          .where(eq(schema.sessions.id, session.id));
-        session.recallMessageIds = "[]";
-      }
-
-      // 超过压缩阈值且还没有摘要在生成：自动请求总管压缩早期对话
-      // （这次仍按上面组装的上下文发送，下次起摘要 + 最近原文）。
-      // 生图调用不发对话上下文给生图 API，不参与压缩触发。
-      const textAssemblies = contextAssemblies.filter((entry) => {
-        const member = externalQueued.find((row) => row.id === entry.memberId);
-        return member !== undefined && !isImageSeat(member);
-      });
-      const maxAssembledTokens =
-        textAssemblies.length > 0
-          ? Math.max(
-              ...textAssemblies.map((entry) => entry.calibratedEstimatedTokens),
-            )
-          : 0;
-      // 有效压缩线 = min(用户压缩阈值, 所选成员最小登记窗口的
-      // 80%)：窗口感知是叠加保护，用户阈值本身不改；超窗拦发时
-      // 无条件请求压缩。
-      const minWindow = textAssemblies.reduce<number | null>(
-        (min, entry) =>
-          entry.windowTokens !== null &&
-          (min === null || entry.windowTokens < min)
-            ? entry.windowTokens
-            : min,
-        null,
-      );
-      const effectiveCompactTokens =
-        minWindow !== null
-          ? Math.min(
-              session.contextCompactTokens,
-              Math.floor(minWindow * 0.8),
-            )
-          : session.contextCompactTokens;
-      if (
-        textAssemblies.length > 0 &&
-        session.contextScope !== "question" &&
-        (session.summaryStatus !== "pending" ||
-          !session.summaryRequestedAt ||
-          Date.now() - session.summaryRequestedAt.getTime() >
-            30 * 60_000) &&
-        (maxAssembledTokens >= effectiveCompactTokens ||
-          overWindow.size > 0 ||
-          // 账本已省略更早原文且摘要还没覆盖到省略点：请求总管
-          // 把省略段增量并入摘要，下次起省略段有摘要兜底。
-          textAssemblies.some(
-            (entry) =>
-              entry.ledgerOmittedUpToMessageId !== null &&
-              (session.summaryUpToMessageId ?? 0) <
-                entry.ledgerOmittedUpToMessageId,
-          ))
-      ) {
-        const cutoff = compactionCutoff(
-          session,
-          [...sessionHistory, inserted],
-          "auto",
-        );
-        if (cutoff) {
+        // 超窗拦发的目标移出结算集合（等压缩后重发新消息）；
+        // Hub 未送达（找不到成员/发送失败）保留在 targetMemberIds
+        // 里：失败派发行让结算不被永久阻塞，「重新发送」也能只
+        // 补这几位。系统提示已说明谁没发、为什么。
+        const effectiveTargetIds = [
+          ...new Set([
+            ...dispatchedSeats.map((member) => member.id),
+            ...directTargets.map((member) => member.id),
+            ...managerTargets.map((member) => member.id),
+            ...hubUndeliveredIds,
+          ]),
+        ];
+        if (effectiveTargetIds.length !== targets.length) {
+          await db
+            .update(schema.messages)
+            .set({ targetMemberIds: JSON.stringify(effectiveTargetIds) })
+            .where(eq(schema.messages.id, inserted.id));
+        }
+        if (
+          effectiveTargetIds.length > 0 &&
+          contextAssemblies.some((entry) => entry.recallMessageIds.length > 0)
+        ) {
           await db
             .update(schema.sessions)
-            .set({
-              summaryStatus: "pending",
-              summaryRequestedUpToMessageId: cutoff.upToMessageId,
-              summaryRequestedAt: new Date(),
-              updatedAt: new Date(),
-            })
+            .set({ recallMessageIds: "[]", updatedAt: new Date() })
             .where(eq(schema.sessions.id, session.id));
-          await notifyConsole(
-            ctx,
-            `AI 圆桌空间（slug: ai-yuan-zhuo-kong-jian）会话「${session.title}」（sessionId: ${session.id}）的上下文校准估算已达约 ${maxAssembledTokens} token，超过有效压缩线 ${effectiveCompactTokens}（用户阈值 ${session.contextCompactTokens}${minWindow !== null ? `，所选成员最小登记窗口约 ${Math.round(minWindow / 1000)}k` : ""}），已自动请求压缩早期对话。请用 listPendingMessages 读取 pendingCompactions 里该会话要压缩的消息原文与已有摘要，增量更新摘要：${STRUCTURED_SUMMARY_INSTRUCTION}丢弃寒暄与已被推翻的中间过程，不要编造原文没有的内容，也不要重复置顶背景与全局圆桌背景。生成后调用 saveContextSummary（sessionId 传 ${session.id}，summary 传摘要全文，upToMessageId 传 pendingCompactions 给出的 upToMessageId）写回。原始消息不会被删，压缩只影响之后发给外部模型的上下文。`,
-            `roundtable-compact-${session.id}-${cutoff.upToMessageId}`,
-          );
+          session.recallMessageIds = "[]";
         }
-      }
 
-      ctx.invalidateQueries();
+        // 超过压缩阈值且还没有摘要在生成：自动请求总管压缩早期对话
+        // （这次仍按上面组装的上下文发送，下次起摘要 + 最近原文）。
+        // 生图调用不发对话上下文给生图 API，不参与压缩触发。
+        const textAssemblies = contextAssemblies.filter((entry) => {
+          const member = externalQueued.find((row) => row.id === entry.memberId);
+          return member !== undefined && !isImageSeat(member);
+        });
+        const maxAssembledTokens =
+          textAssemblies.length > 0
+            ? Math.max(
+                ...textAssemblies.map((entry) => entry.calibratedEstimatedTokens),
+              )
+            : 0;
+        // 有效压缩线 = min(用户压缩阈值, 所选成员最小登记窗口的
+        // 80%)：窗口感知是叠加保护，用户阈值本身不改；超窗拦发时
+        // 无条件请求压缩。
+        const minWindow = textAssemblies.reduce<number | null>(
+          (min, entry) =>
+            entry.windowTokens !== null &&
+            (min === null || entry.windowTokens < min)
+              ? entry.windowTokens
+              : min,
+          null,
+        );
+        const effectiveCompactTokens =
+          minWindow !== null
+            ? Math.min(
+                session.contextCompactTokens,
+                Math.floor(minWindow * 0.8),
+              )
+            : session.contextCompactTokens;
+        if (
+          textAssemblies.length > 0 &&
+          session.contextScope !== "question" &&
+          (session.summaryStatus !== "pending" ||
+            !session.summaryRequestedAt ||
+            Date.now() - session.summaryRequestedAt.getTime() >
+              30 * 60_000) &&
+          (maxAssembledTokens >= effectiveCompactTokens ||
+            overWindow.size > 0 ||
+            // 账本已省略更早原文且摘要还没覆盖到省略点：请求总管
+            // 把省略段增量并入摘要，下次起省略段有摘要兜底。
+            textAssemblies.some(
+              (entry) =>
+                entry.ledgerOmittedUpToMessageId !== null &&
+                (session.summaryUpToMessageId ?? 0) <
+                  entry.ledgerOmittedUpToMessageId,
+            ))
+        ) {
+          const cutoff = compactionCutoff(
+            session,
+            [...sessionHistory, inserted],
+            "auto",
+          );
+          if (cutoff) {
+            await db
+              .update(schema.sessions)
+              .set({
+                summaryStatus: "pending",
+                summaryRequestedUpToMessageId: cutoff.upToMessageId,
+                summaryRequestedAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.sessions.id, session.id));
+            void notifyConsole(
+              ctx,
+              `AI 圆桌空间（slug: ai-yuan-zhuo-kong-jian）会话「${session.title}」（sessionId: ${session.id}）的上下文校准估算已达约 ${maxAssembledTokens} token，超过有效压缩线 ${effectiveCompactTokens}（用户阈值 ${session.contextCompactTokens}${minWindow !== null ? `，所选成员最小登记窗口约 ${Math.round(minWindow / 1000)}k` : ""}），已自动请求压缩早期对话。请用 listPendingMessages 读取 pendingCompactions 里该会话要压缩的消息原文与已有摘要，增量更新摘要：${STRUCTURED_SUMMARY_INSTRUCTION}丢弃寒暄与已被推翻的中间过程，不要编造原文没有的内容，也不要重复置顶背景与全局圆桌背景。生成后调用 saveContextSummary（sessionId 传 ${session.id}，summary 传摘要全文，upToMessageId 传 pendingCompactions 给出的 upToMessageId）写回。原始消息不会被删，压缩只影响之后发给外部模型的上下文。`,
+              `roundtable-compact-${session.id}-${cutoff.upToMessageId}`,
+            ).catch(backgroundError("压缩请求通知总管", false));
+          }
+        }
+        void hostStatus;
+        ctx.invalidateQueries();
+        // 后台结算可能让链/讨论/排队进入下一步或失败态，立即
+        // 推进一次，不等下一轮前端同步。
+        await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+        await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
+        await flushQueuedSends(ctx).catch(backgroundError("排队发送发出", 0));
+      };
+      void runDispatchPhase().catch(async (error) => {
+        console.error("[roundtable] 后台派发阶段失败", error);
+        // 兜底结算：预认领行标失败不卡死；没有其他路线在跑时
+        // 消息标 failed 让用户能重新发送，不无声挂 pending。
+        for (const preclaimId of preclaimIds.values()) {
+          await db
+            .update(schema.hubDispatches)
+            .set({ status: "failed", error: "后台派发阶段失败", updatedAt: new Date() })
+            .where(and(eq(schema.hubDispatches.id, preclaimId), eq(schema.hubDispatches.status, "processing"), eq(schema.hubDispatches.hubMessageId, 0)))
+            .catch(() => undefined);
+        }
+        if (directTargets.length === 0) {
+          await db
+            .update(schema.messages)
+            .set({ hostStatus: "failed" })
+            .where(and(eq(schema.messages.id, inserted.id), eq(schema.messages.hostStatus, "pending")))
+            .catch(() => undefined);
+        }
+        ctx.invalidateQueries();
+      });
       if (directTargets.length > 0) kickBackgroundDispatch(ctx);
       return {
         messageId: inserted.id,
@@ -12497,6 +12929,7 @@ async function flushQueuedSends(ctx: Ctx): Promise<number> {
         attachmentIds: [],
         quoteMessageId: null,
         quoteExcerpt: "",
+        quotes: parseQuotesJson(row.quotesJson),
         roundKind: "",
         chainMode: row.chainMode,
         clientRequestKey: `queued:${row.id}`,
@@ -12932,6 +13365,7 @@ fromStatus: "pending" | "failed";
 attachmentIds?: number[];
 quoteMessageId?: number | null;
 quoteExcerpt?: string;
+quotes?: QuoteRef[];
 // 手动指定技能只随第一组传入；后续组按各自指令自动匹配。
 skillId?: number | null;
 skillAuto?: boolean;
@@ -13091,6 +13525,7 @@ targetMemberIds: [member.id],
 attachmentIds,
 quoteMessageId: opts.quoteMessageId ?? null,
 quoteExcerpt: opts.quoteExcerpt ?? "",
+quotes: opts.quotes,
 roundKind: "chain",
 chainStep: true,
 chainStepId: step.id,
@@ -13166,6 +13601,7 @@ opts: {
 attachmentIds?: number[];
 quoteMessageId?: number | null;
 quoteExcerpt?: string;
+quotes?: QuoteRef[];
 skillId?: number | null;
 skillAuto?: boolean;
 } = {},
@@ -13198,6 +13634,7 @@ fromStatus,
 attachmentIds,
 quoteMessageId: opts.quoteMessageId,
 quoteExcerpt: opts.quoteExcerpt,
+quotes: opts.quotes,
 skillId: opts.skillId,
 skillAuto: opts.skillAuto,
 });
@@ -13268,14 +13705,28 @@ rows.some((row) => row.messageId !== null || row.sessionId !== args.sessionId)
 throw new Error("有附件没找到或已经发过了，请移除后重新添加");
 }
 }
-if (args.quoteMessageId !== null) {
-const [quoted] = await db
+{
+const quoteIds = [
+...new Set(
+(args.quotes && args.quotes.length > 0
+? args.quotes.map((quote) => quote.messageId)
+: args.quoteMessageId !== null
+? [args.quoteMessageId]
+: []
+).slice(0, MAX_QUOTES),
+),
+];
+if (quoteIds.length > 0) {
+const quotedRows = await db
 .select()
 .from(schema.messages)
-.where(eq(schema.messages.id, args.quoteMessageId))
-.limit(1);
-if (!quoted || quoted.sessionId !== args.sessionId) {
-throw new Error("被引用的消息不在这个会话里，请取消引用再发");
+.where(inArray(schema.messages.id, quoteIds));
+if (
+quotedRows.length !== quoteIds.length ||
+quotedRows.some((row) => row.sessionId !== args.sessionId)
+) {
+throw new Error("有被引用的消息不在这个会话里，请取消那条引用再发");
+}
 }
 }
 const [chain] = await db
@@ -13306,6 +13757,7 @@ results = await executeChainGroup(ctx, chain.id, 1, "pending", {
 attachmentIds: args.attachmentIds,
 quoteMessageId: args.quoteMessageId,
 quoteExcerpt: args.quoteExcerpt,
+quotes: args.quotes,
 skillId: args.skillId ?? null,
 skillAuto: args.skillAuto,
 });
@@ -15020,6 +15472,7 @@ async function runImageRegenInPlace(
                 freshUserMessage.content,
                 freshUserMessage.quoteExcerpt ?? "",
                 freshUserMessage.quoteMessageId ?? null,
+                quotesOfRow(freshUserMessage),
               )
             : entry,
         );
@@ -15247,6 +15700,15 @@ export const Actions = {
           sessionId: z.number(),
           content: z.string(),
           targetMemberIds: z.array(z.number()),
+          quotes: z
+            .array(
+              z.object({
+                messageId: z.number(),
+                senderName: z.string(),
+                excerpt: z.string(),
+              }),
+            )
+            .default([]),
           status: z.enum(["pending", "sending", "failed"]),
           error: z.string().nullable(),
           createdAt: z.string(),
@@ -15840,18 +16302,64 @@ export const Actions = {
         hubByMessage.set(row.userMessageId, list);
       }
 
+      // 回复耗时拆分：按 (用户消息, 成员) 查派发记录时间。
+      const messageCreatedAtById = new Map(
+        messages.map((message) => [message.id, message.createdAt.getTime()]),
+      );
+      const timingByReplyKey = new Map<
+        string,
+        { dispatchWaitMs: number | null; generationMs: number | null }
+      >();
+      for (const row of directRows) {
+        const userAt = messageCreatedAtById.get(row.userMessageId);
+        if (userAt === undefined || !row.startedAt) continue;
+        timingByReplyKey.set(`${row.userMessageId}:${row.memberId}`, {
+          dispatchWaitMs: Math.max(0, row.startedAt.getTime() - userAt),
+          generationMs: null,
+        });
+      }
+      for (const row of hubRows) {
+        const userAt = messageCreatedAtById.get(row.userMessageId);
+        if (userAt === undefined || !row.sentAt) continue;
+        timingByReplyKey.set(`${row.userMessageId}:${row.memberId}`, {
+          dispatchWaitMs: Math.max(0, row.sentAt.getTime() - userAt),
+          generationMs: null,
+        });
+      }
+
       return {
         members: members.filter((member) => !member.hidden).map(toMember),
         sessions: summaries,
         activeSessionId: active.id,
-        messages: messages.map((message) => ({
+        messages: messages.map((message) => {
+          const timing =
+            message.senderType === "member" &&
+            message.replyToId !== null &&
+            message.memberId !== null
+              ? timingByReplyKey.get(`${message.replyToId}:${message.memberId}`)
+              : undefined;
+          const userAt =
+            message.replyToId !== null
+              ? messageCreatedAtById.get(message.replyToId)
+              : undefined;
+          return {
           ...toMessage(message),
+          dispatchWaitMs: timing?.dispatchWaitMs ?? null,
+          generationMs:
+            message.durationMs ??
+            (timing?.dispatchWaitMs != null && userAt !== undefined
+              ? Math.max(
+                  0,
+                  message.createdAt.getTime() - userAt - timing.dispatchWaitMs,
+                )
+              : null),
           directTargets: directByMessage.get(message.id) ?? [],
           hubTargets: hubByMessage.get(message.id) ?? [],
           attachments: (attachmentsByMessage.get(message.id) ?? []).map(
             (attachment) => ({ ...attachment, textContent: "" }),
           ),
-        })),
+          };
+        }),
         pendingHostCount: active.pendingHostCount,
         totalPendingHostCount: summaries.reduce(
           (sum, session) => sum + session.pendingHostCount,
@@ -15954,6 +16462,7 @@ export const Actions = {
           sessionId: row.sessionId,
           content: row.content,
           targetMemberIds: parseTargetIds(row.targetMemberIds),
+          quotes: parseQuotesJson(row.quotesJson),
           status: row.status as "pending" | "sending" | "failed",
           error: row.error,
           createdAt: row.createdAt.toISOString(),
@@ -16166,7 +16675,7 @@ export const Actions = {
 
   sendMessage: defineAction({
     description:
-      "用户在某个会话里发一条消息（sessionId 指定会话）：@成员（可用账号名，如 @liangzaizhenshuai；@Muse 只指总管；@GLM/@智谱GLM 叫智谱 GLM、@OpenAI 叫 OpenAI 文本座位、@Gemini 叫 Gemini 文本座位、@OpenAI生图/@Gemini生图 叫对应生图座位，均用当前所选模型，@GLM-5.3/@GPT-6.3-Astra/@gpt-image-2.6-flare/@gemini-nano-banana-3 这类带模型名的写法按该模型调用这一次）优先于回复者选择面板的点选，可多选，都没选时默认由 Muse 总管接，1v1 会话默认叫该成员。可选模型的成员（GLM、DeepSeek、OpenAI、Gemini 及两个生图座位）当次所选模型会记进消息快照，待处理队列里该成员 modelName 即为所选模型。叫到总管、执行号或已接入的外部模型时消息进入待处理队列：执行号经 Muse Hub 直达，已填 API Key 的外部座位由空间后端直连并行调用（思考开、推理默认 high，谁先回谁先显示），没填 Key 的外部座位由总管调用其真实 API 中转写回并标注实际模型，生图座位同理直连或中转生成图片后以该成员身份发回会话（用户带的图片附件是图生图/改图参考）；直连失败会如实提示并可一键改走总管中转重试；待接入成员只留系统提示，不伪造回复。调用外部模型时按会话上下文设置（范围/置顶/压缩摘要）组装上下文并存快照供发送预览，超压缩阈值自动请求总管生成摘要。可带引用回复（quoteMessageId + quoteExcerpt 选区摘录）：引用关系持久化、新消息顶部显示引用块可跳回原消息，引用内容标明出处进外部 API 上下文与发送预览，Hub 直发也带引用块。自动命名的会话会用第一条用户消息生成标题。链式流水线（接力）按 @ 位置判定：连续 @（@Gemini @GLM 你们怎么看，中间只有分隔无指令）= 并行同时叫到；@ 之间隔着实质指令（@Gemini 写提示词，@执行一号 去生成）= 按 @ 出现顺序自动接力执行（最多 6 步），不再要求然后/按提示词等先后依赖词；混合式「@A @B 做X，@C 做Y」= 第一步 A、B 并行、都完成后 C 接力；箭头语法「@Gemini 写提示词 → @Muse 二号 出图」保留。上一步全部成员的回复全文与图片附件自动作为下一步输入并标注出处，每步只派给该步指定的成员（上一步回复里写的 @某某 不会额外叫人），会话里不显示中间步骤卡，只依次呈现原命令与各成员回复（回复旁 x/y 小徽标，中间步骤发送预览从原命令处进入，全文仍传送给成员），某步失败停链可从该步重试（只重试失败成员）；总管不参与编排。chainMode 可手动纠正判定：relay 强制每个 @ 按序接力、parallel 强制并行、auto（默认）按 @ 位置自动识别。普通消息行为不变。技能包：skillId 手动指定（/skill）或 skillAuto（默认开）按触发词自动匹配，指令注入外部文本座位 system 并记进消息与发送快照（内置生图提示词/代码审查/深度研究/中文润色/数据分析，指挥台可增删改）；Muse 座位自带技能、生图座位不加载；接力时每步按该步指令匹配。",
+      "用户在某个会话里发一条消息（sessionId 指定会话）：@成员（可用账号名，如 @liangzaizhenshuai；@Muse 只指总管；@GLM/@智谱GLM 叫智谱 GLM、@OpenAI 叫 OpenAI 文本座位、@Gemini 叫 Gemini 文本座位、@OpenAI生图/@Gemini生图 叫对应生图座位，均用当前所选模型，@GLM-5.3/@GPT-6.3-Astra/@gpt-image-2.6-flare/@gemini-nano-banana-3 这类带模型名的写法按该模型调用这一次）优先于回复者选择面板的点选，可多选，都没选时默认由 Muse 总管接，1v1 会话默认叫该成员。可选模型的成员（GLM、DeepSeek、OpenAI、Gemini 及两个生图座位）当次所选模型会记进消息快照，待处理队列里该成员 modelName 即为所选模型。叫到总管、执行号或已接入的外部模型时消息进入待处理队列：执行号经 Muse Hub 直达，已填 API Key 的外部座位由空间后端直连并行调用（思考开、推理默认 high，谁先回谁先显示），没填 Key 的外部座位由总管调用其真实 API 中转写回并标注实际模型，生图座位同理直连或中转生成图片后以该成员身份发回会话（用户带的图片附件是图生图/改图参考）；直连失败会如实提示并可一键改走总管中转重试；待接入成员只留系统提示，不伪造回复。调用外部模型时按会话上下文设置（范围/置顶/压缩摘要）组装上下文并存快照供发送预览，超压缩阈值自动请求总管生成摘要。可带多引用回复（quotes 数组上限 8 条/段，quoteMessageId + quoteExcerpt 为单引用兼容）：全部引用关系持久化、新消息顶部逐个显示引用块可跳回原消息，全部引用原文与图片标明出处进外部 API 上下文与发送预览，Hub 直发也带全部引用块。自动命名的会话会用第一条用户消息生成标题。链式流水线（接力）按 @ 位置判定：连续 @（@Gemini @GLM 你们怎么看，中间只有分隔无指令）= 并行同时叫到；@ 之间隔着实质指令（@Gemini 写提示词，@执行一号 去生成）= 按 @ 出现顺序自动接力执行（最多 6 步），不再要求然后/按提示词等先后依赖词；混合式「@A @B 做X，@C 做Y」= 第一步 A、B 并行、都完成后 C 接力；箭头语法「@Gemini 写提示词 → @Muse 二号 出图」保留。上一步全部成员的回复全文与图片附件自动作为下一步输入并标注出处，每步只派给该步指定的成员（上一步回复里写的 @某某 不会额外叫人），会话里不显示中间步骤卡，只依次呈现原命令与各成员回复（回复旁 x/y 小徽标，中间步骤发送预览从原命令处进入，全文仍传送给成员），某步失败停链可从该步重试（只重试失败成员）；总管不参与编排。chainMode 可手动纠正判定：relay 强制每个 @ 按序接力、parallel 强制并行、auto（默认）按 @ 位置自动识别。普通消息行为不变。技能包：skillId 手动指定（/skill）或 skillAuto（默认开）按触发词自动匹配，指令注入外部文本座位 system 并记进消息与发送快照（内置生图提示词/代码审查/深度研究/中文润色/数据分析，指挥台可增删改）；Muse 座位自带技能、生图座位不加载；接力时每步按该步指令匹配。",
     privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
     request: z.object({
       sessionId: z.number().int().positive(),
@@ -16180,6 +16689,8 @@ export const Actions = {
       // 整条引用时可留空由服务端取原文摘录）。
       quoteMessageId: z.number().int().positive().nullable().default(null),
       quoteExcerpt: z.string().trim().max(1000).default(""),
+      // 多引用（上限 8 条/段）：传了以它为准，单引用字段作兼容。
+      quotes: z.array(quoteRefSchema).max(MAX_QUOTES).default([]),
       roundKind: z
         .enum(["", "review", "synthesis", "steer", "template"])
         .default(""),
@@ -16419,14 +16930,7 @@ export const Actions = {
               currentContent: args.content,
               currentSenderName: message.senderName,
               currentAttachments: messageAttachments,
-              currentQuote:
-                message.quoteMessageId !== null && message.quoteExcerpt
-                  ? {
-                      messageId: message.quoteMessageId,
-                      senderName: message.quoteSenderName,
-                      excerpt: message.quoteExcerpt,
-                    }
-                  : null,
+              currentQuotes: quotesOfRow(message),
               mentionText: `@${member.accountName ?? member.name}`,
             })
           : assembleContext(freshSession, sessionHistory, {
@@ -16451,14 +16955,7 @@ export const Actions = {
                   }),
               skill: isImageSeat(member) ? null : editSkill,
               ledger: editLedgerAssembly,
-              currentQuote:
-                message.quoteMessageId !== null && message.quoteExcerpt
-                  ? {
-                      messageId: message.quoteMessageId,
-                      senderName: message.quoteSenderName,
-                      excerpt: message.quoteExcerpt,
-                    }
-                  : null,
+              currentQuotes: quotesOfRow(message),
             }),
       );
       assemblies = assemblies.map((entry, index) => {
@@ -16470,6 +16967,7 @@ export const Actions = {
               args.content,
               message.quoteExcerpt ?? "",
               message.quoteMessageId ?? null,
+              quotesOfRow(message),
             )
           : entry;
       });
@@ -16586,6 +17084,12 @@ export const Actions = {
               row.quoteMessageId !== null ? (idMap.get(row.quoteMessageId) ?? null) : null,
             quoteSenderName: row.quoteSenderName,
             quoteExcerpt: row.quoteExcerpt,
+            quotesJson: JSON.stringify(
+              quotesOfRow(row).map((quote) => ({
+                ...quote,
+                messageId: idMap.get(quote.messageId) ?? quote.messageId,
+              })),
+            ),
             contextScope: row.contextScope,
             contextSnapshot: row.contextSnapshot,
             contextEstimatedTokens: row.contextEstimatedTokens,
@@ -17691,6 +18195,12 @@ export const Actions = {
       "供总管 agent 诊断图片可见性链路（只读、不调用任何模型、不烧余额）：取最近的图片附件，实测服务端能否经 blobRead 读到图片字节（字节数与解析路径）、blob URL 形态、各成员视觉支持标注（yes/no/unknown），并探测 Hub 媒体上传相关接口是否存在。成员说看不到图时先跑这个定位断点。",
     request: z.object({
       sessionId: z.number().int().positive().nullable().default(null),
+      // true 时向 Hub 上传一张 1px 测试图探文件交付路径（不调
+      // 模型、不烧余额）：上传响应字段、未登录下载、登录下载哈希。
+      probeUpload: z.boolean().default(false),
+      // true 时在 Hub 探附件字段变体与成员令牌接口（专用探针
+      // 频道发无 @ 测试消息，不触发任何成员、不烧额度）。
+      probeHubChannel: z.boolean().default(false),
     }),
     response: z.object({
       attachments: z.array(
@@ -17718,7 +18228,7 @@ export const Actions = {
       hubMediaPaths: z.array(z.string()),
       note: z.string(),
     }),
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const rows = await db
@@ -17824,6 +18334,111 @@ export const Actions = {
                 error instanceof Error ? error.message : "unknown";
               const status = message.match(/Hub 返回 (\d+)/)?.[1] ?? "?";
               hubMediaPaths.push(`GET ${candidate} -> ${status}`);
+            }
+          }
+          // 未登录探测：成员在自己工作区 curl 下载链接时没有
+          // Hub 登录态。401=媒体接口要登录（链接成员下不了，
+          // 需另想交付）；404=路由公开、file_id 即能力凭证。
+          if (config) try {
+            const unauth = await ctx.executePrivileged(privileged.apiHttp, {
+              url: `${config.baseUrl.replace(/\/+$/, "")}/api/media/probe-nonexistent`,
+              method: "GET",
+              apiKey: null,
+              bodyJson: null,
+              timeoutMs: 15_000,
+              allowedHost: new URL(config.baseUrl).hostname,
+              allowPrivateDns: false,
+              allowFakeIpDns: true,
+              headersJson: null,
+              allowCrossHostRedirect: false,
+            });
+            hubMediaPaths.push(
+              `GET /api/media/<file_id> 未登录 -> ${unauth.status}（401=要登录成员下不了；404=公开路由、file_id 为能力凭证）`,
+            );
+          } catch (error) {
+            hubMediaPaths.push(
+              `未登录媒体探测失败：${error instanceof Error ? error.message.slice(0, 120) : "unknown"}`,
+            );
+          }
+          if (args.probeUpload && config) {
+            try {
+              const probe = await probeHubMediaUpload(ctx);
+              hubMediaPaths.push(
+                `POST /api/media/upload 1px 测试图 -> file_id=${probe.fileId ? "有" : "无"}，响应字段=[${probe.responseKeys.join(",")}]，url 形态=${probe.urlShape}`,
+              );
+              if (probe.fileId) {
+                const unauthReal = await ctx.executePrivileged(privileged.apiHttp, {
+                  url: `${config.baseUrl.replace(/\/+$/, "")}/api/media/${probe.fileId}`,
+                  method: "GET",
+                  apiKey: null,
+                  bodyJson: null,
+                  timeoutMs: 15_000,
+                  allowedHost: new URL(config.baseUrl).hostname,
+                  allowPrivateDns: false,
+                  allowFakeIpDns: true,
+                  headersJson: null,
+                  allowCrossHostRedirect: false,
+                });
+                hubMediaPaths.push(
+                  `GET /api/media/<真实file_id> 未登录 -> ${unauthReal.status}（200=成员可直接 curl 下载；401=成员下不了）`,
+                );
+                const authed = await fetchHubMedia(ctx, probe.fileId);
+                const hash = await sha256HexOfBase64(authed.bodyBase64);
+                hubMediaPaths.push(
+                  `GET /api/media/<真实file_id> 登录下载 -> 成功，sha256=${hash.slice(0, 16)}…（与上传字节比对由调用方核）`,
+                );
+              }
+            } catch (error) {
+              hubMediaPaths.push(
+                `上传探针失败：${error instanceof Error ? error.message.slice(0, 160) : "unknown"}`,
+              );
+            }
+          }
+          if (args.probeHubChannel && config) {
+            for (const path of ["/api/auth/me", "/api/users?page=1&page_size=5"]) {
+              try {
+                const data = await hubCall<Record<string, unknown>>(ctx, path, {}, "探测 Hub 接口");
+                hubMediaPaths.push(`GET ${path} -> 2xx，字段=[${Object.keys(data).slice(0, 12).join(",")}]`);
+              } catch (error) {
+                hubMediaPaths.push(`GET ${path} -> ${error instanceof Error ? error.message.slice(0, 80) : "unknown"}`);
+              }
+            }
+            try {
+              const agents = await listHubAgents(ctx);
+              hubMediaPaths.push(`Hub agents=${agents.length}，首个字段=[${agents[0] ? Object.keys(agents[0]).join(",") : "无"}]`);
+            } catch (error) {
+              hubMediaPaths.push(`agents 探测失败：${error instanceof Error ? error.message.slice(0, 80) : "unknown"}`);
+            }
+            try {
+              let channelId: number | null = null;
+              try {
+                const created = await hubCall<{ id: number }>(ctx, "/api/channels", {
+                  method: "POST",
+                  body: { slug: "rt-attachment-probe", name: "附件探针（可删）", topic: "圆桌空间附件字段探针，无成员、不触发派发" },
+                }, "创建附件探针频道");
+                channelId = created.id;
+              } catch {
+                const page = await hubCall<{ items?: { id: number; slug: string }[] }>(ctx, "/api/channels?page=1&page_size=100&channel_type=group", {}, "查找附件探针频道");
+                channelId = page.items?.find((item) => item.slug === "rt-attachment-probe")?.id ?? null;
+              }
+              if (!channelId) throw new Error("探针频道拿不到 id");
+              const probe = await probeHubMediaUpload(ctx);
+              const variants: { label: string; body: Record<string, unknown> }[] = [
+                { label: "attachment_ids=[file_id]", body: { content: "附件探针A（无@，勿回复）", attachment_ids: [probe.fileId] } },
+                { label: "attachments=[{file_id,url,...}]", body: { content: "附件探针B（无@，勿回复）", attachments: [{ file_id: probe.fileId, url: `/api/media/${probe.fileId}.png`, filename: "roundtable-probe-1px.png", mime: "image/png", kind: "image", size: 95 }] } },
+                { label: "attachment_ids=[url]", body: { content: "附件探针C（无@，勿回复）", attachment_ids: [`/api/media/${probe.fileId}.png`] } },
+              ];
+              for (const variant of variants) {
+                try {
+                  const msg = await hubCall<Record<string, unknown>>(ctx, `/api/channels/${channelId}/messages`, { method: "POST", body: variant.body }, "发送附件探针消息");
+                  const meta = (msg.meta ?? {}) as Record<string, unknown>;
+                  hubMediaPaths.push(`探针 ${variant.label} -> 消息id=${String(msg.id ?? "?")}，meta字段=[${Object.keys(meta).join(",")}]，meta.attachments=${JSON.stringify(meta.attachments ?? null).slice(0, 200)}`);
+                } catch (error) {
+                  hubMediaPaths.push(`探针 ${variant.label} -> 失败：${error instanceof Error ? error.message.slice(0, 120) : "unknown"}`);
+                }
+              }
+            } catch (error) {
+              hubMediaPaths.push(`附件字段探针失败：${error instanceof Error ? error.message.slice(0, 160) : "unknown"}`);
             }
           }
         } else {
@@ -18118,14 +18733,7 @@ export const Actions = {
                 member && (isClaudeSeat(member) || isImageSeat(member))
                   ? null
                   : pendingSkill,
-              currentQuote:
-                row.quoteMessageId !== null && row.quoteExcerpt
-                  ? {
-                      messageId: row.quoteMessageId,
-                      senderName: row.quoteSenderName,
-                      excerpt: row.quoteExcerpt,
-                    }
-                  : null,
+              currentQuotes: quotesOfRow(row),
             }),
           );
         }
@@ -18903,6 +19511,7 @@ export const Actions = {
       chainMode: z.enum(["auto", "relay", "parallel"]).default("auto"),
       skillId: z.number().int().positive().nullable().default(null),
       skillAuto: z.boolean().default(true),
+      quotes: z.array(quoteRefSchema).max(MAX_QUOTES).default([]),
     }),
     response: z.object({ id: z.number(), sessionId: z.number() }),
     async handler(ctx, args) {
@@ -18917,6 +19526,8 @@ export const Actions = {
           chainMode: args.chainMode,
           skillId: args.skillId,
           skillAuto: args.skillAuto,
+          quotesJson:
+            args.quotes.length > 0 ? JSON.stringify(args.quotes) : "",
           status: "pending",
         })
         .returning();
@@ -19479,6 +20090,7 @@ export const Actions = {
       quoteMessageId: z.number().int().positive().nullable().default(null),
       quoteExcerpt: z.string().trim().max(1000).default(""),
       quoteSenderName: z.string().trim().max(60).default(""),
+      quotes: z.array(quoteRefSchema).max(MAX_QUOTES).default([]),
       skillId: z.number().int().positive().nullable().default(null),
       skillAuto: z.boolean().default(true),
     }),
@@ -19512,14 +20124,23 @@ export const Actions = {
       }
       const previewGlobalContext = await loadGlobalContext(ctx);
       const previewSelections = parseTargetModels(session.modelSelections);
-      const previewQuote =
-        args.quoteMessageId !== null && args.quoteExcerpt.trim()
-          ? {
-              messageId: args.quoteMessageId,
-              senderName: args.quoteSenderName || "成员",
-              excerpt: args.quoteExcerpt.trim(),
-            }
-          : null;
+      const previewQuotes: QuoteRef[] =
+        args.quotes.length > 0
+          ? args.quotes.map((quote) => ({
+              messageId: quote.messageId,
+              senderName: quote.senderName || "成员",
+              excerpt: quote.excerpt.trim(),
+            }))
+          : args.quoteMessageId !== null && args.quoteExcerpt.trim()
+            ? [
+                {
+                  messageId: args.quoteMessageId,
+                  senderName: args.quoteSenderName || "成员",
+                  excerpt: args.quoteExcerpt.trim(),
+                },
+              ]
+            : [];
+      const previewQuote = previewQuotes[0] ?? null;
       const previewSkill = resolveSkill(await loadSkills(ctx), {
         skillId: args.skillId,
         skillAuto: args.skillAuto,
@@ -19571,6 +20192,7 @@ export const Actions = {
                 currentSenderName: "Wang",
                 currentAttachments: previewAttachments,
                 currentQuote: previewQuote,
+                currentQuotes: previewQuotes,
                 mentionText: `@${member.accountName ?? member.name}`,
               })
             : assembleContext(session, history, {
@@ -19581,6 +20203,7 @@ export const Actions = {
                 currentSenderName: "Wang",
                 currentAttachments: previewAttachments,
                 currentQuote: previewQuote,
+                currentQuotes: previewQuotes,
                 vision: member ? visionSupportOf(member) : "unknown",
                 globalContext: previewGlobalContext,
                 windowTokens: member
@@ -19613,6 +20236,7 @@ export const Actions = {
                 args.content.trim(),
                 previewQuote?.excerpt ?? "",
                 previewQuote?.messageId ?? null,
+                previewQuotes,
               )
             : entry;
         }),
@@ -19668,14 +20292,8 @@ export const Actions = {
       const messageGlobalContext = await loadGlobalContext(ctx);
       const messageLedgerAssembly =
         (await loadContextAssemblyMode(ctx)) === "ledger";
-      const quote =
-        message.quoteMessageId !== null && message.quoteExcerpt
-          ? {
-              messageId: message.quoteMessageId,
-              senderName: message.quoteSenderName,
-              excerpt: message.quoteExcerpt,
-            }
-          : null;
+      const messageQuotes = quotesOfRow(message);
+      const quote = messageQuotes[0] ?? null;
       return {
         messageId: message.id,
         contextScope: message.contextScope,
@@ -19693,6 +20311,7 @@ export const Actions = {
                   currentSenderName: message.senderName,
                   currentAttachments: messageAttachments,
                   currentQuote: quote,
+                  currentQuotes: messageQuotes,
                   mentionText: `@${member.accountName ?? member.name}`,
                 },
               )
@@ -19704,6 +20323,7 @@ export const Actions = {
                 currentSenderName: message.senderName,
                 currentAttachments: messageAttachments,
                 currentQuote: quote,
+                currentQuotes: messageQuotes,
                 vision: member ? visionSupportOf(member) : "unknown",
                 globalContext: messageGlobalContext,
                 windowTokens: member ? contextWindowOf(member) : null,
@@ -19727,6 +20347,7 @@ export const Actions = {
                 message.content,
                 quote?.excerpt ?? "",
                 quote?.messageId ?? null,
+                messageQuotes,
               )
             : entry;
         }),
@@ -22260,9 +22881,10 @@ export const Actions = {
           `_${when}_`,
           "",
         );
-        if (row.quoteMessageId !== null && row.quoteExcerpt) {
+        for (const quote of quotesOfRow(row)) {
+          if (!quote.excerpt) continue;
           lines.push(
-            `> 引用 ${row.quoteSenderName}（#${row.quoteMessageId}）：${row.quoteExcerpt}`,
+            `> 引用 ${quote.senderName}（#${quote.messageId}）：${quote.excerpt}`,
             "",
           );
         }

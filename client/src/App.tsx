@@ -85,8 +85,9 @@ type TaskItem = State["tasks"][number];
 type ActivityItem = State["activity"][number];
 type ProviderType = Member["providerType"];
 
-// 引用回复草稿：引用哪条消息（成员回答或自己的问题，可只引用选中
-// 的一段文字）。发送时随消息持久化，引用内容标明出处进上下文。
+// 引用回复草稿：可同时引用多条/多段（成员回答或自己的问题，可
+// 只引用选中的一段文字，上限 8 条，输入框里逐个删）。发送时随
+// 消息持久化，全部引用内容标明出处进上下文。
 type QuoteDraft = {
   sessionId: number;
   messageId: number;
@@ -94,6 +95,50 @@ type QuoteDraft = {
   senderName: string;
   excerpt: string;
 };
+const MAX_QUOTES = 8;
+type OptimisticSend = {
+  key: string;
+  sessionId: number;
+  content: string;
+  quotes: QuoteDraft[];
+  attachments: Attachment[];
+  status: "sending" | "sent" | "failed";
+  error: string;
+  realMessageId: number | null;
+  createdAt: string;
+  payload: {
+    content: string;
+    sessionId: number;
+    targetMemberIds?: number[];
+    roundKind?: "" | "review" | "synthesis" | "steer" | "template";
+    chainMode?: ChainMode;
+    skillId?: number | null;
+    skillAuto?: boolean;
+    submittedDraft?: string;
+    submittedAttachmentIds?: number[];
+    submittedQuotes?: QuoteDraft[];
+  };
+};
+const quoteKeyOf = (quote: { messageId: number; excerpt: string }) =>
+  `${quote.messageId}:${quote.excerpt}`;
+// 消息上的全部引用（服务端 quotes 数组；旧缓存只有单引用列时合成）。
+function quotesOfMessage(message: Message): {
+  messageId: number;
+  senderName: string;
+  excerpt: string;
+}[] {
+  if (message.quotes && message.quotes.length > 0) return message.quotes;
+  if (message.quoteMessageId !== null && message.quoteExcerpt) {
+    return [
+      {
+        messageId: message.quoteMessageId,
+        senderName: message.quoteSenderName,
+        excerpt: message.quoteExcerpt,
+      },
+    ];
+  }
+  return [];
+}
 type HubStatus = State["hub"];
 
 // Hub 直连状态走 Context（不再用渲染期写入的模块级全局变量）：
@@ -1303,7 +1348,7 @@ function QuoteBlock({
         {toggle}
         <button
           type="button"
-          aria-label="取消引用"
+          aria-label={`取消引用 ${senderName} 的这条`}
           onClick={onClose}
           className="absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full text-[var(--faint)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]"
         >
@@ -6651,7 +6696,13 @@ function AssemblyView({ assembly }: { assembly: Assembly }) {
             : assembly.assemblyMode === "legacy"
               ? " · 旧组装（已回滚）"
               : ""}
-          {assembly.quote?.fullText ? (assembly.quote.fullText.includes("截取前 6000 字") ? " · 引用原文已带上（超长截取前 6000 字）" : " · 引用全文已带上") : ""}
+          {assembly.quotes.length > 0
+            ? ` · 引用 ${assembly.quotes.length} 条原文已带上${assembly.quotes.some((quote) => quote.fullText.includes("截取前")) ? "（超长部分截取并标注）" : ""}`
+            : assembly.quote?.fullText
+              ? assembly.quote.fullText.includes("截取前 6000 字")
+                ? " · 引用原文已带上（超长截取前 6000 字）"
+                : " · 引用全文已带上"
+              : ""}
           {assembly.route === "api" && assembly.nativeRoleCount > 0
             ? ` · 原生多轮 ${assembly.nativeRoleCount} 条`
             : ""}
@@ -6678,18 +6729,27 @@ function AssemblyView({ assembly }: { assembly: Assembly }) {
           裁剪说明：{assembly.trimNote}
         </p>
       )}
-      {assembly.quote && (
-        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-          引用 {assembly.quote.senderName} 的消息：「{assembly.quote.excerpt}」
+      {(assembly.quotes.length > 0
+        ? assembly.quotes
+        : assembly.quote
+          ? [assembly.quote]
+          : []
+      ).map((quote, index, all) => (
+        <p
+          key={`${quote.messageId}:${index}`}
+          className="mt-2 text-xs leading-relaxed text-[var(--dim)]"
+        >
+          引用{all.length > 1 ? ` ${index + 1}/${all.length}` : ""}{" "}
+          {quote.senderName} 的消息：「{quote.excerpt}」
         </p>
-      )}
+      ))}
       {assembly.attachments.length > 0 && (
         <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
           附件 {assembly.attachments.length} 个：
           {assembly.attachments
             .map(
               (attachment) =>
-                `${attachment.filename}（${formatBytes(attachment.sizeBytes)}${attachment.kind === "image" ? "，图片多模态" : attachment.kind === "text" || attachment.hasExtractedText ? "，正文已提取" : "，正文未提取"}）`,
+                `${attachment.filename}（${formatBytes(attachment.sizeBytes)}${attachment.kind === "image" ? (assembly.route === "hub" ? "，Hub 附件解析不了图片（成员看不到图），原图文件由总管转交下载链接/sha256 到本会话，成员下载落工作区校验后以原图为参考" : "，图片多模态内容块随请求发送") : attachment.kind === "text" || attachment.hasExtractedText ? "，正文已提取" : "，正文未提取"}）`,
             )
             .join("、")}
         </p>
@@ -6709,7 +6769,7 @@ function ContextSheet({
   draft,
   targetMembers,
   attachmentIds = [],
-  quote = null,
+  quotes = [],
   onClose,
 }: {
   context: ContextInfo;
@@ -6717,7 +6777,7 @@ function ContextSheet({
   draft: string;
   targetMembers: Member[];
   attachmentIds?: number[];
-  quote?: QuoteDraft | null;
+  quotes?: QuoteDraft[];
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -6738,7 +6798,7 @@ function ContextSheet({
       targetMembers.map((member) => member.id).join(","),
       draft,
       attachmentIds.join(","),
-      quote ? `${quote.messageId}:${quote.excerpt}` : "",
+      quotes.map((quote) => `${quote.messageId}:${quote.excerpt}`).join("|"),
       context.contextScope,
       context.summaryUpdatedAt,
       context.pinnedContext,
@@ -6753,9 +6813,14 @@ function ContextSheet({
         targetMemberIds: targetMembers.map((member) => member.id),
         content: draft.slice(0, 4000),
         attachmentIds,
-        quoteMessageId: quote?.messageId ?? null,
-        quoteExcerpt: quote?.excerpt ?? "",
-        quoteSenderName: quote?.senderName ?? "",
+        quoteMessageId: quotes[0]?.messageId ?? null,
+        quoteExcerpt: quotes[0]?.excerpt ?? "",
+        quoteSenderName: quotes[0]?.senderName ?? "",
+        quotes: quotes.map((quote) => ({
+          messageId: quote.messageId,
+          senderName: quote.senderName,
+          excerpt: quote.excerpt,
+        })),
       }),
   });
 
@@ -7608,7 +7673,13 @@ export function App() {
   const pendingAttachmentsRef = useRef<Record<number, Attachment[]>>({});
   const [dragOver, setDragOver] = useState(false);
   const [openAttachment, setOpenAttachment] = useState<Attachment | null>(null);
-  const [quoteDraft, setQuoteDraft] = useState<QuoteDraft | null>(null);
+  const [quoteDrafts, setQuoteDrafts] = useState<QuoteDraft[]>([]);
+  // 乐观发送：点发送立刻上屏（不等服务端组装/派发返回），输入框
+  // 立刻清空可打下一条；成功后等真实消息进列表再撤下占位，失败
+  // 留在原地可重试/撤回编辑，内容不丢。
+  const [optimisticSends, setOptimisticSends] = useState<OptimisticSend[]>(
+    [],
+  );
   const [highlightedMessageId, setHighlightedMessageId] = useState<
     number | null
   >(null);
@@ -7733,9 +7804,10 @@ export function App() {
                 target.reasoningContent.length > 0),
           ),
         ) ?? false;
-      // 空闲时放慢到 20 秒：getState 是整份状态，手机上频繁拉取
-      // 解析本身就会造成卡顿感；有等待/流式时保持快节奏。
-      return streaming ? 1000 : busy ? 2000 : 20000;
+      // 等待加速（2026-12-20）：有派发在等待/流式时 0.6–0.8 秒
+      // 拉一次，回复一落地就上屏；结构共享合并保证无变化零重
+      // 渲染、打字/面板扣住机制不变，不闪不跳。空闲仍 20 秒。
+      return streaming ? 600 : busy ? 800 : 20000;
     },
   });
 
@@ -8296,6 +8368,7 @@ export function App() {
       chainMode?: ChainMode;
       skillId?: number | null;
       skillAuto?: boolean;
+      quotes?: QuoteDraft[];
     }) =>
       api.enqueueSend({
         sessionId: args.sessionId,
@@ -8304,6 +8377,11 @@ export function App() {
         chainMode: args.chainMode ?? "auto",
         skillId: args.skillId ?? null,
         skillAuto: args.skillAuto ?? true,
+        quotes: (args.quotes ?? []).map((quote) => ({
+          messageId: quote.messageId,
+          senderName: quote.senderName,
+          excerpt: quote.excerpt,
+        })),
       }),
     onSuccess: () => void invalidate(),
     onError: (error, args) => {
@@ -8312,6 +8390,17 @@ export function App() {
           ? prev
           : { ...prev, [args.sessionId]: args.content },
       );
+      if (args.quotes && args.quotes.length > 0) {
+        setQuoteDrafts((prev) => {
+          const keys = new Set(prev.map(quoteKeyOf));
+          return [
+            ...prev,
+            ...(args.quotes ?? []).filter(
+              (quote) => !keys.has(quoteKeyOf(quote)),
+            ),
+          ].slice(0, MAX_QUOTES);
+        });
+      }
       setSendError(humanizeError(error, "排队没存上，内容已放回输入框"));
     },
   });
@@ -8344,6 +8433,22 @@ export function App() {
         });
         if (validTargetIds.length > 0) {
           setSelectedForSession(sessionId, validTargetIds);
+        }
+        if (queued.quotes && queued.quotes.length > 0) {
+          setQuoteDrafts((prev) => {
+            const keys = new Set(prev.map(quoteKeyOf));
+            const restored = queued.quotes
+              .filter((quote) => !keys.has(quoteKeyOf(quote)))
+              .map((quote) => ({
+                sessionId,
+                messageId: quote.messageId,
+                memberId:
+                  messageById.get(quote.messageId)?.memberId ?? null,
+                senderName: quote.senderName,
+                excerpt: quote.excerpt,
+              }));
+            return [...prev, ...restored].slice(0, MAX_QUOTES);
+          });
         }
         if (displayedSessionIdRef.current === sessionId) {
           setSendNotice("已撤回排队消息到输入框，改好再发送。");
@@ -8389,7 +8494,8 @@ export function App() {
       skillAuto?: boolean;
       submittedDraft?: string;
       submittedAttachmentIds?: number[];
-      submittedQuoteMessageId?: number | null;
+      submittedQuotes?: QuoteDraft[];
+      optimisticKey?: string;
     }) =>
       api.sendMessage({
         sessionId: args.sessionId,
@@ -8407,20 +8513,30 @@ export function App() {
             )),
         quoteMessageId: args.keepDraft
           ? null
-          : (args.submittedQuoteMessageId ??
-            (quoteDraft && quoteDraft.sessionId === args.sessionId
-              ? quoteDraft.messageId
-              : null)),
-        quoteExcerpt:
-          !args.keepDraft &&
-          quoteDraft &&
-          quoteDraft.sessionId === args.sessionId &&
-          (args.submittedQuoteMessageId === undefined ||
-            args.submittedQuoteMessageId === quoteDraft.messageId)
-            ? quoteDraft.excerpt
-            : "",
+          : (args.submittedQuotes?.[0]?.messageId ?? null),
+        quoteExcerpt: args.keepDraft
+          ? ""
+          : (args.submittedQuotes?.[0]?.excerpt ?? ""),
+        quotes: args.keepDraft
+          ? []
+          : (args.submittedQuotes ?? []).map((quote) => ({
+              messageId: quote.messageId,
+              senderName: quote.senderName,
+              excerpt: quote.excerpt,
+            })),
       }),
-    onSuccess: (_result, args) => {
+    onSuccess: (result, args) => {
+      if (args.optimisticKey) {
+        // 占位先标已发送，等真实消息进列表后由 effect 撤下，
+        // 不出现「消失一下再回来」的闪烁。
+        setOptimisticSends((prev) =>
+          prev.map((entry) =>
+            entry.key === args.optimisticKey
+              ? { ...entry, status: "sent" as const, realMessageId: result.messageId }
+              : entry,
+          ),
+        );
+      }
       if (!args.keepDraft) {
         // 手动指定技能只对这一条生效，发出后清除。
         setPendingSkill((prev) =>
@@ -8428,6 +8544,7 @@ export function App() {
         );
         // 只清提交时那份草稿；发送期间新打的字保留。清空是程序
         // 化的，不触发 @ 同步取消勾选（已选人数保留给下一条）。
+        // 乐观发送已在提交瞬间清过，这里是兜底（重试/转向等）。
         if (mentionSyncPrevRef.current?.draft === args.submittedDraft) {
           suppressMentionSync(args.sessionId, "");
         }
@@ -8444,14 +8561,18 @@ export function App() {
             (attachment) => !sentIds.has(attachment.id),
           ),
         }));
-        setQuoteDraft((prev) =>
-          prev &&
-          prev.sessionId === args.sessionId &&
-          (args.submittedQuoteMessageId === undefined ||
-            prev.messageId === args.submittedQuoteMessageId)
-            ? null
-            : prev,
+        const sentQuoteKeys = new Set(
+          (args.submittedQuotes ?? []).map(quoteKeyOf),
         );
+        if (sentQuoteKeys.size > 0) {
+          setQuoteDrafts((prev) =>
+            prev.filter(
+              (quote) =>
+                quote.sessionId !== args.sessionId ||
+                !sentQuoteKeys.has(quoteKeyOf(quote)),
+            ),
+          );
+        }
       }
       if (textareaRef.current) textareaRef.current.style.height = "auto";
       setSendError("");
@@ -8461,9 +8582,179 @@ export function App() {
       window.requestAnimationFrame(() => stickToBottomIfNear());
       void invalidate();
     },
-    onError: (error) =>
-      setSendError(humanizeError(error, "没发出去，请再试一次")),
+    onError: (error, args) => {
+      if (args.optimisticKey) {
+        // 失败留在原地：内容/引用/附件都在占位里，可重试或撤回
+        // 编辑，不回填输入框打断正在打的下一条。
+        setOptimisticSends((prev) =>
+          prev.map((entry) =>
+            entry.key === args.optimisticKey
+              ? {
+                  ...entry,
+                  status: "failed" as const,
+                  error: humanizeError(error, "没发出去"),
+                }
+              : entry,
+          ),
+        );
+        return;
+      }
+      setSendError(humanizeError(error, "没发出去，请再试一次"));
+    },
   });
+  // 乐观占位撤下：真实消息已进列表（或已发送超 20 秒兜底）就移除。
+  useEffect(() => {
+    setOptimisticSends((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter(
+        (entry) =>
+          entry.status !== "sent" ||
+          entry.realMessageId === null ||
+          !messageById.has(entry.realMessageId),
+      );
+      return next.length === prev.length ? prev : next;
+    });
+  }, [messageById]);
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setOptimisticSends((prev) => {
+        const cutoff = Date.now() - 20_000;
+        const next = prev.filter(
+          (entry) =>
+            entry.status !== "sent" ||
+            new Date(entry.createdAt).getTime() > cutoff,
+        );
+        return next.length === prev.length ? prev : next;
+      });
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
+  // 提交瞬间：占位上屏 + 输入框/引用/附件立刻清空，服务端组装
+  // 与派发在后台跑，用户不用盯着输入框等。
+  const beginOptimisticSend = (args: {
+    content: string;
+    sessionId: number;
+    submittedDraft: string;
+    submittedAttachments: Attachment[];
+    submittedQuotes: QuoteDraft[];
+    chainMode: ChainMode;
+    skillId: number | null;
+    skillAuto: boolean;
+    roundKind?: "" | "steer";
+  }): string => {
+    const key =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    setOptimisticSends((prev) => [
+      ...prev,
+      {
+        key,
+        sessionId: args.sessionId,
+        content: args.content,
+        quotes: args.submittedQuotes,
+        attachments: args.submittedAttachments,
+        status: "sending" as const,
+        error: "",
+        realMessageId: null,
+        createdAt: new Date().toISOString(),
+        payload: {
+          content: args.content,
+          sessionId: args.sessionId,
+          roundKind: args.roundKind ?? "",
+          chainMode: args.chainMode,
+          skillId: args.skillId,
+          skillAuto: args.skillAuto,
+          submittedDraft: args.submittedDraft,
+          submittedAttachmentIds: args.submittedAttachments.map(
+            (attachment) => attachment.id,
+          ),
+          submittedQuotes: args.submittedQuotes,
+        },
+      },
+    ]);
+    suppressMentionSync(args.sessionId, "");
+    setDrafts((prev) => ({ ...prev, [args.sessionId]: "" }));
+    const sentQuoteKeys = new Set(args.submittedQuotes.map(quoteKeyOf));
+    setQuoteDrafts((prev) =>
+      prev.filter(
+        (quote) =>
+          quote.sessionId !== args.sessionId ||
+          !sentQuoteKeys.has(quoteKeyOf(quote)),
+      ),
+    );
+    const sentIds = new Set(
+      args.submittedAttachments.map((attachment) => attachment.id),
+    );
+    if (sentIds.size > 0) {
+      setPendingAttachments((prev) => ({
+        ...prev,
+        [args.sessionId]: (prev[args.sessionId] ?? []).filter(
+          (attachment) => !sentIds.has(attachment.id),
+        ),
+      }));
+    }
+    setPendingSkill((prev) =>
+      prev && prev.sessionId === args.sessionId ? null : prev,
+    );
+    setSendError("");
+    nearBottomRef.current = true;
+    setNewBelowCount(0);
+    setJumpToBottomVisible(false);
+    window.requestAnimationFrame(() => stickToBottomIfNear());
+    return key;
+  };
+  const retryOptimisticSend = (entry: OptimisticSend) => {
+    setOptimisticSends((prev) =>
+      prev.map((item) =>
+        item.key === entry.key
+          ? { ...item, status: "sending" as const, error: "" }
+          : item,
+      ),
+    );
+    send.mutate({ ...entry.payload, optimisticKey: entry.key });
+  };
+  const recallOptimisticSend = (entry: OptimisticSend) => {
+    setOptimisticSends((prev) =>
+      prev.filter((item) => item.key !== entry.key),
+    );
+    setDrafts((prev) => {
+      const current = prev[entry.sessionId] ?? "";
+      const restored = entry.payload.submittedDraft ?? entry.content;
+      return {
+        ...prev,
+        [entry.sessionId]: current.trim()
+          ? `${restored}\n${current}`
+          : restored,
+      };
+    });
+    if (entry.quotes.length > 0) {
+      setQuoteDrafts((prev) => {
+        const keys = new Set(prev.map(quoteKeyOf));
+        return [
+          ...prev,
+          ...entry.quotes.filter((quote) => !keys.has(quoteKeyOf(quote))),
+        ].slice(0, MAX_QUOTES);
+      });
+    }
+    if (entry.attachments.length > 0) {
+      setPendingAttachments((prev) => ({
+        ...prev,
+        [entry.sessionId]: [
+          ...(prev[entry.sessionId] ?? []),
+          ...entry.attachments.filter(
+            (attachment) =>
+              !(prev[entry.sessionId] ?? []).some(
+                (item) => item.id === attachment.id,
+              ),
+          ),
+        ],
+      }));
+    }
+    if (displayedSessionIdRef.current === entry.sessionId) {
+      window.setTimeout(() => textareaRef.current?.focus(), 0);
+    }
+  };
   const retryHost = useMutation({
     mutationFn: (args: { messageId: number; viaManager?: boolean }) =>
       api.retryHostRequest({
@@ -8690,7 +8981,7 @@ export function App() {
   }, [state.data]);
 
   // Hub 直连同步：打开空间、打开指挥台或审批抽屉时立即同步一次控制台
-  // 数据（额度/审批/任务），之后定时拉取——有待回复时每 2 秒，否则每
+  // 数据（额度/审批/任务），之后定时拉取——有待回复时每 1 秒，否则每
   // 30 秒（与服务端控制台同步节流一致）；新审批最迟约半分钟内出现
   // 在右侧面板，也可点面板上的刷新立即拉。没有新回复落地、也不是
   // 指挥台/抽屉场景时不强制刷新整份状态，避免会话页无故重渲染。
@@ -8706,7 +8997,7 @@ export function App() {
     let cancelled = false;
     const runSync = async (consoleSync: boolean) => {
       if (syncInFlight.current) return;
-      if (Date.now() - lastHubSyncAtRef.current < 1200) return;
+      if (Date.now() - lastHubSyncAtRef.current < 700) return;
       lastHubSyncAtRef.current = Date.now();
       syncInFlight.current = true;
       try {
@@ -8736,7 +9027,7 @@ export function App() {
         // 页面切后台不轮询，回前台靠 getState 轮询与下一次 tick 补上。
         if (!document.hidden) void runSync(false);
       },
-      pendingTotal > 0 ? 2000 : 30000,
+      pendingTotal > 0 ? 1000 : 30000,
     );
     return () => {
       cancelled = true;
@@ -8759,7 +9050,7 @@ export function App() {
     // 合并并发触发：已有 syncDirect 在跑时只记一次待重跑，
     // 不叠多条长请求；服务端 lease 仍是防重底线。
     const runDirect = async () => {
-      if (Date.now() - lastDirectSyncAtRef.current < 1200) return;
+      if (Date.now() - lastDirectSyncAtRef.current < 700) return;
       lastDirectSyncAtRef.current = Date.now();
       if (directSyncRef.current.running) {
         directSyncRef.current.rerun = true;
@@ -8792,7 +9083,7 @@ export function App() {
     void runDirect();
     const timer = window.setInterval(() => {
       if (!document.hidden) void runDirect();
-    }, 2000);
+    }, 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -9379,7 +9670,6 @@ export function App() {
       setSendError("附件还在上传，等一下再发");
       return;
     }
-    if (send.isPending) return;
     if (displayedSessionId === null) {
       setSendError("会话还没加载好，稍等一下再发");
       return;
@@ -9398,9 +9688,17 @@ export function App() {
       );
       return;
     }
-    // 等待生成时发送 = 排队下一条，回复齐了自动发出；想立刻转向
-    // 用输入框旁的「转向补充」。
-    if (hostWaiting && content && currentAttachments.length === 0) {
+    const submittedQuotes = quoteDrafts.filter(
+      (quote) => quote.sessionId === displayedSessionId,
+    );
+    // 等待生成（或上一条还在发送）时发送 = 排队下一条，回复齐了
+    // 自动发出；想立刻转向用输入框旁的「转向补充」。带附件时排队
+    // 不支持，先等这轮结束。
+    if (
+      (hostWaiting || send.isPending) &&
+      content &&
+      currentAttachments.length === 0
+    ) {
       const sessionId = displayedSessionId;
       enqueueSend.mutate({
         sessionId,
@@ -9408,15 +9706,40 @@ export function App() {
         chainMode: submitChainMode,
         skillId: explicitSkill?.id ?? null,
         skillAuto: skillAutoEnabled,
+        quotes: submittedQuotes,
       });
       setPendingSkill(null);
       suppressMentionSync(sessionId, "");
       setDraft("");
+      const queuedQuoteKeys = new Set(submittedQuotes.map(quoteKeyOf));
+      setQuoteDrafts((prev) =>
+        prev.filter(
+          (quote) =>
+            quote.sessionId !== sessionId ||
+            !queuedQuoteKeys.has(quoteKeyOf(quote)),
+        ),
+      );
       setSendError("");
       setSendNotice("已排队（服务端保存）：等这轮回复齐了自动发出，关页面也不丢。");
       refocusComposer();
       return;
     }
+    if (send.isPending && currentAttachments.length > 0) {
+      setSendError("上一条还在发送，带附件的这条稍等一下再发");
+      return;
+    }
+    // 乐观上屏：消息立刻出现在聊天区、输入框立刻清空，服务端
+    // 组装/派发在后台完成，不再盯着输入框等。
+    const optimisticKey = beginOptimisticSend({
+      content,
+      sessionId: displayedSessionId,
+      submittedDraft: draft,
+      submittedAttachments: currentAttachments,
+      submittedQuotes,
+      chainMode: submitChainMode,
+      skillId: explicitSkill?.id ?? null,
+      skillAuto: skillAutoEnabled,
+    });
     send.mutate({
       content,
       sessionId: displayedSessionId,
@@ -9427,10 +9750,8 @@ export function App() {
       submittedAttachmentIds: currentAttachments.map(
         (attachment) => attachment.id,
       ),
-      submittedQuoteMessageId:
-        quoteDraft && quoteDraft.sessionId === displayedSessionId
-          ? quoteDraft.messageId
-          : null,
+      submittedQuotes,
+      optimisticKey,
     });
     refocusComposer();
   };
@@ -9448,13 +9769,25 @@ export function App() {
     if (voiceRef.current?.wantRecording) stopVoice(false);
     const content = draft.trim();
     if (!content || displayedSessionId === null || send.isPending) return;
+    const optimisticKey = beginOptimisticSend({
+      content: `【转向补充】${content}`,
+      sessionId: displayedSessionId,
+      submittedDraft: draft,
+      submittedAttachments: [],
+      submittedQuotes: [],
+      chainMode: "auto",
+      skillId: null,
+      skillAuto: true,
+      roundKind: "steer",
+    });
     send.mutate({
       content: `【转向补充】${content}`,
       sessionId: displayedSessionId,
       roundKind: "steer",
       submittedDraft: draft,
       submittedAttachmentIds: [],
-      submittedQuoteMessageId: null,
+      submittedQuotes: [],
+      optimisticKey,
     });
     refocusComposer();
   };
@@ -10080,11 +10413,24 @@ return true;
     window.setTimeout(() => setCopiedId((current) => (current === message.id ? null : current)), 1600);
   };
 
-  // 引用一条消息（整条或选中的一段）：引用块进输入框上方，发送后
-  // 持久化在新消息上，引用内容标明出处进成员上下文。
+  // 引用一条消息（整条或选中的一段）：引用块进输入框上方，可连续
+  // 引用多条/多段（上限 8，同条同段不重复），逐个可删；发送后全
+  // 部持久化在新消息上，标明出处进成员上下文。
   const startQuote = (draft: QuoteDraft) => {
     setOpenActionMenuId(null);
-    setQuoteDraft(draft);
+    const existing = quoteDrafts.filter(
+      (quote) => quote.sessionId === draft.sessionId,
+    );
+    if (existing.some((quote) => quoteKeyOf(quote) === quoteKeyOf(draft))) {
+      setSendNotice("这段已经引用了，在输入框上方可以看到。");
+    } else if (existing.length >= MAX_QUOTES) {
+      setSendNotice(`一次最多引用 ${MAX_QUOTES} 条，先删掉一条再加。`);
+    } else {
+      setQuoteDrafts((prev) => [...prev, draft]);
+      if (existing.length > 0) {
+        setSendNotice(`已引用 ${existing.length + 1} 条，发送时一起带上。`);
+      }
+    }
     setSelectionQuote(null);
     window.getSelection()?.removeAllRanges();
     textareaRef.current?.focus();
@@ -11141,13 +11487,7 @@ return true;
                   targetNames.length > 0 &&
                   !(targetNames.length === 1 && host && targetNames[0] === host.name);
 
-                const quotedMember =
-                  message.quoteMessageId !== null
-                    ? messageById.get(message.quoteMessageId)
-                    : undefined;
-                const quoteSenderMember = quotedMember?.memberId
-                  ? memberById.get(quotedMember.memberId)
-                  : undefined;
+                const messageQuotes = quotesOfMessage(message);
                 // 第一步显示用户原命令原句（并行组只在第一条上
                 // 显示，其余同组气泡已隐藏）；历史步骤没有原命令
                 // 记录时显示第一步指令行。中间步骤的发送预览从
@@ -11399,6 +11739,16 @@ return true;
                             <span className="text-[11.5px] text-[var(--faint)]">
                               {formatTime(message.createdAt)}
                             </span>
+                            {message.dispatchWaitMs !== null &&
+                              message.generationMs !== null && (
+                                <span
+                                  className="text-[11.5px] text-[var(--faint)]"
+                                  title="派发等待：消息落库到真正开始调用/发进 Hub；生成：模型生成到回复落地"
+                                >
+                                  派发 {(message.dispatchWaitMs / 1000).toFixed(1)}s
+                                  · 生成 {(message.generationMs / 1000).toFixed(1)}s
+                                </span>
+                              )}
                             {message.roundKind === "review" && (
                               <span className="rounded-full bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dim)]">
                                 第二轮互评
@@ -11447,28 +11797,35 @@ return true;
                               ariaSubject={senderDisplayName}
                             />
                           )}
-                          {message.quoteMessageId !== null &&
-                            message.quoteExcerpt && (
-                              <div className="mt-1.5 max-w-[520px]">
+                          {messageQuotes.map((quote) => {
+                            const quoted = messageById.get(quote.messageId);
+                            return (
+                              <div
+                                key={quoteKeyOf(quote)}
+                                className="mt-1.5 max-w-[520px]"
+                              >
                                 <QuoteBlock
                                   senderName={
-                                    message.quoteSenderName === "智谱 GLM"
+                                    quote.senderName === "智谱 GLM"
                                       ? "GLM"
-                                      : message.quoteSenderName
+                                      : quote.senderName
                                   }
-                                  excerpt={message.quoteExcerpt}
-                                  member={quoteSenderMember}
+                                  excerpt={quote.excerpt}
+                                  member={
+                                    quoted?.memberId
+                                      ? memberById.get(quoted.memberId)
+                                      : undefined
+                                  }
                                   onJump={
-                                    quotedMember
+                                    quoted
                                       ? () =>
-                                          jumpToMessage(
-                                            message.quoteMessageId as number,
-                                          )
+                                          jumpToMessage(quote.messageId)
                                       : undefined
                                   }
                                 />
                               </div>
-                            )}
+                            );
+                          })}
                           {message.content && (
                             <div className="mt-1.5">
                               <MarkdownText content={message.content} />
@@ -11676,28 +12033,34 @@ return true;
                             )}
                           </div>
                         )}
-                        {message.quoteMessageId !== null &&
-                          message.quoteExcerpt && (
-                            <div className="mb-1.5 w-full max-w-[85%] sm:max-w-[75%]">
+                        {messageQuotes.map((quote) => {
+                          const quoted = messageById.get(quote.messageId);
+                          return (
+                            <div
+                              key={quoteKeyOf(quote)}
+                              className="mb-1.5 w-full max-w-[85%] sm:max-w-[75%]"
+                            >
                               <QuoteBlock
                                 senderName={
-                                  message.quoteSenderName === "智谱 GLM"
+                                  quote.senderName === "智谱 GLM"
                                     ? "GLM"
-                                    : message.quoteSenderName
+                                    : quote.senderName
                                 }
-                                excerpt={message.quoteExcerpt}
-                                member={quoteSenderMember}
+                                excerpt={quote.excerpt}
+                                member={
+                                  quoted?.memberId
+                                    ? memberById.get(quoted.memberId)
+                                    : undefined
+                                }
                                 onJump={
-                                  quotedMember
-                                    ? () =>
-                                        jumpToMessage(
-                                          message.quoteMessageId as number,
-                                        )
+                                  quoted
+                                    ? () => jumpToMessage(quote.messageId)
                                     : undefined
                                 }
                               />
                             </div>
-                          )}
+                          );
+                        })}
                         {editing?.messageId === message.id ? (
                           <div className="w-full max-w-[85%] rounded-[22px] border border-[var(--border-strong)] bg-[var(--surface)] p-3 shadow-[var(--shadow-composer)] sm:max-w-[75%]">
                             <label
@@ -12082,6 +12445,93 @@ return true;
                 );
               })}
 
+              {optimisticSends
+                .filter((entry) => entry.sessionId === displayedSessionId)
+                .map((entry) => (
+                  <div
+                    key={entry.key}
+                    className="msg-in flex flex-col items-end"
+                    aria-live="polite"
+                  >
+                    {entry.attachments.length > 0 && (
+                      <div className="mb-1.5 flex max-w-[85%] flex-wrap justify-end gap-1.5 sm:max-w-[75%]">
+                        {entry.attachments.map((attachment) =>
+                          attachment.kind === "image" && attachment.url ? (
+                            <span
+                              key={attachment.id}
+                              className="relative w-fit max-w-full overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface-alt)]"
+                            >
+                              <img
+                                src={attachment.url}
+                                alt={attachment.filename}
+                                className="block max-h-[320px] w-auto max-w-[240px] object-contain"
+                              />
+                            </span>
+                          ) : (
+                            <AttachmentCard
+                              key={attachment.id}
+                              attachment={attachment}
+                              onOpen={setOpenAttachment}
+                            />
+                          ),
+                        )}
+                      </div>
+                    )}
+                    {entry.quotes.map((quote) => (
+                      <div
+                        key={quoteKeyOf(quote)}
+                        className="mb-1.5 w-full max-w-[85%] sm:max-w-[75%]"
+                      >
+                        <QuoteBlock
+                          senderName={quote.senderName}
+                          excerpt={quote.excerpt}
+                          member={
+                            quote.memberId
+                              ? memberById.get(quote.memberId)
+                              : undefined
+                          }
+                        />
+                      </div>
+                    ))}
+                    {entry.content && (
+                      <div
+                        className={`max-w-[85%] rounded-[22px] bg-[var(--user-bubble)] px-4 py-2.5 text-[15.5px] leading-[1.65] break-words whitespace-pre-wrap sm:max-w-[75%] ${
+                          entry.status === "sending" ? "opacity-70" : ""
+                        }`}
+                      >
+                        <InlineText content={entry.content} />
+                      </div>
+                    )}
+                    <div className="mt-1.5 flex flex-wrap items-center justify-end gap-x-3 gap-y-0.5 px-1 text-xs text-[var(--faint)]">
+                      {entry.status === "sending" && <span>发送中…</span>}
+                      {entry.status === "sent" && <span>已发送</span>}
+                      {entry.status === "failed" && (
+                        <>
+                          <span className="text-[var(--warn)]">
+                            没发出去：{entry.error}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`重试发送这条消息：${entry.content.slice(0, 40)}`}
+                            onClick={() => retryOptimisticSend(entry)}
+                            className="font-medium text-[var(--accent-deep)]"
+                          >
+                            重试
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`撤回这条没发出去的消息回输入框编辑：${entry.content.slice(0, 40)}`}
+                            onClick={() => recallOptimisticSend(entry)}
+                            className="font-medium text-[var(--accent-deep)]"
+                          >
+                            撤回编辑
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+
               {hostWaiting && waitingRows.length > 0 && (
                 <div className="space-y-3" aria-live="polite">
                   {waitingSummary.length >= 2 && (
@@ -12458,6 +12908,9 @@ return true;
                       onClick={() => recallQueuedSend(queued)}
                       className="min-w-0 truncate text-left disabled:opacity-50"
                     >
+                      {queued.quotes && queued.quotes.length > 0
+                        ? `引用 ${queued.quotes.length} 条 · `
+                        : ""}
                       {queued.content}
                       {queued.status === "failed" ? "（发送失败）" : ""}
                     </button>
@@ -13026,18 +13479,68 @@ return true;
                   : "border-[var(--border)]"
               }`}
             >
-              {quoteDraft && quoteDraft.sessionId === displayedSessionId && (
-                <div className="px-1 pt-0.5 pb-1.5">
-                  <QuoteBlock
-                    senderName={quoteDraft.senderName}
-                    excerpt={quoteDraft.excerpt}
-                    member={
-                      quoteDraft.memberId
-                        ? memberById.get(quoteDraft.memberId)
-                        : undefined
-                    }
-                    onClose={() => setQuoteDraft(null)}
-                  />
+              {quoteDrafts.some(
+                (quote) => quote.sessionId === displayedSessionId,
+              ) && (
+                <div className="space-y-1.5 px-1 pt-0.5 pb-1.5">
+                  {quoteDrafts.filter(
+                    (quote) => quote.sessionId === displayedSessionId,
+                  ).length > 1 && (
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-xs font-medium text-[var(--dim)]">
+                        引用{" "}
+                        {
+                          quoteDrafts.filter(
+                            (quote) =>
+                              quote.sessionId === displayedSessionId,
+                          ).length
+                        }{" "}
+                        条 · 发送时全部带上
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="取消全部引用"
+                        onClick={() =>
+                          setQuoteDrafts((prev) =>
+                            prev.filter(
+                              (quote) =>
+                                quote.sessionId !== displayedSessionId,
+                            ),
+                          )
+                        }
+                        className="text-xs font-medium text-[var(--dim)] transition-colors hover:text-[var(--text)]"
+                      >
+                        全部取消
+                      </button>
+                    </div>
+                  )}
+                  {quoteDrafts
+                    .filter(
+                      (quote) => quote.sessionId === displayedSessionId,
+                    )
+                    .map((quote) => (
+                      <QuoteBlock
+                        key={quoteKeyOf(quote)}
+                        senderName={quote.senderName}
+                        excerpt={quote.excerpt}
+                        member={
+                          quote.memberId
+                            ? memberById.get(quote.memberId)
+                            : undefined
+                        }
+                        onClose={() =>
+                          setQuoteDrafts((prev) =>
+                            prev.filter(
+                              (item) =>
+                                !(
+                                  item.sessionId === quote.sessionId &&
+                                  quoteKeyOf(item) === quoteKeyOf(quote)
+                                ),
+                            ),
+                          )
+                        }
+                      />
+                    ))}
                 </div>
               )}
               {(currentAttachments.length > 0 || uploading) && (
@@ -13402,16 +13905,18 @@ return true;
                 </button>
                 <button
                   type="button"
-                  aria-label={hostWaiting ? "排队发送下一条" : "发送消息"}
+                  aria-label={
+                    hostWaiting || send.isPending
+                      ? "排队发送下一条"
+                      : "发送消息"
+                  }
                   disabled={
-                    send.isPending ||
                     uploading ||
                     (!draft.trim() && currentAttachments.length === 0)
                   }
                   onClick={submit}
                   className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-colors ${
                     (draft.trim() || currentAttachments.length > 0) &&
-                    !send.isPending &&
                     !uploading
                       ? "bg-[var(--text)] text-[var(--bg)] hover:opacity-85"
                       : "bg-[var(--surface-alt)] text-[var(--faint)]"
@@ -13657,11 +14162,9 @@ return true;
             isApiMember(member),
           )}
           attachmentIds={currentAttachments.map((attachment) => attachment.id)}
-          quote={
-            quoteDraft && quoteDraft.sessionId === displayedSessionId
-              ? quoteDraft
-              : null
-          }
+          quotes={quoteDrafts.filter(
+            (quote) => quote.sessionId === displayedSessionId,
+          )}
           onClose={() => setContextOpen(false)}
         />
       )}

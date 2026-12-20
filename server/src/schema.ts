@@ -293,6 +293,11 @@ export const messages = sqliteTable("messages", {
   quoteMessageId: integer("quote_message_id"),
   quoteSenderName: text("quote_sender_name").notNull().default(""),
   quoteExcerpt: text("quote_excerpt").notNull().default(""),
+  quotesJson: text("quotes_json").notNull().default(""),
+  // 多引用（2026-12-20）：一条消息可引用多条/多段，JSON 数组
+  // [{messageId,senderName,excerpt}]（上限 8）。上面三个单引用列
+  // 保留为第一条引用的镜像，旧路径（生图提炼/导出）不破；新路径
+  // 一律读 quotesJson，空时回退单引用列（历史消息）。
   // 发送时实际组装的上下文快照（仅调用外部模型的 user 消息）：JSON，
   // 含范围、每位被叫成员的摘要/置顶/原文条数/估算 token 与组装后
   // 完整文本，供「发送预览」点开查看，也让队列按当时组装的原文发送，
@@ -486,6 +491,9 @@ export const hubDispatches = sqliteTable("hub_dispatches", {
   followUpClosedAt: integer("follow_up_closed_at", {
     mode: "timestamp_ms",
   }),
+  // 派发真正发进 Hub 的时刻（POST 成功）：回复耗时小字据此拆
+  // 「派发等待」（用户消息落库→发进 Hub）与「模型生成+同步」。
+  sentAt: integer("sent_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -634,6 +642,9 @@ export const queuedSends = sqliteTable("queued_sends", {
   // 为是否允许按触发词自动匹配（用户在预览处关掉时为 false）。
   skillId: integer("skill_id"),
   skillAuto: integer("skill_auto", { mode: "boolean" }).notNull().default(true),
+  // 排队时带的多引用（JSON 同 messages.quotes_json）：发出时原样
+  // 带上，不再像旧版排队把引用丢掉。撤回编辑时也恢复到输入框。
+  quotesJson: text("quotes_json").notNull().default(""),
   status: text("status", {
     enum: ["pending", "sending", "sent", "cancelled", "failed"],
   })

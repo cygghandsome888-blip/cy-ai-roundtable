@@ -232,6 +232,20 @@
       "when": 1797739520677,
       "tag": "0033_summary_requested_at_and_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1797741110956,
+      "tag": "0034_multi_quote_replies",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1797741426574,
+      "tag": "0035_hub_dispatch_sent_at_for_timing",
+      "breakpoints": true
     }
   ]
 }
