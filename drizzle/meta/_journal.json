@@ -1,0 +1,230 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797592271048,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797592271048,
+      "tag": "0002_roundtable_members_and_messages",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797592763549,
+      "tag": "0003_add_sessions_for_multi_conversation",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797598287543,
+      "tag": "0004_add_member_account_name_for_three_muse_seats",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797598397947,
+      "tag": "0005_add_command_console_approvals_tasks_soul_and_sync_fields",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797599633525,
+      "tag": "0006_hub_direct_connection_config_dispatches_and_sync_ids",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797601399956,
+      "tag": "0007_member_model_options_and_per_message_model_snapshot",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797601601631,
+      "tag": "0008_per_session_model_selections_and_reply_model_label",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797604279656,
+      "tag": "0009_context_management_pinned_summary_scope_snapshot",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797604655115,
+      "tag": "0010_message_attachments",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797605655390,
+      "tag": "0011_message_quote_reply",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797606594835,
+      "tag": "0012_api_direct_keys_and_dispatches",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797606996230,
+      "tag": "0013_edit_regenerate_fork_stop",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1797611799712,
+      "tag": "0014_four_batches_streaming_usage_governance",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1797656409789,
+      "tag": "0015_context_window_summary_versions_global_background_queued_sends_recall_fts",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1797657352948,
+      "tag": "0016_agent_tools_loop_search_config",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1797661846492,
+      "tag": "0017_chain_pipeline_runs_and_steps",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1797663848200,
+      "tag": "0018_queued_sends_chain_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1797667223468,
+      "tag": "0019_chain_dispatch_idempotency_and_dedupe_cleanup",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1797670033521,
+      "tag": "0020_dispatch_lease_and_reply_binding",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1797670468871,
+      "tag": "0021_member_hub_agent_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1797670895264,
+      "tag": "0022_skills_library_and_message_skill_snapshot",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1797679546358,
+      "tag": "0023_autonomous_discussion_runs_and_turns",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1797683204876,
+      "tag": "0024_dedupe_hub_failure_notes",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1797683386077,
+      "tag": "0025_dedupe_hub_failure_notes_by_session",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1797687581448,
+      "tag": "0026_hub_dispatch_multi_message_follow_up",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1797687727487,
+      "tag": "0027_close_unbound_historical_hub_dispatches",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1797688741588,
+      "tag": "0028_hub_sync_audit_cleanup_and_direct_session_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1797695917616,
+      "tag": "0029_image_generation_idempotency_claims",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1797695917616,
+      "tag": "0030_member_session_context_ledger_shadow",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1797696447794,
+      "tag": "0031_image_regen_background_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1797698040486,
+      "tag": "0032_member_identity_docs",
+      "breakpoints": true
+    }
+  ]
+}

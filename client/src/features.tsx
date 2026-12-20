@@ -1,0 +1,1419 @@
+// Roundtable feature surfaces added in the four-batch upgrade:
+// slash commands, discussion templates, Cmd+K command palette,
+// generated-image gallery, side-by-side reply comparison and the
+// keyboard-shortcut help sheet. Kept out of App.tsx so the main file
+// stops growing; everything here is menu/panel UI, no resident rows.
+
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, type ApiResponse } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+
+const FIELDS = actionFields<typeof Actions>();
+
+type State = ApiResponse<typeof api, "getState">;
+export type Member = State["members"][number];
+export type Message = State["messages"][number];
+export type Session = State["sessions"][number];
+export type Skill = State["skills"][number];
+export type Discussion = State["discussions"][number];
+
+// 技能自动匹配预览（与服务端 matchSkill 同规则，改一处改两处）：
+// 技能名出现在草稿里算强匹配，触发词按词长计分，最高分胜。
+export function matchSkillPreview(
+skills: Skill[],
+text: string,
+): Skill | null {
+const haystack = text.toLowerCase();
+if (!haystack.trim()) return null;
+let best: Skill | null = null;
+let bestScore = 0;
+for (const skill of skills) {
+if (!skill.enabled || skill.kind !== "skill") continue;
+let score = 0;
+if (skill.name && haystack.includes(skill.name.toLowerCase())) {
+score += 100;
+}
+for (const trigger of skill.triggers) {
+const needle = trigger.trim().toLowerCase();
+if (needle && haystack.includes(needle)) {
+score += needle.length * 2;
+}
+}
+if (
+score > bestScore ||
+(score === bestScore && score > 0 && best !== null && skill.sortOrder < best.sortOrder)
+) {
+best = skill;
+bestScore = score;
+}
+}
+return bestScore > 0 ? best : null;
+}
+
+export const SLASH_COMMANDS: {
+name: string;
+args: string;
+hint: string;
+}[] = [
+{ name: "compact", args: "", hint: "压缩当前会话上下文"},
+{ name: "fork", args: "[标题]", hint: "分支整个会话"},
+{ name: "model", args: "[成员]", hint: "选择成员模型"},
+{ name: "context", args: "", hint: "打开上下文面板"},
+{ name: "export", args: "[md|json]", hint: "导出当前会话"},
+{ name: "clear", args: "", hint: "清空当前会话记录"},
+{ name: "review", args: "", hint: "第二轮互评：成员看彼此回复后反驳补充"},
+{ name: "synthesis", args: "", hint: "总管综合：共识 / 分歧 / 建议结论"},
+{ name: "debate", args: "[on|off]", hint: "第二轮互评自动开关（默认关）"},
+{ name: "discuss", args: "[话题]", hint: "开启自主讨论：总管主持、多轮交锋、总结表态"},
+{ name: "tools", args: "[on|off]", hint: "联网/工具开关：搜索/天气/汇率/计算等只读工具（默认关）"},
+{ name: "skill", args: "[名称]", hint: "为下一条消息指定技能包（外部模型生效）"},
+{ name: "skills", args: "", hint: "打开指挥台技能包管理"},
+{ name: "template", args: "[名称]", hint: "讨论模板：头脑风暴 / 评审 / 决策 / 代码审查"},
+{ name: "gallery", args: "", hint: "生成图画廊"},
+{ name: "search", args: "[关键词]", hint: "打开命令面板搜索"},
+{ name: "help", args: "", hint: "快捷键与命令帮助"},
+];
+
+export type DiscussionTemplate = {
+name: string;
+hint: string;
+// Vendor keywords matched against member names to preselect seats.
+seats: string[];
+prompt: string;
+};
+
+export const TEMPLATES: DiscussionTemplate[] = [
+{
+name: "头脑风暴",
+hint: "多角度发散，先不评判",
+seats: ["Gemini", "GLM", "DeepSeek", "OpenAI"],
+prompt:
+"请围绕下面的主题各自发散：先不评判对错，每人给出至少 5 个不同角度的想法，标出你最看好的一个并说理由。主题是：",
+},
+{
+name: "评审",
+hint: "挑问题、给修改建议",
+seats: ["GLM", "DeepSeek", "OpenAI"],
+prompt:
+"请评审下面的方案/文本：先指出最关键的 3 个问题（按严重程度排序），再给出可执行的修改建议，最后给一个总体判断。内容是：",
+},
+{
+name: "决策",
+hint: "利弊、风险、建议结论",
+seats: ["Gemini", "GLM", "OpenAI"],
+prompt:
+"请帮我做这个决定：列出每个选项的利弊与主要风险，说明你推荐哪一个、为什么，以及什么情况下应该改选另一个。问题是：",
+},
+{
+name: "代码审查",
+hint: "bug、安全、性能",
+seats: ["DeepSeek", "GLM", "OpenAI"],
+prompt:
+"请审查下面的代码：优先找 bug 与安全问题，其次性能与可维护性；每个问题标出位置、影响和修复写法。代码是：\n",
+},
+];
+
+export function routeLabel(route: string): string {
+switch (route) {
+case "api-direct":
+return "API 直连";
+case "hub":
+return "Hub 直连";
+case "relay":
+return "总管中转";
+case "host":
+return "总管";
+default:
+return "";
+}
+}
+
+export function usageLabel(message: Message): string {
+const parts: string[] = [];
+if (message.usageInputTokens!== null || message.usageOutputTokens!== null) {
+parts.push(
+`入 ${message.usageInputTokens?? "?"} · 出 ${message.usageOutputTokens?? "?"} token`,
+);
+} else if (message.usageTotalTokens!== null) {
+parts.push(`${message.usageTotalTokens} token`);
+}
+if (message.durationMs!== null) {
+parts.push(
+message.durationMs >= 1000
+? `${(message.durationMs / 1000).toFixed(1)} 秒`
+: `${message.durationMs} ms`,
+);
+}
+const route = routeLabel(message.route);
+if (route) parts.push(route);
+return parts.join(" · ");
+}
+
+// 健康文案只认真实调用：存 Key 时的模型列表验证不算成功。没真实
+// 调用过就直说「Key 已验证 · 未真实调用」，真实成功后才出现
+// 「最近一次成功 + 平均耗时」。
+export function healthLabel(member: Member): string {
+if (member.apiCredentialBroken) {
+return "直连凭据已失效 · 自动走总管中转 · 指挥台重填 Key 恢复直连";
+}
+if (!member.apiDirect && member.apiDirectSuccessCount === 0 && member.apiDirectFailCount === 0) {
+return "";
+}
+if (member.apiDirectSuccessCount === 0 && member.apiDirectFailCount === 0) {
+return member.apiDirectLastError
+? `最近失败：${member.apiDirectLastError.slice(0, 60)}`
+: "Key 已验证 · 未真实调用";
+}
+const parts: string[] = [];
+if (member.apiDirectSuccessCount > 0 && !member.apiDirectLastError) {
+parts.push("最近一次成功");
+}
+if (member.apiDirectAvgMs!== null && member.apiDirectSuccessCount > 0) {
+parts.push(
+`平均 ${(member.apiDirectAvgMs / 1000).toFixed(1)} 秒`,
+);
+}
+parts.push(
+`成功 ${member.apiDirectSuccessCount} · 失败 ${member.apiDirectFailCount}`,
+);
+if (member.apiDirectLastError) {
+parts.push(`最近失败：${member.apiDirectLastError.slice(0, 60)}`);
+}
+return parts.join(" · ");
+}
+
+export function downloadText(filename: string, content: string, mimeType: string) {
+const blob = new Blob([content], { type: `${mimeType};charset=utf-8`});
+const url = URL.createObjectURL(blob);
+const anchor = document.createElement("a");
+anchor.href = url;
+anchor.download = filename;
+document.body.appendChild(anchor);
+anchor.click();
+anchor.remove();
+window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+function Sheet({
+label,
+onClose,
+children,
+wide = false,
+}: {
+label: string;
+onClose: () => void;
+children: ReactNode;
+wide?: boolean;
+}) {
+useEffect(() => {
+const onKey = (event: KeyboardEvent) => {
+if (event.key === "Escape") onClose();
+};
+window.addEventListener("keydown", onKey);
+return () => window.removeEventListener("keydown", onKey);
+}, [onClose]);
+return (
+<div
+className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 backdrop-blur-[2px] sm:items-center sm:p-6"
+role="dialog"
+aria-modal="true"
+aria-label={label}
+>
+<button
+type="button"
+aria-label={`关闭${label}`}
+className="absolute inset-0 h-full w-full cursor-default hover:bg-transparent hover:bg-none active:bg-transparent active:bg-none"
+onClick={onClose}
+/>
+<div
+className={`panel-in relative max-h-[92dvh] w-full overflow-y-auto rounded-t-[24px] border border-[var(--border)] bg-[var(--surface)] p-5 pb-safe shadow-[var(--shadow-pop)] sm:rounded-[24px] sm:pb-5 ${
+wide? "max-w-4xl": "max-w-lg"
+}`}
+>
+{children}
+</div>
+</div>
+);
+}
+
+export function HelpSheet({ onClose}: { onClose: () => void}) {
+const shortcuts: [string, string][] = [
+["⌘K / Ctrl+K", "命令面板：搜会话、消息、成员与动作"],
+["⌘/ 或 /help", "打开本帮助"],
+["Enter", "发送（等待生成时排队下一条）"],
+["Shift+Enter", "换行"],
+["@成员", "指定回复者（打 @ 弹菜单，↑↓ 选择）"],
+["/命令", "斜杠命令（见下方）"],
+["↑（输入框为空）", "编辑上一条问题并重新生成"],
+["Esc", "关闭菜单 / 取消编辑"],
+["拖动左栏分隔线", "调整会话区与成员区比例，双击恢复默认"],
+];
+return (
+<Sheet label="快捷键与命令帮助" onClose={onClose}>
+<h2 className="font-display text-xl font-semibold">快捷键与命令</h2>
+<div className="mt-4 space-y-1.5">
+{shortcuts.map(([key, hint]) => (
+<div key={key} className="flex items-baseline gap-3 text-sm">
+<kbd className="w-36 shrink-0 rounded-md bg-[var(--surface-alt)] px-2 py-0.5 text-center text-[13px] font-medium">
+{key}
+</kbd>
+<span className="text-[var(--dim)]">{hint}</span>
+</div>
+))}
+</div>
+<h3 className="mt-6 text-sm font-semibold">斜杠命令</h3>
+<div className="mt-2 space-y-1.5">
+{SLASH_COMMANDS.map((command) => (
+<div key={command.name} className="flex items-baseline gap-3 text-sm">
+<code className="w-36 shrink-0 rounded-md bg-[var(--surface-alt)] px-2 py-0.5 text-center text-[13px]">
+/{command.name}
+{command.args? ` ${command.args}`: ""}
+</code>
+<span className="text-[var(--dim)]">{command.hint}</span>
+</div>
+))}
+</div>
+<button
+type="button"
+onClick={onClose}
+className="mt-6 w-full rounded-full border border-[var(--border)] py-2.5 text-[15px] font-medium transition-colors hover:bg-[var(--surface-alt)]"
+>
+关闭
+</button>
+</Sheet>
+);
+}
+
+export type PaletteAction = {
+id: string;
+label: string;
+hint: string;
+run: () => void;
+};
+
+export function CommandPalette({
+sessions,
+members,
+actions,
+initialQuery,
+onClose,
+onOpenSession,
+onOpenMember,
+onJumpMessage,
+}: {
+sessions: Session[];
+members: Member[];
+actions: PaletteAction[];
+initialQuery: string;
+onClose: () => void;
+onOpenSession: (session: Session) => void;
+onOpenMember: (member: Member) => void;
+onJumpMessage: (sessionId: number, messageId: number) => void;
+}) {
+const [query, setQuery] = useState(initialQuery);
+const [debounced, setDebounced] = useState(initialQuery);
+useEffect(() => {
+const timer = window.setTimeout(() => setDebounced(query.trim()), 250);
+return () => window.clearTimeout(timer);
+}, [query]);
+const search = useQuery({
+queryKey: ["roundtable-search", debounced],
+queryFn: () => api.searchMessages({ query: debounced, limit: 30}),
+enabled: debounced.length >= 2,
+});
+const needle = query.trim().toLowerCase();
+const matchedSessions = useMemo(
+() =>
+sessions
+.filter(
+(session) =>
+!needle ||
+session.title.toLowerCase().includes(needle) ||
+session.lastMessagePreview.toLowerCase().includes(needle),
+)
+.slice(0, 8),
+[sessions, needle],
+);
+const matchedMembers = useMemo(
+() =>
+members
+.filter(
+(member) =>
+member.kind === "ai" &&
+(!needle ||
+member.name.toLowerCase().includes(needle) ||
+member.role.toLowerCase().includes(needle)),
+)
+.slice(0, 6),
+[members, needle],
+);
+const matchedActions = useMemo(
+() =>
+actions.filter(
+(action) =>
+!needle ||
+action.label.toLowerCase().includes(needle) ||
+action.hint.toLowerCase().includes(needle),
+),
+[actions, needle],
+);
+const rowClass =
+"flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-[var(--surface-alt)]";
+return (
+<div
+className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 px-3 pt-[10dvh] backdrop-blur-[2px]"
+role="dialog"
+aria-modal="true"
+aria-label="命令面板"
+>
+<button
+type="button"
+aria-label="关闭命令面板"
+className="absolute inset-0 h-full w-full cursor-default hover:bg-transparent hover:bg-none active:bg-transparent active:bg-none"
+onClick={onClose}
+/>
+<div className="panel-in relative w-full max-w-xl overflow-hidden rounded-3xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-pop)]">
+<input
+{...FIELDS.searchMessages.query}
+autoFocus
+value={query}
+onChange={(event) => setQuery(event.target.value)}
+onKeyDown={(event) => {
+if (event.key === "Escape") onClose();
+if (event.key === "Enter") {
+const first =
+matchedSessions[0]??
+null;
+if (first) {
+onOpenSession(first);
+onClose();
+}
+}
+}}
+aria-label="搜索会话、消息、成员或动作"
+placeholder="搜会话、消息、成员，或输入动作…"
+className="w-full border-b border-[var(--border)] bg-transparent px-5 py-4 text-base outline-none placeholder:text-[var(--faint)]"
+/>
+<div className="max-h-[62dvh] overflow-y-auto p-2">
+{matchedActions.length > 0 && (
+<>
+<p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
+动作
+</p>
+{matchedActions.map((action) => (
+<button
+key={action.id}
+type="button"
+aria-label={`执行动作：${action.label}`}
+onClick={() => {
+onClose();
+action.run();
+}}
+className={rowClass}
+>
+<span className="min-w-0 flex-1">
+<span className="block truncate text-[15px] font-medium">
+{action.label}
+</span>
+<span className="block truncate text-[13px] text-[var(--dim)]">
+{action.hint}
+</span>
+</span>
+</button>
+))}
+</>
+)}
+{matchedSessions.length > 0 && (
+<>
+<p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
+会话
+</p>
+{matchedSessions.map((session) => (
+<button
+key={session.id}
+type="button"
+aria-label={`打开会话 ${session.title}`}
+onClick={() => {
+onOpenSession(session);
+onClose();
+}}
+className={rowClass}
+>
+<span className="min-w-0 flex-1">
+<span className="block truncate text-[15px] font-medium">
+{session.pinned ? "置顶 · " : ""}
+{session.title}
+{session.archived? "（已归档）": ""}
+</span>
+<span className="block truncate text-[13px] text-[var(--dim)]">
+{session.lastMessagePreview || "暂无消息"}
+</span>
+</span>
+</button>
+))}
+</>
+)}
+{debounced.length >= 2 && (
+<>
+<p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
+消息{search.isPending? "（搜索中…）": ""}
+</p>
+{(search.data?.results?? []).map((result) => (
+<button
+key={result.messageId}
+type="button"
+aria-label={`跳到会话 ${result.sessionTitle} 里的消息：${result.excerpt.slice(0, 40)}`}
+onClick={() => {
+onJumpMessage(result.sessionId, result.messageId);
+onClose();
+}}
+className={rowClass}
+>
+<span className="min-w-0 flex-1">
+<span className="block truncate text-[15px]">
+{result.excerpt}
+</span>
+<span className="block truncate text-[13px] text-[var(--dim)]">
+{result.senderName} · {result.sessionTitle}
+</span>
+</span>
+</button>
+))}
+{!search.isPending && (search.data?.results.length?? 0) === 0 && (
+<p className="px-3 py-2 text-sm text-[var(--dim)]">
+没有消息包含「{debounced}」。
+</p>
+)}
+</>
+)}
+{matchedMembers.length > 0 && (
+<>
+<p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
+成员
+</p>
+{matchedMembers.map((member) => (
+<button
+key={member.id}
+type="button"
+aria-label={`打开成员 ${member.name}`}
+onClick={() => {
+onOpenMember(member);
+onClose();
+}}
+className={rowClass}
+>
+<span className="min-w-0 flex-1">
+<span className="block truncate text-[15px] font-medium">
+{member.name}
+</span>
+<span className="block truncate text-[13px] text-[var(--dim)]">
+{member.role}
+</span>
+</span>
+</button>
+))}
+</>
+)}
+</div>
+</div>
+</div>
+);
+}
+
+export function GallerySheet({
+onClose,
+onUseAsReference,
+onOpenSession,
+}: {
+onClose: () => void;
+onUseAsReference: (attachmentId: number) => void;
+onOpenSession: (sessionId: number, messageId: number) => void;
+}) {
+const gallery = useQuery({
+queryKey: ["roundtable-gallery"],
+queryFn: () => api.listGallery({ limit: 120}),
+});
+const items = gallery.data?.items?? [];
+return (
+<Sheet label="生成图画廊" onClose={onClose} wide>
+<h2 className="font-display text-xl font-semibold">生成图画廊</h2>
+<p className="mt-1 text-sm text-[var(--dim)]">
+成员生成与 Hub 回复的图片都在这里；点「作参考图」把它带回当前会话输入框再改。
+</p>
+{gallery.isPending && (
+<p className="py-10 text-center text-sm text-[var(--dim)]">正在加载画廊…</p>
+)}
+{!gallery.isPending && items.length === 0 && (
+<p className="py-10 text-center text-sm text-[var(--dim)]">
+还没有生成图。@OpenAI生图 或 @Gemini生图 描述画面，第一张就会出现在这里。
+</p>
+)}
+<div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
+{items.map((item) => (
+<figure
+key={item.attachmentId}
+className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--bg)]"
+>
+<button
+type="button"
+aria-label={`回到会话 ${item.sessionTitle} 查看这张图`}
+onClick={() => {
+onOpenSession(item.sessionId, item.messageId);
+onClose();
+}}
+className="block w-full"
+>
+<img
+src={item.url}
+alt={item.filename}
+className="aspect-square w-full object-cover"
+loading="lazy"
+/>
+</button>
+<figcaption className="px-3 py-2">
+<p className="truncate text-[13px] font-medium">
+{item.senderName}
+{item.senderModel? (
+<span className="ml-1.5 text-[11px] font-normal text-[var(--faint)]">
+{item.senderModel}
+</span>
+): null}
+</p>
+<p className="truncate text-xs text-[var(--dim)]">
+{item.sessionTitle}
+</p>
+<div className="mt-1.5 flex gap-2">
+<button
+type="button"
+aria-label={`把 ${item.filename} 作参考图带回输入框`}
+onClick={() => onUseAsReference(item.attachmentId)}
+className="rounded-full border border-[var(--border)] px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--surface-alt)]"
+>
+作参考图
+</button>
+<a
+href={item.url}
+download={item.filename}
+aria-label={`下载 ${item.filename}`}
+className="rounded-full border border-[var(--border)] px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--surface-alt)]"
+>
+下载
+</a>
+</div>
+</figcaption>
+</figure>
+))}
+</div>
+<button
+type="button"
+onClick={onClose}
+className="mt-5 w-full rounded-full border border-[var(--border)] py-2.5 text-[15px] font-medium transition-colors hover:bg-[var(--surface-alt)]"
+>
+关闭
+</button>
+</Sheet>
+);
+}
+
+export function CompareSheet({
+question,
+replies,
+renderContent,
+onPick,
+onClose,
+}: {
+question: Message;
+replies: Message[];
+renderContent: (message: Message) => ReactNode;
+onPick: (message: Message) => void;
+onClose: () => void;
+}) {
+const [questionExpanded, setQuestionExpanded] = useState(false);
+const longQuestion =
+question.content.length > 120 || question.content.split("\n").length > 2;
+return (
+<Sheet label="多回复并排对比" onClose={onClose} wide>
+<h2 className="font-display text-xl font-semibold">并排对比</h2>
+<p
+className={`mt-1 text-sm break-words whitespace-pre-wrap text-[var(--dim)] ${longQuestion && !questionExpanded ? "line-clamp-2" : ""}`}
+>
+问题：{question.content}
+</p>
+{longQuestion && (
+<button
+type="button"
+aria-expanded={questionExpanded}
+aria-label={`${questionExpanded ? "收起" : "展开"}对比的问题全文`}
+onClick={() => setQuestionExpanded((prev) => !prev)}
+className="mt-0.5 inline-flex items-center gap-0.5 text-xs font-medium text-[var(--accent-deep)] transition-opacity hover:opacity-75"
+>
+{questionExpanded ? "收起" : "展开"}
+<span
+aria-hidden="true"
+className={`inline-flex transition-transform duration-200 motion-reduce:transition-none ${questionExpanded ? "rotate-180" : ""}`}
+>
+<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+<path d="m6 9 6 6 6-6" />
+</svg>
+</span>
+</button>
+)}
+<div
+className="mt-4 grid gap-3"
+style={{
+gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, 260px), 1fr))`,
+}}
+>
+{replies.map((reply) => (
+<article
+key={reply.id}
+className={`rounded-2xl border p-4 ${
+reply.picked
+? "border-[var(--accent)] bg-[color-mix(in_srgb,var(--accent)_6%,transparent)]"
+: "border-[var(--border)] bg-[var(--bg)]"
+}`}
+>
+<header className="flex flex-wrap items-baseline gap-x-2">
+<span className="text-sm font-semibold">{reply.senderName}</span>
+{reply.senderModel && (
+<span className="text-[11px] text-[var(--faint)]">
+{reply.senderModel}
+</span>
+)}
+{reply.picked && (
+<span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-white">
+已选优
+</span>
+)}
+</header>
+{usageLabel(reply) && (
+<p className="mt-0.5 text-[11px] text-[var(--faint)]">
+{usageLabel(reply)}
+</p>
+)}
+<div className="mt-2 max-h-[46dvh] overflow-y-auto pr-1">
+{renderContent(reply)}
+</div>
+<button
+type="button"
+aria-label={
+reply.picked
+? `取消 ${reply.senderName} 的选优标记`
+: `把 ${reply.senderName} 的回复标为最佳`
+}
+onClick={() => onPick(reply)}
+className="mt-3 rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] font-medium transition-colors hover:bg-[var(--surface-alt)]"
+>
+{reply.picked? "取消选优": "标为最佳"}
+</button>
+</article>
+))}
+</div>
+<button
+type="button"
+onClick={onClose}
+className="mt-5 w-full rounded-full border border-[var(--border)] py-2.5 text-[15px] font-medium transition-colors hover:bg-[var(--surface-alt)]"
+>
+关闭
+</button>
+</Sheet>
+);
+}
+
+// ---- Skills 技能包（指挥台） ---------------------------------------
+// 外部座位共享的做事方法库：内置五技能可改可删可停用，可自建；
+// 接力流水线模板也在这里管理、点「使用」填回输入框。入口只在
+// 指挥台 / 命令面板 / /skill，不加常驻按钮行。
+
+const skillInputClass =
+"w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)] outline-none placeholder:text-[var(--faint)] focus:border-[var(--border-strong)]";
+
+function skillErrorText(error: unknown, fallback: string): string {
+return error instanceof Error && error.message ? error.message : fallback;
+}
+
+export function SkillsCard({
+skills,
+onUsePipeline,
+}: {
+skills: Skill[];
+onUsePipeline: (skill: Skill) => void;
+}) {
+const queryClient = useQueryClient();
+const invalidate = () =>
+queryClient.invalidateQueries({ queryKey: ["roundtable"] });
+const [editingId, setEditingId] = useState<number | "new" | null>(null);
+const [form, setForm] = useState({
+name: "",
+description: "",
+triggers: "",
+instructions: "",
+});
+const [error, setError] = useState("");
+const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+
+const save = useMutation({
+mutationFn: () =>
+api.saveSkill({
+id: editingId === "new" || editingId === null ? null : editingId,
+name: form.name.trim(),
+description: form.description.trim(),
+triggers: form.triggers
+.split(/[,，、\n]/)
+.map((entry) => entry.trim())
+.filter(Boolean),
+instructions: form.instructions.trim(),
+kind: "skill",
+pipelineTemplate: "",
+enabled: true,
+}),
+onSuccess: () => {
+setEditingId(null);
+setError("");
+void invalidate();
+},
+onError: (mutationError) =>
+setError(skillErrorText(mutationError, "技能没保存，请再试一次")),
+});
+const toggle = useMutation({
+mutationFn: (skill: Skill) =>
+api.toggleSkill({ id: skill.id, enabled: !skill.enabled }),
+onSuccess: () => void invalidate(),
+onError: (mutationError) =>
+setError(skillErrorText(mutationError, "启停没保存，请再试一次")),
+});
+const remove = useMutation({
+mutationFn: (id: number) => api.deleteSkill({ id }),
+onSuccess: () => {
+setConfirmDeleteId(null);
+void invalidate();
+},
+onError: (mutationError) =>
+setError(skillErrorText(mutationError, "没删掉，请再试一次")),
+});
+
+const methodSkills = skills.filter((skill) => skill.kind === "skill");
+const pipelines = skills.filter((skill) => skill.kind === "pipeline");
+const startEdit = (skill: Skill | null) => {
+setError("");
+setConfirmDeleteId(null);
+if (skill) {
+setEditingId(skill.id);
+setForm({
+name: skill.name,
+description: skill.description,
+triggers: skill.triggers.join("、"),
+instructions: skill.instructions,
+});
+} else {
+setEditingId("new");
+setForm({ name: "", description: "", triggers: "", instructions: "" });
+}
+};
+const submitForm = () => {
+if (!form.name.trim()) {
+setError("请填写技能名称");
+return;
+}
+if (!form.instructions.trim()) {
+setError("技能指令不能为空：写清这个技能让模型怎么做事");
+return;
+}
+save.mutate();
+};
+
+const rowActions = (skill: Skill) => (
+<span className="flex shrink-0 items-center gap-1">
+<button
+type="button"
+aria-label={`${skill.enabled ? "停用" : "启用"}技能 ${skill.name}`}
+aria-pressed={skill.enabled}
+disabled={toggle.isPending}
+onClick={() => toggle.mutate(skill)}
+className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
+skill.enabled
+? "bg-[var(--surface-alt)] text-[var(--dim)] hover:text-[var(--text)]"
+: "text-[var(--faint)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
+}`}
+>
+{skill.enabled ? "已启用" : "已停用"}
+</button>
+{skill.kind === "skill" && (
+<button
+type="button"
+aria-label={`编辑技能 ${skill.name}`}
+onClick={() => startEdit(skill)}
+className="rounded-full px-2.5 py-1 text-xs font-medium text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
+>
+编辑
+</button>
+)}
+{confirmDeleteId === skill.id ? (
+<button
+type="button"
+aria-label={`确认删除 ${skill.name}`}
+disabled={remove.isPending}
+onClick={() => remove.mutate(skill.id)}
+className="rounded-full bg-[var(--danger)] px-2.5 py-1 text-xs font-medium text-white transition-opacity hover:opacity-85 disabled:opacity-50"
+>
+确认删除
+</button>
+) : (
+<button
+type="button"
+aria-label={`删除 ${skill.name}`}
+onClick={() => setConfirmDeleteId(skill.id)}
+className="rounded-full px-2.5 py-1 text-xs font-medium text-[var(--faint)] transition-colors hover:text-[var(--danger)]"
+>
+删除
+</button>
+)}
+</span>
+);
+
+return (
+<section
+id="skills-card"
+aria-label="技能包"
+className="rounded-[20px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-sm"
+>
+<div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+<h3 className="font-display text-lg font-semibold">技能包</h3>
+<span className="text-xs text-[var(--faint)]">
+{methodSkills.filter((skill) => skill.enabled).length} 个启用中
+</span>
+<button
+type="button"
+aria-label="新增技能"
+onClick={() => startEdit(null)}
+className="ml-auto shrink-0 rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] font-medium transition-colors hover:bg-[var(--surface-alt)]"
+>
+新增技能
+</button>
+</div>
+<p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+给外部模型挂的做事方法：发送时按触发词自动匹配加载（输入框上方预览可见），也可
+/skill 名称 手动指定。四个 Muse 自带完整技能、不需要装；生图座位不加载。
+</p>
+{error && (
+<p role="alert" className="mt-2 text-sm text-[var(--danger)]">
+{error}
+</p>
+)}
+<div className="mt-3 divide-y divide-[var(--border)]">
+{methodSkills.map((skill) => (
+<div key={skill.id} className="py-3 first:pt-1 last:pb-0">
+<div className="flex items-start gap-2">
+<div className="min-w-0 flex-1">
+<p className="flex flex-wrap items-baseline gap-x-2 text-[15px] font-medium">
+<span className={skill.enabled ? "" : "text-[var(--faint)]"}>
+{skill.name}
+</span>
+{skill.isBuiltin && (
+<span className="rounded-full bg-[var(--surface-alt)] px-1.5 py-px text-[10px] font-normal text-[var(--dim)]">
+内置
+</span>
+)}
+</p>
+{skill.description && (
+<p className="mt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">
+{skill.description}
+</p>
+)}
+{skill.triggers.length > 0 && (
+<p className="mt-1 text-xs leading-relaxed text-[var(--faint)]">
+触发词：{skill.triggers.join(" · ")}
+</p>
+)}
+</div>
+{rowActions(skill)}
+</div>
+{editingId === skill.id && (
+<SkillForm
+form={form}
+setForm={setForm}
+saving={save.isPending}
+onSubmit={submitForm}
+onCancel={() => setEditingId(null)}
+/>
+)}
+</div>
+))}
+{methodSkills.length === 0 && (
+<p className="py-3 text-sm text-[var(--dim)]">
+还没有技能。点「新增技能」写一个，或等内置技能种入。
+</p>
+)}
+</div>
+{editingId === "new" && (
+<SkillForm
+form={form}
+setForm={setForm}
+saving={save.isPending}
+onSubmit={submitForm}
+onCancel={() => setEditingId(null)}
+/>
+)}
+<div className="mt-5 border-t border-[var(--border)] pt-4">
+<h4 className="text-sm font-semibold">流水线模板</h4>
+<p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
+把常用的接力句式存下来复用：在输入框写好接力后，预览处点「存为模板」；使用时填回输入框，改好主题再发。
+</p>
+{pipelines.length === 0 ? (
+<p className="mt-2 text-[13px] text-[var(--faint)]">还没有存过模板。</p>
+) : (
+<div className="mt-2 divide-y divide-[var(--border)]">
+{pipelines.map((skill) => (
+<div key={skill.id} className="flex items-start gap-2 py-2.5">
+<div className="min-w-0 flex-1">
+<p className="text-sm font-medium">
+<span className={skill.enabled ? "" : "text-[var(--faint)]"}>
+{skill.name}
+</span>
+</p>
+<p className="mt-0.5 truncate text-[13px] text-[var(--dim)]">
+{skill.pipelineTemplate}
+</p>
+</div>
+<button
+type="button"
+aria-label={`使用流水线模板 ${skill.name}，填回输入框`}
+disabled={!skill.enabled}
+onClick={() => onUsePipeline(skill)}
+className="shrink-0 rounded-full bg-[var(--text)] px-3 py-1.5 text-xs font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-40"
+>
+使用
+</button>
+{rowActions(skill)}
+</div>
+))}
+</div>
+)}
+</div>
+</section>
+);
+}
+
+function SkillForm({
+form,
+setForm,
+saving,
+onSubmit,
+onCancel,
+}: {
+form: {
+name: string;
+description: string;
+triggers: string;
+instructions: string;
+};
+setForm: (form: {
+name: string;
+description: string;
+triggers: string;
+instructions: string;
+}) => void;
+saving: boolean;
+onSubmit: () => void;
+onCancel: () => void;
+}) {
+return (
+<form
+className="mt-3 space-y-2.5 rounded-2xl bg-[var(--surface-alt)] p-3.5"
+onSubmit={(event) => {
+event.preventDefault();
+onSubmit();
+}}
+>
+<div className="grid gap-2.5 sm:grid-cols-2">
+<label className="block">
+<span className="mb-1 block text-xs font-medium text-[var(--dim)]">
+名称
+</span>
+<input
+{...FIELDS.saveSkill.name}
+aria-label="技能名称"
+className={skillInputClass}
+placeholder="如 论文写作"
+value={form.name}
+onChange={(event) => setForm({ ...form, name: event.target.value })}
+/>
+</label>
+<label className="block">
+<span className="mb-1 block text-xs font-medium text-[var(--dim)]">
+描述（一句话）
+</span>
+<input
+{...FIELDS.saveSkill.description}
+aria-label="技能描述"
+className={skillInputClass}
+placeholder="这个技能帮模型做什么"
+value={form.description}
+onChange={(event) =>
+setForm({ ...form, description: event.target.value })
+}
+/>
+</label>
+</div>
+<label className="block">
+<span className="mb-1 block text-xs font-medium text-[var(--dim)]">
+触发词（逗号分隔，消息里出现就自动加载）
+</span>
+<input
+aria-label="技能触发词"
+className={skillInputClass}
+placeholder="如 论文、文献综述、开题"
+value={form.triggers}
+onChange={(event) => setForm({ ...form, triggers: event.target.value })}
+/>
+</label>
+<label className="block">
+<span className="mb-1 block text-xs font-medium text-[var(--dim)]">
+结构化指令（加载时注入模型 system）
+</span>
+<textarea
+{...FIELDS.saveSkill.instructions}
+aria-label="技能指令"
+className={`${skillInputClass} min-h-[120px] leading-relaxed`}
+placeholder="写清做事方法：流程、输出结构、禁忌。越具体，模型执行得越稳。"
+value={form.instructions}
+onChange={(event) =>
+setForm({ ...form, instructions: event.target.value })
+}
+/>
+</label>
+<div className="flex gap-2">
+<button
+type="submit"
+aria-label="保存技能"
+disabled={saving}
+className="rounded-full bg-[var(--text)] px-4 py-2 text-sm font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-50"
+>
+{saving ? "保存中…" : "保存技能"}
+</button>
+<button
+type="button"
+aria-label="取消编辑技能"
+onClick={onCancel}
+className="rounded-full px-3 py-2 text-sm font-medium text-[var(--dim)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]"
+>
+取消
+</button>
+</div>
+</form>
+);
+}
+
+// ---- 自主讨论设置面板 ---------------------------------------------
+// 选成员/话题/轮数/预算，总管主持：开场定题分角色，第一轮并行
+// 独立、之后轮流交锋，每轮主持人短评判定收敛，终局总结+表态。
+// 预估公式与服务端 estimateDiscussionTokens 同一份（改一处改两处）。
+
+const DISCUSSION_ROLE_DEFS: { role: string; keywords: string[] }[] = [
+  { role: "证据派", keywords: ["查资料", "搜索", "研究", "证据", "资讯"] },
+  { role: "怀疑派", keywords: ["风险", "审查", "安全", "挑错", "评审"] },
+  { role: "实操派", keywords: ["执行", "落地", "工程", "实操", "动手"] },
+  { role: "逻辑派", keywords: ["推理", "代码", "逻辑", "数学", "分析"] },
+  { role: "乐观派", keywords: ["创意", "发散", "想象", "机会"] },
+  { role: "成本派", keywords: ["成本", "财务", "算账", "价格"] },
+  { role: "用户派", keywords: ["中文", "表达", "沟通", "用户", "体验"] },
+];
+const DISCUSSION_ROLE_FALLBACK = [
+  "乐观派",
+  "怀疑派",
+  "实操派",
+  "证据派",
+  "逻辑派",
+  "成本派",
+  "用户派",
+];
+
+function previewDiscussionRoles(
+  participants: Member[],
+): Record<number, string> {
+  const used = new Set<string>();
+  const roles: Record<number, string> = {};
+  for (const member of participants) {
+    const haystack = `${member.name} ${member.role}`;
+    const matched = DISCUSSION_ROLE_DEFS.find(
+      (def) =>
+        !used.has(def.role) &&
+        def.keywords.some((keyword) => haystack.includes(keyword)),
+    );
+    const role =
+      matched?.role ??
+      DISCUSSION_ROLE_FALLBACK.find((entry) => !used.has(entry)) ??
+      "实操派";
+    used.add(role);
+    roles[member.id] = role;
+  }
+  return roles;
+}
+
+function estimateDiscussionTokensPreview(
+  memberCount: number,
+  rounds: number,
+  baseContextTokens: number,
+): number {
+  let total = baseContextTokens + 1500;
+  for (let round = 1; round <= rounds; round += 1) {
+    const speechInput =
+      baseContextTokens + (round - 1) * memberCount * 550 + 900;
+    total += memberCount * (speechInput + 700);
+    total += baseContextTokens + round * memberCount * 550 + 1200;
+  }
+  total += baseContextTokens + rounds * memberCount * 550 + 2500;
+  total +=
+    memberCount * (baseContextTokens + rounds * memberCount * 550 + 300);
+  return Math.round(total);
+}
+
+export function DiscussionSheet({
+  members,
+  sessionId,
+  toolsEnabled,
+  baseContextTokens,
+  initialTopic,
+  onClose,
+  onStarted,
+}: {
+  members: Member[];
+  sessionId: number;
+  toolsEnabled: boolean;
+  baseContextTokens: number;
+  initialTopic: string;
+  onClose: () => void;
+  onStarted: () => void;
+}) {
+  const eligible = members.filter(
+    (member) =>
+      member.kind === "ai" &&
+      !member.isHost &&
+      member.enabled &&
+      member.requestKind !== "image" &&
+      member.connectionStatus !== "pending",
+  );
+  const [topic, setTopic] = useState(initialTopic);
+  const [selectedIds, setSelectedIds] = useState<number[]>(() => {
+    const preferred = ["Gemini", "GLM", "DeepSeek", "OpenAI"]
+      .map((name) =>
+        eligible.find(
+          (member) =>
+            member.name.includes(name) && member.requestKind !== "image",
+        ),
+      )
+      .filter((member): member is Member => Boolean(member))
+      .map((member) => member.id);
+    const unique = [...new Set(preferred)];
+    return unique.length >= 2
+      ? unique.slice(0, 4)
+      : eligible.slice(0, 3).map((member) => member.id);
+  });
+  const [rounds, setRounds] = useState(3);
+  const [tokenBudget, setTokenBudget] = useState(300000);
+  const [maxMinutes, setMaxMinutes] = useState(20);
+  const [error, setError] = useState("");
+  const start = useMutation({
+    mutationFn: () =>
+      api.startDiscussion({
+        sessionId,
+        topic: topic.trim(),
+        memberIds: selectedIds,
+        rounds,
+        tokenBudget,
+        maxMinutes,
+      }),
+    onSuccess: () => {
+      onStarted();
+      onClose();
+    },
+    onError: (mutationError) =>
+      setError(
+        mutationError instanceof Error
+          ? mutationError.message
+          : "讨论没能开启，请再试一次",
+      ),
+  });
+  const participants = eligible.filter((member) =>
+    selectedIds.includes(member.id),
+  );
+  const roles = previewDiscussionRoles(participants);
+  const estimated = estimateDiscussionTokensPreview(
+    Math.max(participants.length, 1),
+    rounds,
+    Math.min(30000, baseContextTokens),
+  );
+  const vendor = (member: Member) =>
+    member.name === "智谱 GLM" ? "GLM" : member.name;
+  const chipClass = (active: boolean) =>
+    `rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${
+      active
+        ? "bg-[var(--text)] text-[var(--bg)]"
+        : "bg-[var(--surface-alt)] text-[var(--dim)] hover:text-[var(--text)]"
+    }`;
+  return (
+    <Sheet label="开启自主讨论" onClose={onClose}>
+      <h2 className="font-display text-xl font-semibold">开启自主讨论</h2>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        总管主持：开场定题、按特长分视角角色；第一轮各自独立发言，
+        之后轮流点名反驳补充；每轮主持人短评共识与分歧、判定是否
+        收敛；最后结构化总结，成员逐个表态。你可随时插话、提前
+        结束或加一轮。
+      </p>
+      <label className="mt-4 block">
+        <span className="text-[13px] font-medium text-[var(--dim)]">
+          讨论话题
+        </span>
+        <textarea
+          {...FIELDS.startDiscussion.topic}
+          autoFocus
+          aria-label="讨论话题"
+          rows={2}
+          value={topic}
+          onChange={(event) => setTopic(event.target.value)}
+          placeholder="比如：如何短时间赚钱？给我能落地的路径和风险"
+          className="mt-1.5 w-full resize-y rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-3.5 py-2.5 text-[15px] leading-relaxed outline-none placeholder:text-[var(--faint)] focus:border-[var(--border-strong)]"
+        />
+      </label>
+      <p className="mt-4 text-[13px] font-medium text-[var(--dim)]">
+        参与成员（2–6 位，总管主持不下场）
+      </p>
+      <div className="mt-1.5 flex flex-wrap gap-1.5">
+        {eligible.map((member) => {
+          const active = selectedIds.includes(member.id);
+          return (
+            <button
+              key={member.id}
+              type="button"
+              aria-label={`${active ? "取消选择" : "选择"} ${vendor(member)} 参加讨论`}
+              aria-pressed={active}
+              onClick={() =>
+                setSelectedIds((prev) =>
+                  active
+                    ? prev.filter((id) => id !== member.id)
+                    : prev.length >= 6
+                      ? prev
+                      : [...prev, member.id],
+                )
+              }
+              className={chipClass(active)}
+            >
+              {vendor(member)}
+              {active && roles[member.id] ? (
+                <span className="ml-1 opacity-70">· {roles[member.id]}</span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      {eligible.length < 2 && (
+        <p className="mt-2 text-sm text-[var(--warn)]">
+          可参加的成员不足两位，先在指挥台接入或启用成员。
+        </p>
+      )}
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div>
+          <p className="text-[13px] font-medium text-[var(--dim)]">轮数</p>
+          <div className="mt-1.5 flex gap-1.5">
+            {[2, 3, 4, 5].map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-label={`讨论 ${value} 轮`}
+                aria-pressed={rounds === value}
+                onClick={() => setRounds(value)}
+                className={chipClass(rounds === value)}
+              >
+                {value} 轮
+              </button>
+            ))}
+          </div>
+        </div>
+        <div>
+          <p className="text-[13px] font-medium text-[var(--dim)]">
+            token 上限
+          </p>
+          <div className="mt-1.5 flex gap-1.5">
+            {[150000, 300000, 600000].map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-label={`token 上限 ${Math.round(value / 1000)}k`}
+                aria-pressed={tokenBudget === value}
+                onClick={() => setTokenBudget(value)}
+                className={chipClass(tokenBudget === value)}
+              >
+                {Math.round(value / 1000)}k
+              </button>
+            ))}
+          </div>
+        </div>
+        <div>
+          <p className="text-[13px] font-medium text-[var(--dim)]">
+            时长上限
+          </p>
+          <div className="mt-1.5 flex gap-1.5">
+            {[10, 20, 30].map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-label={`时长上限 ${value} 分钟`}
+                aria-pressed={maxMinutes === value}
+                onClick={() => setMaxMinutes(value)}
+                className={chipClass(maxMinutes === value)}
+              >
+                {value} 分钟
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <p className="mt-4 rounded-2xl bg-[var(--surface-alt)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
+        预估约 {Math.round(estimated / 1000)}k token（
+        {participants.length} 位 × {rounds} 轮 + 主持人开场/短评/总结 +
+        表态{toolsEnabled ? "；联网已开，查证轮次可能更高" : ""}）。
+        触到上限会自动转总结，不会无限烧。
+        {toolsEnabled
+          ? "联网已开：关键主张要求带来源，总结标注猜测与待查证。"
+          : "联网未开：无把握的主张会标「猜测/待查证」；想让他们查证，先开输入框旁的「联网」。"}
+      </p>
+      {error && (
+        <p role="alert" className="mt-3 text-sm text-[var(--danger)]">
+          {error}
+        </p>
+      )}
+      <div className="mt-5 flex gap-2">
+        <button
+          type="button"
+          aria-label="开始这场自主讨论"
+          disabled={start.isPending}
+          onClick={() => {
+            if (!topic.trim()) {
+              setError("先写讨论话题");
+              return;
+            }
+            if (selectedIds.length < 2) {
+              setError("至少选两位参与成员");
+              return;
+            }
+            setError("");
+            start.mutate();
+          }}
+          className="flex-1 rounded-full bg-[var(--text)] py-2.5 text-[15px] font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-50"
+        >
+          {start.isPending ? "开场中…" : "开始讨论"}
+        </button>
+        <button
+          type="button"
+          aria-label="取消开启讨论"
+          onClick={onClose}
+          className="rounded-full border border-[var(--border)] px-5 py-2.5 text-[15px] font-medium transition-colors hover:bg-[var(--surface-alt)]"
+        >
+          取消
+        </button>
+      </div>
+    </Sheet>
+  );
+}

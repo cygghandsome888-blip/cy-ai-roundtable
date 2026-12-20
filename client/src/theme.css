@@ -1,0 +1,217 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: light dark;
+  /* Native Muse light system: clean near-white ground, white cards,
+     very light neutral-grey pills / hover / selected states, near-
+     black text, mid-grey secondary text, one restrained clay accent.
+     Deliberately not yellow/beige. */
+  --bg: #fbfbfa;
+  --sidebar: #f6f6f5;
+  --surface: #ffffff;
+  --surface-alt: #f2f2f1;
+  --user-bubble: #f2f2f1;
+  --hover: #ececea;
+  --text: #1f1f1e;
+  --dim: #737370;
+  --faint: #a3a3a0;
+  --border: #e8e8e6;
+  --border-strong: #d8d8d5;
+  --accent: #ad5f40;
+  --accent-deep: #985136;
+  --on-accent: #ffffff;
+  --online: #5e8266;
+  --warn: #9a7434;
+  --warn-bg: #f5f0e4;
+  --danger: #b3402f;
+  --shadow-composer:
+    0 1px 2px rgb(0 0 0 / 0.04), 0 12px 32px -12px rgb(0 0 0 / 0.14);
+  --shadow-pop: 0 4px 12px rgb(0 0 0 / 0.06), 0 20px 44px -16px rgb(0 0 0 / 0.22);
+  --radius: 16px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1f1f1e;
+    --sidebar: #262625;
+    --surface: #2c2c2b;
+    --surface-alt: #343433;
+    --user-bubble: #353534;
+    --hover: #3a3a39;
+    --text: #f0f0ee;
+    --dim: #a8a8a4;
+    --faint: #7c7c78;
+    --border: #3a3a38;
+    --border-strong: #4a4a47;
+    --accent: #d08a63;
+    --accent-deep: #e0a07c;
+    --on-accent: #241a13;
+    --online: #8fb598;
+    --warn: #d3ab6d;
+    --warn-bg: #38332a;
+    --danger: #e08a76;
+    --shadow-composer: 0 1px 2px rgb(0 0 0 / 0.3), 0 14px 36px -12px rgb(0 0 0 / 0.55);
+    --shadow-pop: 0 4px 12px rgb(0 0 0 / 0.35), 0 22px 48px -16px rgb(0 0 0 / 0.65);
+  }
+}
+
+@layer base {
+  body {
+    font-family:
+      -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+      "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  *:hover {
+    scrollbar-color: color-mix(in srgb, var(--faint) 55%, transparent) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 999px;
+  }
+  *:hover::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--faint) 55%, transparent);
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* Serif display face for the few editorial moments (brand, empty state). */
+.font-display {
+  font-family: Georgia, "Songti SC", "STSong", "SimSun", serif;
+  letter-spacing: 0.01em;
+}
+
+/* Gentle entrance for messages and panels. */
+@keyframes roundtable-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.msg-in {
+  animation: roundtable-in 0.28s ease-out both;
+}
+.panel-in {
+  animation: roundtable-in 0.2s ease-out both;
+}
+
+/* Muse 正在处理… 的三点呼吸动画 */
+@keyframes roundtable-typing {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.35; }
+  30% { transform: translateY(-3px); opacity: 1; }
+}
+.typing-dot {
+  animation: roundtable-typing 1.2s ease-in-out infinite;
+}
+.typing-dot:nth-child(2) { animation-delay: 0.15s; }
+.typing-dot:nth-child(3) { animation-delay: 0.3s; }
+/* 新审批到达时角标的轻提醒：柔和的呼吸光晕，不闪烁。 */
+@keyframes roundtable-badge {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 0%, transparent); }
+}
+.badge-attention {
+  animation: roundtable-badge 1.8s ease-in-out infinite;
+}
+/* Muse 毛绒动态头像：克制的呼吸浮动 + 眨眼；思考中轻微律动，
+   刚回复完短暂活跃，待审批时柔和脉冲。只动 transform/box-shadow。 */
+@keyframes muse-breathe {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-1.6%) scale(1.025); }
+}
+@keyframes muse-think {
+  0%, 100% { transform: translateY(0) rotate(-1.1deg); }
+  50% { transform: translateY(-2.6%) rotate(1.1deg); }
+}
+@keyframes muse-active {
+  0%, 100% { transform: translateY(0) scale(1); }
+  35% { transform: translateY(-4%) scale(1.04); }
+  65% { transform: translateY(0.6%) scale(0.99); }
+}
+@keyframes muse-alert {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  50% {
+    transform: translateY(-1.6%) scale(1.03);
+    box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent) 0%, transparent);
+  }
+}
+@keyframes muse-blink {
+  0%, 91%, 100% { transform: scaleY(1); }
+  94.5% { transform: scaleY(0.12); }
+}
+.muse-avatar {
+  animation: muse-breathe 4.6s ease-in-out infinite;
+  transform-origin: 50% 68%;
+}
+.muse-avatar-thinking { animation: muse-think 1.7s ease-in-out infinite; }
+.muse-avatar-active { animation: muse-active 0.95s ease-in-out infinite; }
+.muse-avatar-alert { animation: muse-alert 1.9s ease-in-out infinite; }
+.muse-eyes {
+  animation: muse-blink 5.4s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+/* 写实毛绒头像的眨眼：闭眼帧短暂覆盖睁眼帧。 */
+@keyframes muse-blink-frame {
+  0%, 91%, 100% { opacity: 0; }
+  93.5%, 96% { opacity: 1; }
+}
+.muse-blink-frame {
+  animation: muse-blink-frame 5.4s ease-in-out infinite;
+}
+/* 外部模型字母头像的思考动效（等待回复时）：与毛绒头像同一律动。 */
+.avatar-thinking {
+  animation: muse-think 1.7s ease-in-out infinite;
+  transform-origin: 50% 68%;
+}
+@media (prefers-reduced-motion: reduce) {
+  .typing-dot { animation: none; opacity: 0.7; }
+  .msg-in, .panel-in { animation: none; }
+  .badge-attention { animation: none; }
+  .muse-avatar, .muse-avatar-thinking, .muse-avatar-active,
+  .muse-avatar-alert, .muse-eyes, .muse-blink-frame,
+  .avatar-thinking { animation: none; }
+}
