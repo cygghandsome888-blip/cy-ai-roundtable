@@ -22,8 +22,8 @@ UPDATE messages SET chain_step_id = 2, chain_attempt = 7, source_key = 'chain-st
 --> statement-breakpoint
 UPDATE hub_dispatches SET chain_step_id = 2, chain_attempt = 7 WHERE user_message_id = 113 AND EXISTS (SELECT 1 FROM chain_steps WHERE id = 2 AND chain_id = 1 AND user_message_id = 113 AND reply_message_id = 130);
 --> statement-breakpoint
-DELETE FROM attachments WHERE message_id IN (121, 122, 123, 124, 125, 126, 127, 128, 129, 132) AND EXISTS (SELECT 1 FROM chain_steps WHERE id = 2 AND chain_id = 1 AND user_message_id = 113 AND reply_message_id = 130);
+DELETE FROM attachments WHERE session_id = 4 AND message_id IN (121, 122, 123, 124, 125, 126, 127, 128, 129, 132) AND EXISTS (SELECT 1 FROM chain_steps WHERE id = 2 AND chain_id = 1 AND user_message_id = 113 AND reply_message_id = 130);
 --> statement-breakpoint
-DELETE FROM hub_dispatches WHERE user_message_id IN (107, 108, 109, 110, 111, 112) AND EXISTS (SELECT 1 FROM chain_steps WHERE id = 2 AND chain_id = 1 AND user_message_id = 113 AND reply_message_id = 130);
+DELETE FROM hub_dispatches WHERE session_id = 4 AND user_message_id IN (107, 108, 109, 110, 111, 112) AND EXISTS (SELECT 1 FROM chain_steps WHERE id = 2 AND chain_id = 1 AND user_message_id = 113 AND reply_message_id = 130);
 --> statement-breakpoint
 DELETE FROM messages WHERE session_id = 4 AND id IN (107, 108, 109, 110, 111, 112, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 132) AND EXISTS (SELECT 1 FROM chain_steps WHERE id = 2 AND chain_id = 1 AND user_message_id = 113 AND reply_message_id = 130);

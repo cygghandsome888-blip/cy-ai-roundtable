@@ -83,6 +83,9 @@ type Session = State["sessions"][number];
 type Approval = State["approvals"][number];
 type TaskItem = State["tasks"][number];
 type ActivityItem = State["activity"][number];
+type TimelineItem = State["timeline"][number];
+type PlanItem = State["plans"][number];
+type CheckpointItem = State["checkpoints"][number];
 type ProviderType = Member["providerType"];
 
 // 引用回复草稿：可同时引用多条/多段（成员回答或自己的问题，可
@@ -329,31 +332,25 @@ function matchChainPreviewMemberAt(
 
 // 引号内文字抹成空格（长度不变）：引用/转述里的 @ 与「然后」
 // 不触发接力识别，与服务端一致。
-function maskQuotedText(text: string): string {
-  const pairs: Record<string, string> = {
-    "「": "」",
-    "『": "』",
-    "“": "”",
-    "《": "》",
-    '"': '"',
-  };
-  const chars = [...text];
-  let i = 0;
-  while (i < chars.length) {
+function maskProtectedText(text: string): string {
+  let masked = text
+    .replace(/```[\s\S]*?(?:```|$)/g, (m) => " ".repeat(m.length))
+    .replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length))
+    .replace(/^>.*$/gm, (m) => " ".repeat(m.length))
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => " ".repeat(m.length));
+  const pairs: Record<string, string> = { "「": "」", "『": "』", "“": "”", "《": "》", '"': '"' };
+  const chars = [...masked];
+  for (let i = 0; i < chars.length; i += 1) {
     const close = pairs[chars[i] ?? ""];
-    if (!close) {
-      i += 1;
-      continue;
-    }
+    if (!close) continue;
     const end = chars.indexOf(close, i + 1);
     if (end === -1) break;
-    for (let j = i; j <= end; j += 1) {
-      chars[j] = " ".repeat((chars[j] ?? " ").length);
-    }
-    i = end + 1;
+    for (let j = i; j <= end; j += 1) chars[j] = " ".repeat((chars[j] ?? " ").length);
+    i = end;
   }
   return chars.join("");
 }
+function maskQuotedText(text: string): string { return maskProtectedText(text); }
 
 // 草稿 @ 解析（与服务端 mentionedTargets 同规则）：@ 几个人，
 // 输入框下方回复者选择就同步勾选哪几个，发送集合与显示一致。
@@ -363,10 +360,7 @@ function maskQuotedText(text: string): string {
 type DraftMention = { member: Member; index: number; end: number };
 
 function parseDraftMentions(content: string, members: Member[]): DraftMention[] {
-  const masked = content
-    .replace(/```[\s\S]*?(?:```|$)/g, (m) => " ".repeat(m.length))
-    .replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length))
-    .replace(/^>.*$/gm, (m) => " ".repeat(m.length));
+  const masked = maskProtectedText(content);
   const mentions: DraftMention[] = [];
   for (let i = 0; i < masked.length; i += 1) {
     if (masked[i] !== "@") continue;
@@ -4202,6 +4196,11 @@ function RightPanel({
   focusedMemberId,
   onEditMember,
   onOpenSession,
+  timeline = [],
+  plans = [],
+  checkpoints = [],
+  cost,
+  onJumpMessage,
   initialTab = "activity",
   onClose,
   onCollapse,
@@ -4222,6 +4221,11 @@ function RightPanel({
   focusedMemberId: number | null;
   onEditMember: (member: Member) => void;
   onOpenSession: (sessionId: number) => void;
+  timeline?: TimelineItem[];
+  plans?: PlanItem[];
+  checkpoints?: CheckpointItem[];
+  cost?: State["cost"];
+  onJumpMessage?: (messageId: number, sessionId: number) => void;
   initialTab?: PanelTab;
   onClose?: () => void;
   // 宽屏常驻面板的折叠按钮（窄屏抽屉不传，用关闭钮）。
@@ -4242,14 +4246,19 @@ function RightPanel({
   const decide = useMutation({
     mutationFn: (args: { id: number; decision: "approved" | "rejected" }) =>
       api.decideApproval({ ...args, note: notes[args.id] ?? "" }),
-    onSuccess: () => {
-      setError("");
+    onSuccess: (result) => {
+      setError(result.alreadyDecided ? `已由其他窗口处理：${result.approval.status === "approved" ? "已批准" : "已拒绝"}` : "");
       void invalidate();
     },
     onError: (mutationError) =>
       setError(
         humanizeError(mutationError, "决定没保存上"),
       ),
+  });
+  const retryDecisionSync = useMutation({
+    mutationFn: (id: number) => api.retryApprovalDecisionSync({ id }),
+    onSuccess: () => { setError(""); void invalidate(); },
+    onError: (mutationError) => setError(humanizeError(mutationError, "同步 Hub 没成功")),
   });
   const refresh = useMutation({
     mutationFn: () => api.syncHub({ console: true }),
@@ -4470,6 +4479,41 @@ function RightPanel({
         )}
         {tab === "activity" && (
           <div>
+            {(timeline.length > 0 || plans.length > 0 || checkpoints.length > 0 || cost) && (
+              <div className="mb-7">
+                <PanelGroupHeader title="任务时间线" collapsed={collapsedGroups.includes("timeline")} onToggle={() => toggleGroup("timeline")} />
+                {cost && (
+                  <p className="px-1 py-1 text-[13px] leading-relaxed text-[var(--dim)]">
+                    成本：已用约 {Math.round(cost.usedTokens / 100) / 10}k token
+                    {cost.reservedTokens > 0 ? ` · 已预留约 ${Math.round(cost.reservedTokens / 100) / 10}k` : ""}
+                    {cost.budgetTokens !== null ? ` · 预算 ${Math.round(cost.budgetTokens / 1000)}k` : " · 未设会话预算"}
+                    {cost.planModeEnabled ? " · 计划模式开" : ""}
+                  </p>
+                )}
+                {!collapsedGroups.includes("timeline") && timeline.slice(0, 20).map((item) => (
+                  <PanelRow key={item.id} icon={<ListIcon size={19} />} badge={item.status === "processing" || item.status === "awaiting_approval"}
+                    title={item.title}
+                    subtitle={`${item.status === "awaiting_approval" ? "等审批" : item.status === "processing" ? "进行中（上游已开始，仍可能计费）" : item.status === "pending" ? "等待中" : item.status === "failed" ? "失败" : item.status === "cancelled" ? "已取消（停止后续步骤）" : item.status === "superseded" ? "旧修订" : item.status === "replied" || item.status === "done" ? "已完成" : item.status}${item.subtitle ? ` · ${item.subtitle}` : ""}${item.reservedTokens > 0 ? ` · 预留约 ${Math.round(item.reservedTokens / 100) / 10}k` : ""}${item.actualTokens ? ` · 实际 ${item.actualTokens}` : ""}`}
+                    time={formatTime(item.updatedAt)} ariaLabel={`${item.title}，${item.status}`}
+                    onClick={() => { if (item.messageId !== null && onJumpMessage) onJumpMessage(item.messageId, item.sessionId); else onOpenSession(item.sessionId); }} />
+                ))}
+                {plans.slice(0, 3).map((plan) => (
+                  <div key={plan.id} className="mt-3 rounded-[var(--radius)] bg-[var(--surface-alt)] px-3 py-2.5">
+                    <p className="text-[14px] font-semibold">计划：{plan.title}</p>
+                    <p className="text-[13px] text-[var(--dim)]">{plan.status === "awaiting_confirmation" ? "待确认（未派发、未计费）" : plan.status === "running" ? "执行中" : plan.status === "paused" ? "已暂停（停止后续步骤）" : plan.status === "done" ? "已完成" : plan.status === "cancelled" ? "已取消" : plan.status} · 预估约 {Math.round(plan.steps.reduce((sum, st) => sum + st.estimatedTokens, 0) / 100) / 10}k{plan.budgetTokens !== null ? ` · 预算 ${Math.round(plan.budgetTokens / 1000)}k` : ""}</p>
+                    {plan.steps.map((step) => (
+                      <p key={step.id} className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{step.stepIndex}. {step.title} · {step.memberNames.join("、")} · {step.toolsEnabled ? "工具开" : "工具关"} · {step.status}{step.error ? ` · ${step.error}` : ""}<br /><span className="text-[var(--faint)]">{step.instruction.slice(0, 120)} · 预计产物：{step.expectedOutput}</span></p>
+                    ))}
+                  </div>
+                ))}
+                {checkpoints.slice(0, 5).map((cp) => (
+                  <PanelRow key={cp.id} icon={<CheckCircleIcon />} title={`检查点：${cp.title}`}
+                    subtitle={`${cp.note || "被采纳结论与证据"}${cp.evidenceMessageIds.length > 0 ? ` · 证据 ${cp.evidenceMessageIds.map((id) => `#${id}`).join(" ")}` : ""} · 已发出的外部操作与费用不会回滚`}
+                    time={formatTime(cp.createdAt)} ariaLabel={`检查点 ${cp.title}`}
+                    onClick={() => { if (cp.messageId !== null && onJumpMessage) onJumpMessage(cp.messageId, cp.sessionId); }} />
+                ))}
+              </div>
+            )}
             {/* 预定任务：任务看板里的未完成项 */}
             <PanelGroupHeader
               title={
@@ -4776,7 +4820,11 @@ function RightPanel({
                           {formatDateTime(
                             approval.decidedAt ?? approval.createdAt,
                           )}
+                          {approval.decisionSyncStatus === "failed" ? ` · 决定已保存，同步 Hub 失败：${approval.decisionSyncError ?? ""}` : approval.decisionSyncStatus === "pending" ? " · 决定已保存，待同步 Hub" : ""}
                         </span>
+                        {approval.decisionSyncStatus === "failed" && (
+                          <button type="button" aria-label={`重试同步审批决定 ${approval.title}`} disabled={retryDecisionSync.isPending} onClick={() => retryDecisionSync.mutate(approval.id)} className="mt-1 rounded-full border border-[var(--border)] px-3 py-1 text-[13px] font-medium disabled:opacity-50">重试同步 Hub</button>
+                        )}
                       </span>
                     </div>
                   ))}
@@ -5930,6 +5978,7 @@ function DbHealthCard() {
   const [retentionDays, setRetentionDays] = useState("90");
   const [rebuildFts, setRebuildFts] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [previewKey, setPreviewKey] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const health = useQuery({
@@ -5950,6 +5999,8 @@ function DbHealthCard() {
     onSuccess: (result) => {
       setError("");
       setConfirming(false);
+      if (result.dryRun) setPreviewKey(`${retentionDays}|${rebuildFts}`);
+      else setPreviewKey("");
       const total = result.deleted.reduce((sum, row) => sum + row.rows, 0);
       setNotice(
         result.dryRun
@@ -5966,9 +6017,9 @@ function DbHealthCard() {
     onSuccess: (result) => {
       setError("");
       downloadText(result.filename, result.content, result.mimeType);
-      setNotice("全量备份已导出（不含 Key 与密文，附件只含清单）。");
+      setNotice("会话与配置清单已导出（不是可恢复灾备：不含 Key/密文/附件字节，无恢复入口；含敏感正文请妥善保存）。");
     },
-    onError: (err) => setError(humanizeError(err, "备份导出失败")),
+    onError: (err) => setError(humanizeError(err, "清单导出失败")),
   });
   return (
     <section
@@ -5998,7 +6049,7 @@ function DbHealthCard() {
             {...FIELDS.runDbMaintenance.retentionDays}
             aria-label="维护清理保留天数"
             value={retentionDays}
-            onChange={(event) => setRetentionDays(event.target.value)}
+            onChange={(event) => { setRetentionDays(event.target.value); setPreviewKey(""); setConfirming(false); }}
             className={`${inputClass} w-24`}
           />
         </div>
@@ -6007,7 +6058,7 @@ function DbHealthCard() {
             type="checkbox"
             aria-label="清理时重建全文搜索索引"
             checked={rebuildFts}
-            onChange={(event) => setRebuildFts(event.target.checked)}
+            onChange={(event) => { setRebuildFts(event.target.checked); setPreviewKey(""); setConfirming(false); }}
           />
           重建搜索索引
         </label>
@@ -6046,7 +6097,10 @@ function DbHealthCard() {
             type="button"
             aria-label="执行数据库清理，需要再次确认"
             disabled={maintenance.isPending}
-            onClick={() => setConfirming(true)}
+            onClick={() => {
+              if (previewKey !== `${retentionDays}|${rebuildFts}`) { setError("先用当前参数预览清理，确认影响范围后再执行。"); return; }
+              setConfirming(true);
+            }}
             className="rounded-full px-3 py-2 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
           >
             执行清理…
@@ -6054,12 +6108,12 @@ function DbHealthCard() {
         )}
         <button
           type="button"
-          aria-label="导出全量备份 JSON，不含密钥"
+          aria-label="导出会话与配置清单 JSON，不是可恢复灾备，不含密钥与附件字节"
           disabled={exportAll.isPending}
           onClick={() => exportAll.mutate()}
           className="rounded-full border border-[var(--border)] px-4 py-2 text-sm font-medium transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-50"
         >
-          {exportAll.isPending ? "导出中…" : "全量备份导出"}
+          {exportAll.isPending ? "导出中…" : "导出会话与配置清单"}
         </button>
       </div>
       {health.isError && (
@@ -7875,17 +7929,30 @@ export function App() {
     const older =
       sessionId !== undefined ? (olderMessages[sessionId] ?? []) : [];
     if (older.length === 0) return recentMessages;
-    const seen = new Set(recentMessages.map((message) => message.id));
-    const firstRecentId = recentMessages[0]?.id;
-    return [
-      ...older.filter(
-        (message) =>
-          !seen.has(message.id) &&
-          (firstRecentId === undefined || message.id < firstRecentId),
-      ),
-      ...recentMessages,
-    ].sort((a, b) => a.id - b.id);
+    const byId = new Map<number, Message>();
+    for (const message of older) byId.set(message.id, message);
+    for (const message of recentMessages) byId.set(message.id, message);
+    return [...byId.values()].sort((a, b) => a.id - b.id);
   }, [olderMessages, recentMessages, state.data?.activeSessionId]);
+  const prevRecentRef = useRef<{ sessionId: number; messages: Message[] } | null>(null);
+  useEffect(() => {
+    const sessionId = state.data?.activeSessionId;
+    if (sessionId === undefined) return;
+    const prev = prevRecentRef.current;
+    prevRecentRef.current = { sessionId, messages: recentMessages };
+    if (!prev || prev.sessionId !== sessionId) return;
+    const currentIds = new Set(recentMessages.map((m) => m.id));
+    const slidOut = prev.messages.filter((m) => !currentIds.has(m.id));
+    if (slidOut.length === 0) return;
+    setOlderMessages((existing) => {
+      const older = existing[sessionId] ?? [];
+      if (older.length === 0) return existing;
+      const seen = new Set(older.map((m) => m.id));
+      const additions = slidOut.filter((m) => !seen.has(m.id));
+      if (additions.length === 0) return existing;
+      return { ...existing, [sessionId]: [...older, ...additions].sort((a, b) => a.id - b.id) };
+    });
+  }, [recentMessages, state.data?.activeSessionId]);
   const messageById = useMemo(
     () => new Map(messages.map((message) => [message.id, message])),
     [messages],
@@ -8369,8 +8436,10 @@ export function App() {
       skillId?: number | null;
       skillAuto?: boolean;
       quotes?: QuoteDraft[];
+      clientRequestKey?: string;
     }) =>
       api.enqueueSend({
+        clientRequestKey: args.clientRequestKey ?? (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}`),
         sessionId: args.sessionId,
         content: args.content,
         targetMemberIds: selectedIds,
@@ -8496,8 +8565,11 @@ export function App() {
       submittedAttachmentIds?: number[];
       submittedQuotes?: QuoteDraft[];
       optimisticKey?: string;
+      costConfirmed?: boolean;
     }) =>
       api.sendMessage({
+        clientRequestKey: args.optimisticKey ?? "",
+        costConfirmed: args.costConfirmed ?? false,
         sessionId: args.sessionId,
         content: args.content,
         targetMemberIds: args.targetMemberIds ?? selectedIds,
@@ -8869,7 +8941,7 @@ export function App() {
   const controlDiscussion = useMutation({
     mutationFn: (args: {
       discussionId: number;
-      action: "steer" | "end" | "extend" | "stop" | "retry";
+      action: "steer" | "end" | "extend" | "stop" | "retry" | "addBudget";
       text?: string;
     }) =>
       api.controlDiscussion({
@@ -9691,6 +9763,14 @@ export function App() {
     const submittedQuotes = quoteDrafts.filter(
       (quote) => quote.sessionId === displayedSessionId,
     );
+    if (activeSession?.planModeEnabled && content && currentAttachments.length === 0) {
+      createPlan.mutate({ sessionId: displayedSessionId, content, targetMemberIds: selectedIds });
+      suppressMentionSync(displayedSessionId, "");
+      setDraft("");
+      setSendError("");
+      refocusComposer();
+      return;
+    }
     // 等待生成（或上一条还在发送）时发送 = 排队下一条，回复齐了
     // 自动发出；想立刻转向用输入框旁的「转向补充」。带附件时排队
     // 不支持，先等这轮结束。
@@ -9807,10 +9887,35 @@ archived?: boolean;
 debateEnabled?: boolean;
 toolsEnabled?: boolean;
 templateName?: string;
+planModeEnabled?: boolean;
+costBudgetTokens?: number | null;
 }) => api.setSessionFlags(args),
 onSuccess: () => void invalidate(),
 onError: (error) =>
 setSendError(humanizeError(error, "设置没保存，请再试一次")),
+});
+const createPlan = useMutation({
+  mutationFn: (args: { sessionId: number; content: string; targetMemberIds: number[] }) => api.createPlan(args),
+  onSuccess: () => { setSendNotice("计划已生成，确认前不派发、不计费。看右栏/输入框上方计划卡确认或取消。"); void invalidate(); },
+  onError: (error) => setSendError(humanizeError(error, "计划没生成，请再试一次")),
+});
+const controlPlan = useMutation({
+  mutationFn: (args: { planId: number; action: "confirm" | "pause" | "cancel" | "retryStep" | "addBudget"; stepId?: number | null }) => api.controlPlan(args),
+  onSuccess: (_r, args) => { setSendNotice(args.action === "confirm" ? "计划已确认，开始执行。" : args.action === "pause" ? "计划已暂停后续步骤；上游已开始的仍可能计费。" : args.action === "cancel" ? "计划已取消；已发出的外部操作与费用不会回滚。" : "计划已更新。"); void invalidate(); },
+  onError: (error) => setSendError(humanizeError(error, "计划操作没成功")),
+});
+const createCheckpoint = useMutation({
+  mutationFn: () => {
+    const { replies } = lastRoundReplies();
+    return api.createCheckpoint({ sessionId: displayedSessionId ?? 0, title: `检查点 ${new Date().toLocaleString("zh-CN")}`, note: "被采纳结论与证据；已发出的外部操作与费用不会回滚。", messageId: replies[replies.length - 1]?.id ?? null, evidenceMessageIds: replies.map((r) => r.id) });
+  },
+  onSuccess: () => { setSendNotice("检查点已创建，可在右栏时间线查看证据。"); void invalidate(); },
+  onError: (error) => setSendError(humanizeError(error, "检查点没创建成功")),
+});
+const restoreCheckpoint = useMutation({
+  mutationFn: (checkpointId: number) => api.restoreCheckpointSummary({ checkpointId }),
+  onSuccess: () => { setSendNotice("摘要已回滚到检查点；已发出的外部操作与费用不会回滚。"); void invalidate(); },
+  onError: (error) => setSendError(humanizeError(error, "摘要回滚没成功")),
 });
 const markPicked = useMutation({
 mutationFn: (message: Message) =>
@@ -10053,39 +10158,45 @@ setSelectedIds([activeSession.directMemberId]);
 }
 // eslint-disable-next-line react-hooks/exhaustive-deps
 }, [displayedSessionId, activeSession?.id]);
-const pendingDraftSaveRef = useRef<{
-sessionId: number;
-draftText: string;
-targetMemberIds: number[];
-} | null>(null);
-const flushDraftSave = () => {
-const pending = pendingDraftSaveRef.current;
-if (!pending) return;
-pendingDraftSaveRef.current = null;
-void api.saveDraft(pending).catch((error: unknown) => {
-console.error("[roundtable] 草稿保存失败", error);
-});
+const pendingDraftSavesRef = useRef(new Map<number, { sessionId: number; draftText: string; targetMemberIds: number[]; draftRevision: number }>());
+const draftRevisionsRef = useRef(new Map<number, number>());
+const [draftSaveStatus, setDraftSaveStatus] = useState<Record<number, string>>({});
+const flushDraftSave = (sessionId?: number) => {
+  const entries = sessionId !== undefined
+    ? [pendingDraftSavesRef.current.get(sessionId)].filter(Boolean)
+    : [...pendingDraftSavesRef.current.values()];
+  for (const pending of entries) {
+    if (!pending) continue;
+    pendingDraftSavesRef.current.delete(pending.sessionId);
+    setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "正在保存草稿…" }));
+    void api.saveDraft(pending).then((result) => {
+      draftRevisionsRef.current.set(pending.sessionId, result.draftRevision);
+      setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: result.accepted ? "草稿已保存" : "草稿已保存（较新版本）" }));
+    }).catch((error: unknown) => {
+      console.error("[roundtable] 草稿保存失败", error);
+      if (!pendingDraftSavesRef.current.has(pending.sessionId)) pendingDraftSavesRef.current.set(pending.sessionId, pending);
+      setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿保存失败，原文保留在输入框，稍后自动重试" }));
+    });
+  }
 };
 useEffect(() => {
-if (displayedSessionId === null) return;
-if (!restoredDraftSessionsRef.current.has(displayedSessionId)) return;
-const sessionId = displayedSessionId;
-pendingDraftSaveRef.current = {
-sessionId,
-draftText: drafts[sessionId]?? "",
-targetMemberIds: selectedIds,
-};
-const timer = window.setTimeout(flushDraftSave, 800);
-return () => window.clearTimeout(timer);
-// eslint-disable-next-line react-hooks/exhaustive-deps
+  if (displayedSessionId === null || !activeSession) return;
+  if (!draftRevisionsRef.current.has(displayedSessionId)) draftRevisionsRef.current.set(displayedSessionId, activeSession.draftRevision ?? 0);
+}, [displayedSessionId, activeSession]);
+useEffect(() => {
+  if (displayedSessionId === null) return;
+  if (!restoredDraftSessionsRef.current.has(displayedSessionId)) return;
+  const sessionId = displayedSessionId;
+  const revision = (draftRevisionsRef.current.get(sessionId) ?? 0) + 1;
+  draftRevisionsRef.current.set(sessionId, revision);
+  pendingDraftSavesRef.current.set(sessionId, {
+    sessionId, draftText: drafts[sessionId] ?? "", targetMemberIds: selectedIds, draftRevision: revision,
+  });
+  const timer = window.setTimeout(() => flushDraftSave(sessionId), 800);
+  return () => { window.clearTimeout(timer); if (displayedSessionIdRef.current !== sessionId) flushDraftSave(sessionId); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
 }, [draft, selectedIds.join(","), displayedSessionId]);
-// 切会话/卸载前把上一会话最后 800ms 草稿立即落库，不靠防抖尾巴。
-useEffect(() => {
-const pending = pendingDraftSaveRef.current;
-if (pending && pending.sessionId !== displayedSessionId) flushDraftSave();
-// eslint-disable-next-line react-hooks/exhaustive-deps
-}, [displayedSessionId]);
-useEffect(() => flushDraftSave, []);
+useEffect(() => () => flushDraftSave(), []);
 
 // 旧版本地排队一次性迁到服务端（之后排队全走服务端，回复齐了
 // 后台自动发出，不再靠前端 effect）。
@@ -10451,6 +10562,7 @@ return true;
       excerpt,
     });
   };
+  const returnScrollRef = useRef<{ sessionId: number; top: number } | null>(null);
   const jumpToMessage = async (
     messageId: number,
     targetSessionId?: number,
@@ -10463,45 +10575,41 @@ return true;
       else setActiveSessionId(sessionId);
       return;
     }
+    if (sessionId !== null && scrollRef.current) {
+      returnScrollRef.current = { sessionId, top: scrollRef.current.scrollTop };
+    }
     let node = document.getElementById(`msg-${messageId}`);
-    // 目标不在最近一页时逐页往前加载（最多 5 页），不再点不开。
-    let beforeId = messages[0]?.id;
-    for (
-      let page = 0;
-      !node && page < 5 && sessionId !== null && beforeId;
-      page += 1
-    ) {
-      if (beforeId <= messageId) break;
-      const result = await api
-        .getState({ sessionId, beforeMessageId: beforeId })
-        .catch(() => null);
-      if (!result || result.messages.length === 0) break;
-      setOlderMessages((prev) => {
-        const existing = prev[sessionId] ?? [];
-        const seen = new Set(existing.map((row) => row.id));
-        return {
-          ...prev,
-          [sessionId]: [
-            ...result.messages.filter((row) => !seen.has(row.id)),
-            ...existing,
-          ],
-        };
-      });
-      beforeId = result.messages[0]?.id;
-      await new Promise((resolve) => window.setTimeout(resolve, 150));
-      node = document.getElementById(`msg-${messageId}`);
+    if (!node && sessionId !== null) {
+      const context = await api.getMessageContext({ messageId, before: 40, after: 40 }).catch(() => null);
+      if (context) {
+        setOlderMessages((prev) => {
+          const existing = prev[sessionId] ?? [];
+          const byId = new Map(existing.map((row) => [row.id, row]));
+          for (const row of context.messages) byId.set(row.id, row);
+          return { ...prev, [sessionId]: [...byId.values()].sort((a, b) => a.id - b.id) };
+        });
+        await new Promise((resolve) => window.setTimeout(resolve, 200));
+        node = document.getElementById(`msg-${messageId}`);
+      }
     }
     if (!node) {
-      setSendNotice("那条消息太靠前，没能定位到；可以向上滚动加载更早消息后重试。");
+      setSendNotice("那条消息没能定位到；可以向上滚动加载更早消息后重试。");
       return;
     }
     node.scrollIntoView({ behavior: "smooth", block: "center" });
     setHighlightedMessageId(messageId);
+    setSendNotice("已定位到原文。点「返回原位置」回到刚才的阅读处。");
     window.setTimeout(
-      () =>
-        setHighlightedMessageId((prev) => (prev === messageId ? null : prev)),
+      () => setHighlightedMessageId((prev) => (prev === messageId ? null : prev)),
       2200,
     );
+  };
+  const returnToReadingPosition = () => {
+    const saved = returnScrollRef.current;
+    if (!saved || saved.sessionId !== displayedSessionId || !scrollRef.current) return;
+    scrollRef.current.scrollTo({ top: saved.top, behavior: "smooth" });
+    returnScrollRef.current = null;
+    setSendNotice("");
   };
 
   useEffect(() => {
@@ -12931,6 +13039,30 @@ return true;
               </div>
             )}
 
+            {(state.data?.plans ?? []).filter((plan) => ["awaiting_confirmation", "running", "paused", "failed"].includes(plan.status)).slice(0, 1).map((plan) => (
+              <div key={plan.id} role="status" aria-label={`计划 ${plan.title}`} className="panel-in mb-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 shadow-[var(--shadow-composer)]">
+                <p className="text-sm font-medium">计划：{plan.title} <span className="font-normal text-[var(--dim)]">{plan.status === "awaiting_confirmation" ? "待确认（未派发、未计费）" : plan.status === "running" ? "执行中（上游已开始，仍可能计费）" : "已暂停（停止后续步骤）"} · 预估约 {Math.round(plan.steps.reduce((sum, st) => sum + st.estimatedTokens, 0) / 100) / 10}k token{plan.budgetTokens !== null ? ` · 预算 ${Math.round(plan.budgetTokens / 1000)}k` : ""}</span></p>
+                {plan.steps.map((step) => (
+                  <p key={step.id} className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{step.stepIndex}. {step.memberNames.join("、")} · {step.toolsEnabled ? "工具开" : "工具关"} · {step.status} · {step.instruction.slice(0, 100)} · 预计产物：{step.expectedOutput}{step.error ? ` · ${step.error}` : ""}</p>
+                ))}
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {plan.status === "awaiting_confirmation" && <button type="button" aria-label="确认执行计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "confirm" })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">确认执行</button>}
+                  {plan.status === "running" && <button type="button" aria-label="暂停计划后续步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "pause" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">暂停后续</button>}
+                  {plan.steps.some((st) => st.status === "failed") && <button type="button" aria-label="只重试失败步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "retryStep" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">只重试失败步</button>}
+                  <button type="button" aria-label="追加计划预算" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "addBudget" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">追加 100k 预算</button>
+                  <button type="button" aria-label="取消计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "cancel" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] text-[var(--danger)] disabled:opacity-50">取消计划</button>
+                </div>
+              </div>
+            ))}
+            <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-[12.5px] text-[var(--dim)]">
+              {displayedSessionId !== null && draftSaveStatus[displayedSessionId] && <span role="status">{draftSaveStatus[displayedSessionId]}</span>}
+              {state.data?.cost && <span>成本 已用约 {Math.round(state.data.cost.usedTokens / 100) / 10}k{state.data.cost.reservedTokens > 0 ? ` · 预留约 ${Math.round(state.data.cost.reservedTokens / 100) / 10}k` : ""}{state.data.cost.budgetTokens !== null ? ` / 预算 ${Math.round(state.data.cost.budgetTokens / 1000)}k` : ""}</span>}
+              <button type="button" aria-label="创建检查点" disabled={displayedSessionId === null || createCheckpoint.isPending} onClick={() => createCheckpoint.mutate()} className="underline-offset-2 hover:underline disabled:opacity-50">创建检查点</button>
+              {(state.data?.checkpoints ?? []).slice(0, 1).map((cp) => (
+                <button key={cp.id} type="button" aria-label={`回滚摘要到检查点 ${cp.title}`} disabled={restoreCheckpoint.isPending} onClick={() => restoreCheckpoint.mutate(cp.id)} className="underline-offset-2 hover:underline disabled:opacity-50">回滚摘要到最近检查点</button>
+              ))}
+              <button type="button" aria-label="返回原阅读位置" onClick={returnToReadingPosition} className="underline-offset-2 hover:underline">返回原位置</button>
+            </div>
             {sendError && (
               <p
                 role="alert"
@@ -13131,6 +13263,15 @@ return true;
                         )}
                     </>
                   )}
+                  <button
+                    type="button"
+                    aria-label="追加讨论预算 100k token"
+                    disabled={controlDiscussion.isPending}
+                    onClick={() => controlDiscussion.mutate({ discussionId: activeDiscussion.id, action: "addBudget" })}
+                    className="shrink-0 rounded-full px-2.5 py-1.5 text-[13px] font-medium text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)] disabled:opacity-50"
+                  >
+                    追加预算
+                  </button>
                   <button
                     type="button"
                     aria-label="停止这场讨论，不再总结"
@@ -13818,6 +13959,22 @@ return true;
                 </button>
                 <button
                   type="button"
+                  aria-label={activeSession?.planModeEnabled ? "计划模式已开启：发送先生成计划，确认后执行。点击关闭" : "开启计划模式：多步骤或高成本任务先出计划，确认后执行"}
+                  aria-pressed={activeSession?.planModeEnabled ?? false}
+                  title="计划模式（先出计划，确认后执行）"
+                  disabled={displayedSessionId === null || sessionFlags.isPending}
+                  onClick={() => {
+                    if (displayedSessionId === null) return;
+                    const next = !(activeSession?.planModeEnabled ?? false);
+                    sessionFlags.mutate({ sessionId: displayedSessionId, planModeEnabled: next }, { onSuccess: () => setSendNotice(next ? "计划模式已开：发送先生成计划，展示步骤/成员/工具/预算，确认后才执行。" : "计划模式已关：恢复直接发送。") });
+                  }}
+                  className={activeSession?.planModeEnabled ? "flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--text)] px-2 py-2 text-[13px] font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-50 min-[420px]:px-3" : "flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border)] px-2 py-2 text-[13px] font-medium text-[var(--dim)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)] disabled:opacity-50 min-[420px]:px-3"}
+                >
+                  <ListIcon size={14} />
+                  <span className="hidden min-[420px]:inline">计划</span>
+                </button>
+                <button
+                  type="button"
                   aria-label="圆桌工具：自主讨论、流水线模板、技能、生成图画廊"
                   aria-expanded={roundtableToolsOpen}
                   title="圆桌工具"
@@ -13957,6 +14114,11 @@ return true;
           focusedMemberId={panelMemberId}
           onEditMember={(member) => openMemberEditor(member)}
           onOpenSession={openSessionById}
+          timeline={state.data?.timeline ?? []}
+          plans={state.data?.plans ?? []}
+          checkpoints={state.data?.checkpoints ?? []}
+          cost={state.data?.cost}
+          onJumpMessage={(messageId, sessionId) => void jumpToMessage(messageId, sessionId)}
           onOpenConsole={() => setView("console")}
         />
         </div>
@@ -13989,6 +14151,11 @@ return true;
               focusedMemberId={panelMemberId}
               onEditMember={(member) => openMemberEditor(member)}
               onOpenSession={openSessionById}
+              timeline={state.data?.timeline ?? []}
+              plans={state.data?.plans ?? []}
+              checkpoints={state.data?.checkpoints ?? []}
+              cost={state.data?.cost}
+              onJumpMessage={(messageId, sessionId) => { setApprovalDrawerOpen(false); void jumpToMessage(messageId, sessionId); }}
               initialTab={pendingApprovalCount > 0 ? "approvals" : "activity"}
               onClose={() => setApprovalDrawerOpen(false)}
               onOpenConsole={() => {

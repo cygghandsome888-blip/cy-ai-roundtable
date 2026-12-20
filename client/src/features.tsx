@@ -399,6 +399,9 @@ const flatItems: { run: () => void }[] = [
 ...(search.data?.results ?? []).map((result) => ({ run: () => { onJumpMessage(result.sessionId, result.messageId); onClose(); } })),
 ...matchedMembers.map((member) => ({ run: () => { onOpenMember(member); onClose(); } })),
 ];
+useEffect(() => {
+document.getElementById(`palette-option-${selectedIndex}`)?.scrollIntoView({ block: "nearest" });
+}, [selectedIndex]);
 const rowClass = (index: number) =>
 `flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-[var(--surface-alt)] ${index === selectedIndex ? "bg-[var(--surface-alt)]" : ""}`;
 return (
@@ -430,20 +433,28 @@ const delta = event.key === "ArrowDown" ? 1 : -1;
 return (prev + delta + flatItems.length) % flatItems.length;
 });
 }
+if (event.key === "Tab") { event.preventDefault(); return; }
 if (
 event.key === "Enter" &&
 !event.nativeEvent.isComposing &&
-event.keyCode !== 229
+event.keyCode !== 229 &&
+debounced === query.trim() &&
+!search.isFetching
 ) {
 const item = flatItems[Math.min(selectedIndex, flatItems.length - 1)];
 if (item) item.run();
 }
 }}
 aria-label="搜索会话、消息、成员或动作"
+role="combobox"
+aria-expanded="true"
+aria-controls="palette-listbox"
+aria-activedescendant={flatItems.length > 0 ? `palette-option-${Math.min(selectedIndex, flatItems.length - 1)}` : undefined}
 placeholder="搜会话、消息、成员，或输入动作…"
 className="w-full border-b border-[var(--border)] bg-transparent px-5 py-4 text-base outline-none placeholder:text-[var(--faint)]"
 />
-<div className="max-h-[62dvh] overflow-y-auto p-2">
+<p className="sr-only" role="status" aria-live="polite">{flatItems.length} 个结果，当前第 {flatItems.length > 0 ? Math.min(selectedIndex + 1, flatItems.length) : 0} 个</p>
+<div id="palette-listbox" role="listbox" aria-label="命令面板结果" className="max-h-[62dvh] overflow-y-auto p-2">
 {matchedActions.length > 0 && (
 <>
 <p className="px-3 pt-2 pb-1 text-xs font-medium text-[var(--faint)]">
@@ -452,6 +463,9 @@ className="w-full border-b border-[var(--border)] bg-transparent px-5 py-4 text-
 {matchedActions.map((action, index) => (
 <button
 key={action.id}
+id={`palette-option-${index}`}
+role="option"
+aria-selected={index === selectedIndex}
 type="button"
 aria-label={`执行动作：${action.label}`}
 onClick={() => {
@@ -480,6 +494,9 @@ className={rowClass(index)}
 {matchedSessions.map((session, index) => (
 <button
 key={session.id}
+id={`palette-option-${matchedActions.length + index}`}
+role="option"
+aria-selected={matchedActions.length + index === selectedIndex}
 type="button"
 aria-label={`打开会话 ${session.title}`}
 onClick={() => {
@@ -510,6 +527,9 @@ className={rowClass(matchedActions.length + index)}
 {(search.data?.results?? []).map((result, index) => (
 <button
 key={result.messageId}
+id={`palette-option-${matchedActions.length + matchedSessions.length + index}`}
+role="option"
+aria-selected={matchedActions.length + matchedSessions.length + index === selectedIndex}
 type="button"
 aria-label={`跳到会话 ${result.sessionTitle} 里的消息：${result.excerpt.slice(0, 40)}`}
 onClick={() => {
@@ -548,6 +568,9 @@ className={rowClass(matchedActions.length + matchedSessions.length + index)}
 {matchedMembers.map((member, index) => (
 <button
 key={member.id}
+id={`palette-option-${matchedActions.length + matchedSessions.length + (search.data?.results.length ?? 0) + index}`}
+role="option"
+aria-selected={matchedActions.length + matchedSessions.length + (search.data?.results.length ?? 0) + index === selectedIndex}
 type="button"
 aria-label={`打开成员 ${member.name}`}
 onClick={() => {

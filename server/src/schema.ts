@@ -217,6 +217,11 @@ export const sessions = sqliteTable("sessions", {
   // summaryUpdatedAt，否则 Hub 水位误判摘要已更新、全体成员被
   // 打回精简背景并丢回读/索引。summaryUpdatedAt 只在正文真更新时写。
   summaryRequestedAt: integer("summary_requested_at", { mode: "timestamp_ms" }),
+  summaryRequestId: text("summary_request_id"),
+  summarySourceRevision: integer("summary_source_revision").notNull().default(0),
+  draftRevision: integer("draft_revision").notNull().default(0),
+  costBudgetTokens: integer("cost_budget_tokens"),
+  planModeEnabled: integer("plan_mode_enabled", { mode: "boolean" }).notNull().default(false),
   // 发送范围（按会话记住）：full 完整会话 / member 仅与该成员相关 /
   // question 仅当前问题（置顶背景永远包含）。
   contextScope: text("context_scope", {
@@ -282,7 +287,7 @@ export const messages = sqliteTable("messages", {
   // Dispatch-queue status, set on user messages that call any reachable
   // Muse seat (the host, and/or a Hub-relayed executor).
   hostStatus: text("host_status", {
-    enum: ["pending", "processing", "replied", "failed"],
+    enum: ["pending", "processing", "replied", "failed", "cancelled"],
   }),
   replyToId: integer("reply_to_id"),
   // 引用回复（Codex / Claude Code 式）：用户引用某条消息（成员回答
@@ -351,6 +356,9 @@ export const messages = sqliteTable("messages", {
   // 只落一条，杜绝重复派发与同一回复重复入库（2026-12-19 实证：
   // 步骤被重复派发 7 次、同一 Hub 回复入库两次）。
   sourceKey: text("source_key"),
+  revision: integer("revision").notNull().default(1),
+  clientRequestKey: text("client_request_key"),
+  requestHash: text("request_hash").notNull().default(""),
   chainStepId: integer("chain_step_id"),
   chainAttempt: integer("chain_attempt"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
@@ -361,6 +369,9 @@ export const messages = sqliteTable("messages", {
     index("messages_member_idx").on(table.memberId, table.id),
     index("messages_reply_to_idx").on(table.replyToId),
     uniqueIndex("messages_source_key_unique").on(table.sourceKey).where(sql`${table.sourceKey} IS NOT NULL`),
+    uniqueIndex("messages_client_request_unique").on(table.sessionId, table.clientRequestKey).where(sql`${table.clientRequestKey} IS NOT NULL`),
+    index("messages_host_status_idx").on(table.hostStatus, table.id),
+    index("messages_session_host_idx").on(table.sessionId, table.hostStatus, table.id),
   ]);
 
 // 审批中心： items the manager writes when a member needs Wang's approval
@@ -381,6 +392,9 @@ export const approvals = sqliteTable("approvals", {
     .notNull()
     .default("pending"),
   decisionNote: text("decision_note").notNull().default(""),
+  decisionId: text("decision_id"),
+  decisionSyncStatus: text("decision_sync_status", { enum: ["none", "pending", "synced", "failed"] }).notNull().default("none"),
+  decisionSyncError: text("decision_sync_error"),
   relayStatus: text("relay_status", { enum: ["none", "pending", "relayed"] })
     .notNull()
     .default("none"),
@@ -394,6 +408,7 @@ export const approvals = sqliteTable("approvals", {
 }, (table) => [
     index("approvals_status_idx").on(table.status, table.id),
     index("approvals_member_idx").on(table.memberId),
+    uniqueIndex("approvals_decision_id_unique").on(table.decisionId).where(sql`${table.decisionId} IS NOT NULL`),
   ]);
 
 // 任务看板： todo 待派 / doing 进行中 / done 已完成. The manager maintains
@@ -462,11 +477,13 @@ export const hubDispatches = sqliteTable("hub_dispatches", {
   // processing = 已被某个同步认领、正在拉回复入库（条件更新认领，
   // 并发 syncHub 不会把同一回复发两次）；认领超时可被重新认领。
   status: text("status", {
-    enum: ["pending", "processing", "done", "failed"],
+    enum: ["pending", "processing", "done", "failed", "cancelled"],
   })
     .notNull()
     .default("pending"),
   error: text("error"),
+  executionId: integer("execution_id"),
+  messageRevision: integer("message_revision").notNull().default(1),
   // 流水线步骤派发的防重引用：(chain_step_id, chain_attempt,
   // member_id) 唯一索引，同一尝试只派发一次；重试 attempt+1 放行。
   chainStepId: integer("chain_step_id"),
@@ -509,6 +526,7 @@ export const hubDispatches = sqliteTable("hub_dispatches", {
     index("hub_dispatches_message_idx").on(table.userMessageId),
     index("hub_dispatches_channel_idx").on(table.hubChannelId, table.id),
     index("hub_dispatches_member_idx").on(table.memberId, table.id),
+    index("hub_dispatches_execution_idx").on(table.executionId),
   ]);
 
 // API 直连派发：一条用户消息叫到已填 Key 的外部座位时，每位座位一
@@ -524,6 +542,8 @@ export const directDispatches = sqliteTable("direct_dispatches", {
   // 当次所选模型快照（座位内选模型 / @模型名覆盖），与消息
   // target_models 一致，回复标注也以它为准。
   modelName: text("model_name").notNull().default(""),
+  executionId: integer("execution_id"),
+  messageRevision: integer("message_revision").notNull().default(1),
   chainStepId: integer("chain_step_id"),
   chainAttempt: integer("chain_attempt"),
   status: text("status", {
@@ -561,6 +581,7 @@ export const directDispatches = sqliteTable("direct_dispatches", {
     index("direct_dispatches_session_idx").on(table.sessionId, table.id),
     index("direct_dispatches_member_idx").on(table.memberId, table.id),
     uniqueIndex("direct_dispatches_chain_attempt_unique").on(table.chainStepId, table.chainAttempt, table.memberId).where(sql`${table.chainStepId} IS NOT NULL`),
+    index("direct_dispatches_execution_idx").on(table.executionId),
   ]);
 
 // 消息附件：文件本体存 ctx.blobs（blob_key 引用），这里只存元数据。
@@ -583,6 +604,8 @@ export const attachments = sqliteTable("attachments", {
   // 来源：generated 生图座位生成 / hub Hub 回复附件 / upload 用户上传 /
   // reference 从画廊克隆的参考图。画廊据此与发送者筛选。
   origin: text("origin").notNull().default(""),
+  claimKey: text("claim_key"),
+  claimedAt: integer("claimed_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date())
@@ -590,6 +613,7 @@ export const attachments = sqliteTable("attachments", {
     index("attachments_message_id_idx").on(table.messageId),
     index("attachments_session_idx").on(table.sessionId, table.id),
     index("attachments_blob_key_idx").on(table.blobKey),
+    index("attachments_claim_key_idx").on(table.claimKey),
   ]);
 
 // 全局「圆桌背景」（单行 id=1，类似 CLAUDE.md）：跨会话自动注入
@@ -614,6 +638,8 @@ export const summaryVersions = sqliteTable("summary_versions", {
   summary: text("summary").notNull(),
   upToMessageId: integer("up_to_message_id").notNull(),
   source: text("source").notNull().default("manager"),
+  requestId: text("request_id"),
+  sourceRevision: integer("source_revision").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date())
@@ -645,6 +671,10 @@ export const queuedSends = sqliteTable("queued_sends", {
   // 排队时带的多引用（JSON 同 messages.quotes_json）：发出时原样
   // 带上，不再像旧版排队把引用丢掉。撤回编辑时也恢复到输入框。
   quotesJson: text("quotes_json").notNull().default(""),
+  clientRequestKey: text("client_request_key"),
+  requestHash: text("request_hash").notNull().default(""),
+  leaseExpiresAt: integer("lease_expires_at", { mode: "timestamp_ms" }),
+  attempts: integer("attempts").notNull().default(0),
   status: text("status", {
     enum: ["pending", "sending", "sent", "cancelled", "failed"],
   })
@@ -660,6 +690,8 @@ export const queuedSends = sqliteTable("queued_sends", {
     .$defaultFn(() => new Date())
 }, (table) => [
     index("queued_sends_session_status_idx").on(table.sessionId, table.status, table.id),
+    uniqueIndex("queued_sends_client_request_unique").on(table.sessionId, table.clientRequestKey).where(sql`${table.clientRequestKey} IS NOT NULL`),
+    index("queued_sends_status_session_idx").on(table.status, table.sessionId, table.id),
   ]);
 
 // 联网搜索配置（单行 id=1）：web_search 工具的搜索服务 Key
@@ -705,6 +737,11 @@ export const chainRuns = sqliteTable("chain_runs", {
   currentStep: integer("current_step").notNull().default(1),
   totalSteps: integer("total_steps").notNull(),
   originalContent: text("original_content").notNull().default(""),
+  sourceQueuedSendId: integer("source_queued_send_id"),
+  sourceClientKey: text("source_client_key"),
+  planId: integer("plan_id"),
+  budgetTokens: integer("budget_tokens"),
+  reservedTokens: integer("reserved_tokens").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -714,6 +751,8 @@ export const chainRuns = sqliteTable("chain_runs", {
 }, (table) => [
     index("chain_runs_session_status_idx").on(table.sessionId, table.status, table.id),
     index("chain_runs_status_idx").on(table.status, table.id),
+    uniqueIndex("chain_runs_source_queued_unique").on(table.sourceQueuedSendId).where(sql`${table.sourceQueuedSendId} IS NOT NULL`),
+    uniqueIndex("chain_runs_source_client_unique").on(table.sessionId, table.sourceClientKey).where(sql`${table.sourceClientKey} IS NOT NULL`),
   ]);
 
 export const chainSteps = sqliteTable("chain_steps", {
@@ -827,6 +866,8 @@ export const discussionRuns = sqliteTable("discussion_runs", {
   endReason: text("end_reason").notNull().default(""),
   tokenBudget: integer("token_budget").notNull().default(300000),
   tokensUsed: integer("tokens_used").notNull().default(0),
+  reservedTokens: integer("reserved_tokens").notNull().default(0),
+  budgetStatus: text("budget_status", { enum: ["ok", "paused", "exceeded"] }).notNull().default("ok"),
   tokensEstimated: integer("tokens_estimated", { mode: "boolean" })
     .notNull()
     .default(false),
@@ -1035,3 +1076,135 @@ export const contextDispatchSnapshots = sqliteTable(
     index("context_dispatch_snapshots_session_idx").on(table.sessionId, table.id),
   ],
 );
+
+
+// 统一执行记录：一条用户消息的某个修订、某位成员、某次尝试。
+// 停止/编辑/重试都落明确终态，迟到回复只能绑定仍活动的执行，
+// 不能覆盖新问题或把已取消状态改回 replied。任务时间线与成本
+// 预留也复用这张表，避免再造一套孤立状态。
+export const messageExecutions = sqliteTable("message_executions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userMessageId: integer("user_message_id").notNull(),
+  sessionId: integer("session_id").notNull(),
+  memberId: integer("member_id").notNull(),
+  revision: integer("revision").notNull().default(1),
+  attempt: integer("attempt").notNull().default(1),
+  route: text("route").notNull().default("pending"),
+  status: text("status", { enum: ["pending", "processing", "replied", "failed", "cancelled", "superseded"] }).notNull().default("pending"),
+  sourceKey: text("source_key"),
+  replyMessageId: integer("reply_message_id"),
+  error: text("error"),
+  toolsEnabled: integer("tools_enabled", { mode: "boolean" }).notNull().default(false),
+  estimatedInputTokens: integer("estimated_input_tokens").notNull().default(0),
+  reservedTokens: integer("reserved_tokens").notNull().default(0),
+  actualInputTokens: integer("actual_input_tokens"),
+  actualOutputTokens: integer("actual_output_tokens"),
+  actualTotalTokens: integer("actual_total_tokens"),
+  planId: integer("plan_id"),
+  planStepId: integer("plan_step_id"),
+  chainStepId: integer("chain_step_id"),
+  discussionTurnId: integer("discussion_turn_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  settledAt: integer("settled_at", { mode: "timestamp_ms" }),
+}, (table) => [
+  uniqueIndex("message_executions_source_key_unique").on(table.sourceKey).where(sql`${table.sourceKey} IS NOT NULL`),
+  uniqueIndex("message_executions_attempt_unique").on(table.userMessageId, table.memberId, table.revision, table.attempt),
+  index("message_executions_message_idx").on(table.userMessageId, table.memberId, table.id),
+  index("message_executions_session_status_idx").on(table.sessionId, table.status, table.id),
+  index("message_executions_member_status_idx").on(table.memberId, table.status, table.id),
+]);
+
+export const approvalDecisionEvents = sqliteTable("approval_decision_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  approvalId: integer("approval_id").notNull(),
+  decisionId: text("decision_id").notNull(),
+  decision: text("decision", { enum: ["approved", "rejected"] }).notNull(),
+  note: text("note").notNull().default(""),
+  syncStatus: text("sync_status", { enum: ["none", "pending", "synced", "failed"] }).notNull().default("pending"),
+  syncError: text("sync_error"),
+  attempts: integer("attempts").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (table) => [
+  uniqueIndex("approval_decision_events_decision_unique").on(table.decisionId),
+  uniqueIndex("approval_decision_events_approval_unique").on(table.approvalId),
+  index("approval_decision_events_sync_idx").on(table.syncStatus, table.id),
+]);
+
+// blob 延迟回收：删会话/清空先在同一 DB batch 里登记，再删引用；
+// 提交后逐个核查附件与生图账本，仍被引用就保留。故障时 DB 回滚，
+// 不会出现消息还在、附件字节先没了。
+export const blobGcQueue = sqliteTable("blob_gc_queue", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  blobKey: text("blob_key").notNull(),
+  reason: text("reason").notNull().default(""),
+  status: text("status", { enum: ["pending", "done", "retained", "failed"] }).notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  error: text("error"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (table) => [
+  uniqueIndex("blob_gc_queue_active_unique").on(table.blobKey).where(sql`${table.status} IN ('pending', 'failed')`),
+  index("blob_gc_queue_status_idx").on(table.status, table.id),
+]);
+
+// Codex 式计划模式：先生成可编辑计划，用户确认后才按步骤执行。
+// 计划本身不调用模型；步骤可来自接力解析、讨论或用户手动拆分。
+export const planRuns = sqliteTable("plan_runs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  sessionId: integer("session_id").notNull(),
+  title: text("title").notNull().default("执行计划"),
+  goal: text("goal").notNull().default(""),
+  status: text("status", { enum: ["draft", "awaiting_confirmation", "running", "paused", "done", "failed", "cancelled"] }).notNull().default("draft"),
+  sourceContent: text("source_content").notNull().default(""),
+  budgetTokens: integer("budget_tokens"),
+  reservedTokens: integer("reserved_tokens").notNull().default(0),
+  actualTokens: integer("actual_tokens").notNull().default(0),
+  chainId: integer("chain_id"),
+  discussionId: integer("discussion_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (table) => [
+  index("plan_runs_session_status_idx").on(table.sessionId, table.status, table.id),
+]);
+
+export const planSteps = sqliteTable("plan_steps", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  planId: integer("plan_id").notNull(),
+  stepIndex: integer("step_index").notNull(),
+  title: text("title").notNull().default(""),
+  instruction: text("instruction").notNull().default(""),
+  memberIds: text("member_ids").notNull().default("[]"),
+  toolsEnabled: integer("tools_enabled", { mode: "boolean" }).notNull().default(false),
+  expectedOutput: text("expected_output").notNull().default(""),
+  estimatedTokens: integer("estimated_tokens").notNull().default(0),
+  status: text("status", { enum: ["draft", "pending", "running", "done", "failed", "cancelled", "skipped"] }).notNull().default("draft"),
+  userMessageId: integer("user_message_id"),
+  replyMessageId: integer("reply_message_id"),
+  error: text("error"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (table) => [
+  index("plan_steps_plan_idx").on(table.planId, table.stepIndex, table.id),
+]);
+
+// 检查点：记录被采纳结论/摘要版本/分支点/图片版本。回滚只恢复
+// 本地文本与摘要指针；已发出的外部操作和已产生费用明确不回滚。
+export const checkpoints = sqliteTable("checkpoints", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  sessionId: integer("session_id").notNull(),
+  title: text("title").notNull().default("检查点"),
+  note: text("note").notNull().default(""),
+  messageId: integer("message_id"),
+  summaryVersion: integer("summary_version"),
+  summaryText: text("summary_text").notNull().default(""),
+  summaryUpToMessageId: integer("summary_up_to_message_id"),
+  planId: integer("plan_id"),
+  chainId: integer("chain_id"),
+  evidenceMessageIds: text("evidence_message_ids").notNull().default("[]"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (table) => [
+  index("checkpoints_session_idx").on(table.sessionId, table.id),
+]);

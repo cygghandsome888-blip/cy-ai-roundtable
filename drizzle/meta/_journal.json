@@ -12,7 +12,7 @@
     {
       "idx": 1,
       "version": "6",
-      "when": 1797592271048,
+      "when": 1797592271049,
       "tag": "0002_roundtable_members_and_messages",
       "breakpoints": true
     },
@@ -208,7 +208,7 @@
     {
       "idx": 29,
       "version": "6",
-      "when": 1797695917616,
+      "when": 1797695917617,
       "tag": "0030_member_session_context_ledger_shadow",
       "breakpoints": true
     },
@@ -245,6 +245,13 @@
       "version": "6",
       "when": 1797741426574,
       "tag": "0035_hub_dispatch_sent_at_for_timing",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1797743669711,
+      "tag": "0036_executions_plans_checkpoints_cost_and_safety",
       "breakpoints": true
     }
   ]

@@ -38,7 +38,7 @@
 // message and adds an honest system note.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, inArray, isNull, gt, like, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, isNotNull, gt, like, lt, ne, or, sql } from "drizzle-orm";
 import {
 connectHub,
 decryptSecret,
@@ -135,7 +135,7 @@ const providerTypeSchema = z.enum([
   "user",
 ]);
 const connectionStatusSchema = z.enum(["connected", "hub", "pending"]);
-const hostStatusSchema = z.enum(["pending", "processing", "replied", "failed"]);
+const hostStatusSchema = z.enum(["pending", "processing", "replied", "failed", "cancelled"]);
 
 const modelOptionSchema = z.object({
   modelName: z.string(),
@@ -226,6 +226,9 @@ const sessionSchema = z.object({
   archived: z.boolean(),
   draftText: z.string(),
   draftTargetIds: z.array(z.number()),
+  draftRevision: z.number().default(0),
+  costBudgetTokens: z.number().nullable().default(null),
+  planModeEnabled: z.boolean().default(false),
   debateEnabled: z.boolean(),
   // 联网/工具开关（默认关、按会话记住）：开启后外部文本座位
   // 自主调用只读工具（联网搜索/读网页/时间/查历史），上限 6 步。
@@ -367,6 +370,9 @@ const assembledContextSchema = z.object({
   ledgerBudgetTokens: z.number().nullable().default(null),
   ledgerOmittedCount: z.number().default(0),
   ledgerOmittedUpToMessageId: z.number().nullable().default(null),
+  sharedExceptions: z.array(z.string()).default([]),
+  estimatedOutputTokens: z.number().default(0),
+  reservedTokens: z.number().default(0),
 });
 
 const contextInfoSchema = z.object({
@@ -436,6 +442,7 @@ const messageSchema = z.object({
   senderModel: z.string(),
   content: z.string(),
   targetMemberIds: z.array(z.number()),
+  revision: z.number().default(1),
   hostStatus: hostStatusSchema.nullable(),
   replyToId: z.number().nullable(),
   // 引用回复：被引用消息 id（点击跳回高亮）、发送者名与摘录快照。
@@ -482,7 +489,7 @@ const messageSchema = z.object({
   hubTargets: z.array(
     z.object({
       memberId: z.number(),
-      status: z.enum(["pending", "processing", "done", "failed"]),
+      status: z.enum(["pending", "processing", "done", "failed", "cancelled"]),
       failureKind: z.enum(["", "generation", "timeout", "send", "stopped"]),
     }),
   ).default([]),
@@ -534,6 +541,9 @@ const approvalSchema = z.object({
   status: z.enum(["pending", "approved", "rejected"]),
   decisionNote: z.string(),
   relayStatus: z.enum(["none", "pending", "relayed"]),
+  decisionId: z.string().nullable().default(null),
+  decisionSyncStatus: z.enum(["none", "pending", "synced", "failed"]).default("none"),
+  decisionSyncError: z.string().nullable().default(null),
   createdAt: z.string(),
   decidedAt: z.string().nullable(),
 });
@@ -570,6 +580,43 @@ const hubStatusSchema = z.object({
   lastOkAt: z.string().nullable(),
   lastError: z.string().nullable(),
   lastSyncAt: z.string().nullable(),
+});
+
+
+const executionSchema = z.object({
+  id: z.number(), userMessageId: z.number(), sessionId: z.number(), memberId: z.number(),
+  memberName: z.string(), revision: z.number(), attempt: z.number(), route: z.string(),
+  status: z.enum(["pending", "processing", "replied", "failed", "cancelled", "superseded"]),
+  replyMessageId: z.number().nullable(), error: z.string().nullable(),
+  estimatedInputTokens: z.number(), reservedTokens: z.number(),
+  actualTotalTokens: z.number().nullable(), createdAt: z.string(), updatedAt: z.string(),
+});
+const planStepSchema = z.object({
+  id: z.number(), planId: z.number(), stepIndex: z.number(), title: z.string(),
+  instruction: z.string(), memberIds: z.array(z.number()), memberNames: z.array(z.string()),
+  toolsEnabled: z.boolean(), expectedOutput: z.string(), estimatedTokens: z.number(),
+  status: z.enum(["draft", "pending", "running", "done", "failed", "cancelled", "skipped"]),
+  userMessageId: z.number().nullable(), replyMessageId: z.number().nullable(), error: z.string().nullable(),
+});
+const planSchema = z.object({
+  id: z.number(), sessionId: z.number(), title: z.string(), goal: z.string(),
+  status: z.enum(["draft", "awaiting_confirmation", "running", "paused", "done", "failed", "cancelled"]),
+  sourceContent: z.string(), budgetTokens: z.number().nullable(),
+  reservedTokens: z.number(), actualTokens: z.number(), chainId: z.number().nullable(),
+  steps: z.array(planStepSchema), createdAt: z.string(), updatedAt: z.string(),
+});
+const checkpointSchema = z.object({
+  id: z.number(), sessionId: z.number(), title: z.string(), note: z.string(),
+  messageId: z.number().nullable(), summaryVersion: z.number().nullable(),
+  summaryUpToMessageId: z.number().nullable(), planId: z.number().nullable(),
+  evidenceMessageIds: z.array(z.number()), createdAt: z.string(),
+});
+const timelineSchema = z.object({
+  id: z.string(), kind: z.enum(["execution", "chain", "discussion", "approval", "plan", "checkpoint", "queued"]),
+  title: z.string(), subtitle: z.string(), status: z.string(),
+  memberId: z.number().nullable(), messageId: z.number().nullable(),
+  sessionId: z.number(), createdAt: z.string(), updatedAt: z.string(),
+  reservedTokens: z.number().default(0), actualTokens: z.number().nullable().default(null),
 });
 
 const memberInputSchema = z.object({
@@ -1898,6 +1945,7 @@ function toMessage(row: MessageRow): z.infer<typeof messageSchema> {
     senderModel: row.senderModel,
     content: row.content,
     targetMemberIds: parseTargetIds(row.targetMemberIds),
+    revision: row.revision ?? 1,
     hostStatus: row.hostStatus,
     replyToId: row.replyToId,
     quoteMessageId: row.quoteMessageId,
@@ -2590,6 +2638,8 @@ sessionId: number;
 summary: string;
 upToMessageId: number;
 source: string;
+requestId?: string | null;
+sourceRevision?: number | null;
 },
 ): Promise<number> {
 const db = ctx.db<typeof schema>();
@@ -2608,6 +2658,8 @@ for (let attempt = 0; attempt < 3; attempt += 1) {
       summary: args.summary,
       upToMessageId: args.upToMessageId,
       source: args.source,
+      requestId: args.requestId ?? null,
+      sourceRevision: args.sourceRevision ?? 0,
     });
     return version;
   } catch (error) {
@@ -2707,8 +2759,9 @@ ledger?: boolean;
 const { scope} = options;
 const globalContext = (options.globalContext?? "").trim();
 const pinnedContext = session.pinnedContext.trim();
+const memberIsolated = scope === "member" && options.targetMemberId !== null;
 const hasSummary =
-scope!== "question" && session.contextSummary.trim().length > 0;
+scope!== "question" && !memberIsolated && session.contextSummary.trim().length > 0;
 const contextSummary = hasSummary? session.contextSummary.trim(): "";
 const summaryUpTo = hasSummary? session.summaryUpToMessageId: null;
 
@@ -2722,7 +2775,7 @@ row.senderType!== "system" &&
 if (scope === "question") {
 rows = [];
 } else {
-if (summaryUpTo!== null) {
+if (summaryUpTo!== null && !memberIsolated) {
 rows = rows.filter((row) => row.id > summaryUpTo);
 }
 if (scope === "member" && options.targetMemberId!== null) {
@@ -2809,7 +2862,11 @@ const recallRows = history.filter(
 (row) =>
 recallIds.includes(row.id) &&
 row.senderType!== "system" &&
-!inRows.has(row.id),
+!inRows.has(row.id) &&
+(!memberIsolated ||
+  row.memberId === options.targetMemberId ||
+  (row.senderType === "user" &&
+    parseTargetIds(row.targetMemberIds).includes(options.targetMemberId ?? -1))),
 );
 const recallText =
 recallRows.length > 0
@@ -2825,7 +2882,7 @@ return `#${row.id} ${text.length > 4000? `${text.slice(0, 4000)}…（原文较�
 // 需要细节时在回复末尾写 [[回读:#id]]，下一轮自动补原文；
 // 不需要就不用写。只在有摘要时给（没压缩时原文都在）。
 const coveredRows =
-summaryUpTo!== null
+summaryUpTo!== null && !memberIsolated
 ? history.filter(
 (row) => row.senderType!== "system" && row.id <= summaryUpTo,
 )
@@ -2992,6 +3049,14 @@ ledgerBudgetTokens: ledgerBudget,
 ledgerOmittedCount: ledgerOmittedRows.length,
 ledgerOmittedUpToMessageId:
 ledgerOmittedRows[ledgerOmittedRows.length - 1]?.id ?? null,
+sharedExceptions: [
+  ...(globalContext ? ["全局圆桌背景"] : []),
+  ...(pinnedContext ? ["置顶背景"] : []),
+  ...(currentQuotes.length > 0 ? [`用户主动引用 ${currentQuotes.length} 条`] : []),
+  ...(memberIsolated ? ["仅相关：共享摘要与他人索引/回读已隔离"] : []),
+],
+estimatedOutputTokens: Math.min(8000, Math.max(800, Math.round(estimatedTokens * 0.35))),
+reservedTokens: estimatedTokens + Math.min(8000, Math.max(800, Math.round(estimatedTokens * 0.35))),
 };
 }
 
@@ -4686,116 +4751,53 @@ async function deleteBlobIfUnreferenced(
   await ctx.blobs.delete(blobKey).catch(() => undefined);
 }
 
-async function deleteSessionAttachments(
-  ctx: Ctx,
-  sessionId: number,
-): Promise<void> {
+async function sessionCleanupBatch(ctx: Ctx, sessionId: number, mode: "delete" | "clear"): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.attachments)
-    .where(eq(schema.attachments.sessionId, sessionId));
-  for (const row of rows) {
-    // Forked sessions share blob keys; only delete bytes no other
-    // session's attachment still references.
-    const others = await db
-      .select({ id: schema.attachments.id })
-      .from(schema.attachments)
-      .where(
-        and(
-          eq(schema.attachments.blobKey, row.blobKey),
-          or(
-            ne(schema.attachments.sessionId, sessionId),
-            isNull(schema.attachments.sessionId),
-          ),
-        ),
-      )
-      .limit(1);
-    if (others.length > 0) continue;
-    const [claimRef] = await db
-      .select({ claimKey: schema.imageGenerationClaims.claimKey })
-      .from(schema.imageGenerationClaims)
-      .where(eq(schema.imageGenerationClaims.resultBlobKey, row.blobKey))
-      .limit(1);
-    if (claimRef) continue;
-    await ctx.blobs.delete(row.blobKey).catch(() => undefined);
-  }
-  await db
-    .delete(schema.attachments)
-    .where(eq(schema.attachments.sessionId, sessionId));
-}
-
-// 清理一个会话的运营行（链/排队/派发/摘要版本），删会话与
-// 清空共用：不留孤儿任务堵新链、堵排队或被后台同步误执行。
-async function deleteSessionOperations(
-  ctx: Ctx,
-  sessionId: number,
-): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  // 子查询代替 id 数组拼 inArray：超长会话（几千条消息）不再
-  // 撞 SQLite 绑定参数上限，也不先把全部 id 拉进内存。
-  const chainIdQuery = db
-    .select({ id: schema.chainRuns.id })
-    .from(schema.chainRuns)
-    .where(eq(schema.chainRuns.sessionId, sessionId));
-  const discussionIdQuery = db
-    .select({ id: schema.discussionRuns.id })
-    .from(schema.discussionRuns)
-    .where(eq(schema.discussionRuns.sessionId, sessionId));
-  const messageIdQuery = db
-    .select({ id: schema.messages.id })
-    .from(schema.messages)
-    .where(eq(schema.messages.sessionId, sessionId));
-  // 一批原子删除（batch = 单事务）：中途失败不留删一半的运营表；
-  // 子表用 inArray(子查询) 一次删，不逐条 N+1。生图重生任务与
-  // 幂等账本按锚点消息一并清理，不留孤儿行。
+  const attachmentRows = await db.select({ blobKey: schema.attachments.blobKey }).from(schema.attachments).where(eq(schema.attachments.sessionId, sessionId));
+  const messageIdQuery = db.select({ id: schema.messages.id }).from(schema.messages).where(eq(schema.messages.sessionId, sessionId));
+  const claimRows = await db.select({ resultBlobKey: schema.imageGenerationClaims.resultBlobKey }).from(schema.imageGenerationClaims).where(inArray(schema.imageGenerationClaims.anchorMessageId, messageIdQuery));
+  const blobKeys = [...new Set([...attachmentRows.map((r) => r.blobKey), ...claimRows.map((r) => r.resultBlobKey).filter(Boolean) as string[]])];
+  const chainIdQuery = db.select({ id: schema.chainRuns.id }).from(schema.chainRuns).where(eq(schema.chainRuns.sessionId, sessionId));
+  const discussionIdQuery = db.select({ id: schema.discussionRuns.id }).from(schema.discussionRuns).where(eq(schema.discussionRuns.sessionId, sessionId));
+  const planIdQuery = db.select({ id: schema.planRuns.id }).from(schema.planRuns).where(eq(schema.planRuns.sessionId, sessionId));
   const statements: BatchItem<"sqlite">[] = [
+    ...blobKeys.map((blobKey) => db.insert(schema.blobGcQueue).values({ blobKey, reason: mode === "delete" ? `删除会话 ${sessionId}` : `清空会话 ${sessionId}`, status: "pending" }).onConflictDoNothing()),
     db.delete(schema.chainSteps).where(inArray(schema.chainSteps.chainId, chainIdQuery)),
-    db
-      .delete(schema.discussionTurns)
-      .where(inArray(schema.discussionTurns.discussionId, discussionIdQuery)),
-    db
-      .delete(schema.imageRegenJobs)
-      .where(inArray(schema.imageRegenJobs.messageId, messageIdQuery)),
-    db
-      .delete(schema.imageGenerationClaims)
-      .where(
-        inArray(schema.imageGenerationClaims.anchorMessageId, messageIdQuery),
-      ),
+    db.delete(schema.discussionTurns).where(inArray(schema.discussionTurns.discussionId, discussionIdQuery)),
+    db.delete(schema.planSteps).where(inArray(schema.planSteps.planId, planIdQuery)),
+    db.delete(schema.imageRegenJobs).where(inArray(schema.imageRegenJobs.messageId, messageIdQuery)),
+    db.delete(schema.imageGenerationClaims).where(inArray(schema.imageGenerationClaims.anchorMessageId, messageIdQuery)),
+    db.delete(schema.messageExecutions).where(eq(schema.messageExecutions.sessionId, sessionId)),
     db.delete(schema.chainRuns).where(eq(schema.chainRuns.sessionId, sessionId)),
-    db
-      .delete(schema.discussionRuns)
-      .where(eq(schema.discussionRuns.sessionId, sessionId)),
+    db.delete(schema.discussionRuns).where(eq(schema.discussionRuns.sessionId, sessionId)),
+    db.delete(schema.planRuns).where(eq(schema.planRuns.sessionId, sessionId)),
+    db.delete(schema.checkpoints).where(eq(schema.checkpoints.sessionId, sessionId)),
     db.delete(schema.queuedSends).where(eq(schema.queuedSends.sessionId, sessionId)),
-    db
-      .delete(schema.directDispatches)
-      .where(eq(schema.directDispatches.sessionId, sessionId)),
-    db
-      .delete(schema.hubDispatches)
-      .where(eq(schema.hubDispatches.sessionId, sessionId)),
-    db
-      .delete(schema.summaryVersions)
-      .where(eq(schema.summaryVersions.sessionId, sessionId)),
-    db
-      .delete(schema.memberSessionContext)
-      .where(eq(schema.memberSessionContext.sessionId, sessionId)),
-    db
-      .delete(schema.contextDispatchSnapshots)
-      .where(eq(schema.contextDispatchSnapshots.sessionId, sessionId)),
+    db.delete(schema.directDispatches).where(eq(schema.directDispatches.sessionId, sessionId)),
+    db.delete(schema.hubDispatches).where(eq(schema.hubDispatches.sessionId, sessionId)),
+    db.delete(schema.summaryVersions).where(eq(schema.summaryVersions.sessionId, sessionId)),
+    db.delete(schema.memberSessionContext).where(eq(schema.memberSessionContext.sessionId, sessionId)),
+    db.delete(schema.contextDispatchSnapshots).where(eq(schema.contextDispatchSnapshots.sessionId, sessionId)),
+    db.delete(schema.attachments).where(eq(schema.attachments.sessionId, sessionId)),
+    db.delete(schema.messages).where(eq(schema.messages.sessionId, sessionId)),
+    db.delete(schema.appMeta).where(or(
+      like(schema.appMeta.key, `hub-watermark:%:${sessionId}`),
+      like(schema.appMeta.key, `identity-doc-sent:%:${sessionId}`),
+      ...(mode === "delete" ? [eq(schema.appMeta.key, `hub-session-channel:${sessionId}`)] : []),
+    )),
   ];
-  const claimRows = await db
-    .select({ resultBlobKey: schema.imageGenerationClaims.resultBlobKey })
-    .from(schema.imageGenerationClaims)
-    .where(
-      inArray(schema.imageGenerationClaims.anchorMessageId, messageIdQuery),
-    );
+  if (mode === "delete") {
+    statements.push(db.delete(schema.sessions).where(eq(schema.sessions.id, sessionId)));
+  } else {
+    statements.push(db.update(schema.sessions).set({
+      contextSummary: "", summaryUpToMessageId: null, summaryUpdatedAt: null, summaryStatus: "none",
+      summaryRequestedUpToMessageId: null, summaryRequestedAt: null, summaryRequestId: null,
+      recallMessageIds: "[]", draftText: "", draftRevision: 0,
+    }).where(eq(schema.sessions.id, sessionId)));
+  }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
-  for (const key of new Set(
-    claimRows.map((row) => row.resultBlobKey).filter(Boolean) as string[],
-  )) {
-    await deleteBlobIfUnreferenced(ctx, key);
-  }
+  await processBlobGc(ctx, 100).catch(backgroundError("blob GC", undefined));
 }
 
 async function loadSessionHistory(
@@ -4877,12 +4879,25 @@ function mentionAliases(member: MemberRow): string[] {
 // never read as @GLM-5.3.
 // @ 提及边界：代码块/行内代码/引用行里的 @ 是讨论不是调用，
 // 邮箱式 a@GLM.com、@GLMxyz 这类无边界子串不触发付费成员。
-function maskNonMentionText(content: string): string {
-  return content
+function maskProtectedText(content: string): string {
+  let masked = content
     .replace(/```[\s\S]*?(?:```|$)/g, (m) => " ".repeat(m.length))
     .replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length))
-    .replace(/^>.*$/gm, (m) => " ".repeat(m.length));
+    .replace(/^>.*$/gm, (m) => " ".repeat(m.length))
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => " ".repeat(m.length));
+  const pairs: Record<string, string> = { "「": "」", "『": "』", "“": "”", "《": "》", '"': '"' };
+  const chars = [...masked];
+  for (let i = 0; i < chars.length; i += 1) {
+    const close = pairs[chars[i] ?? ""];
+    if (!close) continue;
+    const end = chars.indexOf(close, i + 1);
+    if (end === -1) break;
+    for (let j = i; j <= end; j += 1) chars[j] = " ".repeat((chars[j] ?? " ").length);
+    i = end;
+  }
+  return chars.join("");
 }
+function maskNonMentionText(content: string): string { return maskProtectedText(content); }
 
 function findMentionIndex(lowered: string, alias: string): number {
   const needle = `@${alias}`;
@@ -5101,6 +5116,9 @@ function toApproval(
     status: row.status,
     decisionNote: row.decisionNote,
     relayStatus: row.relayStatus,
+    decisionId: row.decisionId ?? null,
+    decisionSyncStatus: row.decisionSyncStatus ?? "none",
+    decisionSyncError: row.decisionSyncError ?? null,
     createdAt: row.createdAt.toISOString(),
     decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
   };
@@ -5228,25 +5246,105 @@ async function storeReplyAttachment(
 // 总管中转/总管回复的幂等键：同一轮（replyTo+member）并发或
 // 重试写回只落一条；重新生成/编辑会先把旧回复标 superseded，
 // 计数变化后新一轮用新键，不会被旧键挡住。
-async function relayReplySourceKey(
-  ctx: Ctx,
-  replyToMessageId: number | null,
-  memberId: number,
-): Promise<string | undefined> {
+
+type ExecutionRow = typeof schema.messageExecutions.$inferSelect;
+function requestHashOf(value: unknown): string { return strongHash(JSON.stringify(value)); }
+async function latestExecution(ctx: Ctx, userMessageId: number, memberId: number): Promise<ExecutionRow | null> {
+  const [row] = await ctx.db<typeof schema>().select().from(schema.messageExecutions)
+    .where(and(eq(schema.messageExecutions.userMessageId, userMessageId), eq(schema.messageExecutions.memberId, memberId)))
+    .orderBy(desc(schema.messageExecutions.id)).limit(1);
+  return row ?? null;
+}
+async function createExecutions(ctx: Ctx, args: {
+  message: MessageRow; members: MemberRow[]; route?: string;
+  assemblies?: Assembly[]; planId?: number | null; planStepId?: number | null;
+  chainStepId?: number | null; discussionTurnId?: number | null;
+}): Promise<Map<number, ExecutionRow>> {
+  const db = ctx.db<typeof schema>(); const out = new Map<number, ExecutionRow>();
+  for (const member of args.members) {
+    const latest = await latestExecution(ctx, args.message.id, member.id);
+    if (latest && latest.revision === (args.message.revision ?? 1) && ["pending", "processing"].includes(latest.status)) { out.set(member.id, latest); continue; }
+    const attempt = latest && latest.revision === (args.message.revision ?? 1) ? latest.attempt + 1 : 1;
+    const assembly = args.assemblies?.find((entry) => entry.memberId === member.id);
+    const estimated = assembly?.calibratedEstimatedTokens || assembly?.estimatedTokens || args.message.contextEstimatedTokens || 0;
+    const reserved = assembly?.reservedTokens || estimated + Math.min(8000, Math.max(800, Math.round(estimated * 0.35)));
+    try {
+      const [row] = await db.insert(schema.messageExecutions).values({
+        userMessageId: args.message.id, sessionId: args.message.sessionId ?? 0, memberId: member.id,
+        revision: args.message.revision ?? 1, attempt, route: args.route ?? "pending", status: "pending",
+        sourceKey: `exec:${args.message.id}:${member.id}:r${args.message.revision ?? 1}:a${attempt}`,
+        toolsEnabled: args.message.toolsEnabled, estimatedInputTokens: estimated, reservedTokens: reserved,
+        planId: args.planId ?? null, planStepId: args.planStepId ?? null,
+        chainStepId: args.chainStepId ?? args.message.chainStepId ?? null,
+        discussionTurnId: args.discussionTurnId ?? null,
+      }).returning();
+      if (row) out.set(member.id, row);
+    } catch {
+      const raced = await latestExecution(ctx, args.message.id, member.id);
+      if (raced) out.set(member.id, raced);
+    }
+  }
+  return out;
+}
+async function settleExecution(ctx: Ctx, executionId: number, status: "replied" | "failed" | "cancelled" | "superseded", patch: Partial<ExecutionRow> = {}): Promise<boolean> {
+  const rows = await ctx.db<typeof schema>().update(schema.messageExecutions).set({
+    status, error: patch.error ?? null, replyMessageId: patch.replyMessageId ?? null,
+    actualInputTokens: patch.actualInputTokens ?? null, actualOutputTokens: patch.actualOutputTokens ?? null,
+    actualTotalTokens: patch.actualTotalTokens ?? null, settledAt: new Date(), updatedAt: new Date(),
+  }).where(and(eq(schema.messageExecutions.id, executionId), inArray(schema.messageExecutions.status, ["pending", "processing"]))).returning({ id: schema.messageExecutions.id });
+  return rows.length > 0;
+}
+async function cancelExecutions(ctx: Ctx, message: MessageRow, memberId: number | null, status: "cancelled" | "superseded", reason: string): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const targets = memberId !== null ? [memberId] : parseTargetIds(message.targetMemberIds);
+  for (const targetId of targets) {
+    const latest = await latestExecution(ctx, message.id, targetId);
+    if (!latest) {
+      // 历史消息没有执行行时也落墓碑，迟到回复不能凭“无记录”绕过停止/编辑。
+      await db.insert(schema.messageExecutions).values({
+        userMessageId: message.id, sessionId: message.sessionId ?? 0, memberId: targetId,
+        revision: message.revision ?? 1, attempt: 1, route: "legacy", status,
+        sourceKey: `exec:${message.id}:${targetId}:r${message.revision ?? 1}:a1`, error: reason,
+        toolsEnabled: message.toolsEnabled, settledAt: new Date(),
+      }).onConflictDoNothing();
+    } else if (["pending", "processing"].includes(latest.status)) {
+      await settleExecution(ctx, latest.id, status, { error: reason });
+    }
+  }
+}
+async function updateExecutionRoute(ctx: Ctx, userMessageId: number, memberId: number, route: string, status: "pending" | "processing" | "failed" = "processing", error: string | null = null): Promise<void> {
+  const latest = await latestExecution(ctx, userMessageId, memberId);
+  if (!latest || !["pending", "processing"].includes(latest.status)) return;
+  await ctx.db<typeof schema>().update(schema.messageExecutions).set({ route, status, error, updatedAt: new Date(), ...(status === "failed" ? { settledAt: new Date() } : {}) })
+    .where(and(eq(schema.messageExecutions.id, latest.id), inArray(schema.messageExecutions.status, ["pending", "processing"])));
+}
+async function processBlobGc(ctx: Ctx, limit = 50): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.blobGcQueue).where(inArray(schema.blobGcQueue.status, ["pending", "failed"])).orderBy(asc(schema.blobGcQueue.id)).limit(limit);
+  let done = 0;
+  for (const row of rows) {
+    const [att] = await db.select({ id: schema.attachments.id }).from(schema.attachments).where(eq(schema.attachments.blobKey, row.blobKey)).limit(1);
+    const [claim] = await db.select({ claimKey: schema.imageGenerationClaims.claimKey }).from(schema.imageGenerationClaims).where(eq(schema.imageGenerationClaims.resultBlobKey, row.blobKey)).limit(1);
+    if (att || claim) {
+      await db.update(schema.blobGcQueue).set({ status: "retained", attempts: row.attempts + 1, updatedAt: new Date() }).where(eq(schema.blobGcQueue.id, row.id));
+      continue;
+    }
+    try {
+      await ctx.blobs.delete(row.blobKey);
+      await db.update(schema.blobGcQueue).set({ status: "done", attempts: row.attempts + 1, error: null, updatedAt: new Date() }).where(eq(schema.blobGcQueue.id, row.id));
+      done += 1;
+    } catch (error) {
+      await db.update(schema.blobGcQueue).set({ status: "failed", attempts: row.attempts + 1, error: error instanceof Error ? error.message : "blob 删除失败", updatedAt: new Date() }).where(eq(schema.blobGcQueue.id, row.id));
+    }
+  }
+  return done;
+}
+
+async function relayReplySourceKey(ctx: Ctx, replyToMessageId: number | null, memberId: number, executionId?: number | null): Promise<string | undefined> {
   if (replyToMessageId === null) return undefined;
-  const rows = await ctx
-    .db<typeof schema>()
-    .select({ id: schema.messages.id, supersededAt: schema.messages.supersededAt })
-    .from(schema.messages)
-    .where(
-      and(
-        eq(schema.messages.replyToId, replyToMessageId),
-        eq(schema.messages.senderType, "member"),
-        eq(schema.messages.memberId, memberId),
-      ),
-    );
-  const superseded = rows.filter((row) => row.supersededAt !== null).length;
-  return `relay:${replyToMessageId}:${memberId}:${superseded}`;
+  if (executionId) return `relay-exec:${executionId}`;
+  const latest = await latestExecution(ctx, replyToMessageId, memberId);
+  return latest ? `relay-exec:${latest.id}` : `relay:${replyToMessageId}:${memberId}:legacy`;
 }
 
 async function postSeatReply(
@@ -5279,8 +5377,15 @@ async function postSeatReply(
     // 幂等防重键（Hub 回复 hub:<channel>:<hubMsgId>）：同一回复
     // 并发同步只入库一次，重复调用直接返回已入库的那条。
     sourceKey?: string;
+    executionId?: number | null;
+    revision?: number | null;
+    // 内部直连/Hub 已由派发行认领时传 true；公开中转写回必须带
+    // executionId 定位到具体修订/尝试，旧任务不能冒充新执行。
+    trustedDispatch?: boolean;
   },
 ): Promise<{
+  accepted: boolean;
+  executionId: number | null;
   messageId: number;
   sessionId: number;
   hostStatus: z.infer<typeof hostStatusSchema> | null;
@@ -5332,6 +5437,8 @@ async function postSeatReply(
       .from(schema.attachments)
       .where(eq(schema.attachments.messageId, existing.id));
     return {
+      accepted: existing.supersededAt === null,
+      executionId: args.executionId ?? null,
       messageId: existing.id,
       sessionId: existing.sessionId ?? sessionId,
       hostStatus: repliedTo?.hostStatus ?? null,
@@ -5341,6 +5448,31 @@ async function postSeatReply(
   };
   const duplicateReply = await existingBySourceKey();
   if (duplicateReply) return duplicateReply;
+
+  let execution: ExecutionRow | null = null;
+  let lateReplyReason = "";
+  if (repliedTo && repliedTo.senderType === "user") {
+    const targeted = parseTargetIds(repliedTo.targetMemberIds).includes(seat.id);
+    if (args.executionId) {
+      const [row] = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.id, args.executionId)).limit(1);
+      execution = row ?? null;
+      if (!execution || execution.userMessageId !== repliedTo.id || execution.memberId !== seat.id || execution.revision !== (repliedTo.revision ?? 1) || !["pending", "processing"].includes(execution.status)) {
+        lateReplyReason = "这条回复对应的执行已停止、被编辑替代或已结算，未覆盖当前问题。";
+      }
+    } else {
+      execution = await latestExecution(ctx, repliedTo.id, seat.id);
+      if (execution && (!["pending", "processing"].includes(execution.status) || execution.revision !== (repliedTo.revision ?? 1))) {
+        lateReplyReason = "这条回复对应的执行已停止、被编辑替代或已结算，未覆盖当前问题。";
+      } else if (execution && targeted && !args.trustedDispatch) {
+        lateReplyReason = "写回未带 executionId，无法确认它属于当前修订/尝试，未覆盖当前问题；请从 listPendingMessages 读取最新执行后重试。";
+      } else if (!execution && repliedTo.hostStatus === "cancelled") {
+        lateReplyReason = "这条问题已停止等待，迟到回复未恢复等待状态。";
+      }
+    }
+    if (args.revision != null && args.revision !== (repliedTo.revision ?? 1)) {
+      lateReplyReason = "这条回复属于旧修订，未覆盖当前问题。";
+    }
+  }
 
   // 附件先校验再落回复：图片格式/大小不合格时整条拒绝，不出现
   // 「回复已入库但附件抛错、结算与链推进没跑」的半成品。
@@ -5371,7 +5503,7 @@ async function postSeatReply(
   ].slice(0, 5);
   let replyContent = args.content;
   let recallAccepted: number[] = [];
-  if (recallRequested.length > 0) {
+  if (!lateReplyReason && recallRequested.length > 0) {
     const valid = await db
       .select({ id: schema.messages.id })
       .from(schema.messages)
@@ -5427,6 +5559,7 @@ async function postSeatReply(
             ? JSON.stringify(args.toolTrace.slice(0, 24)).slice(0, 20000)
             : "",
         sourceKey: args.sourceKey ?? null,
+        supersededAt: lateReplyReason ? new Date() : null,
       })
       .returning();
   } catch (error) {
@@ -5534,6 +5667,33 @@ async function postSeatReply(
     }).catch(() => undefined);
   }
 
+  if (lateReplyReason) {
+    await db.insert(schema.messages).values({
+      sessionId, senderType: "system", memberId: seat.id, senderName: "系统",
+      content: lateReplyReason, targetMemberIds: "[]", hostStatus: null,
+      replyToId: args.replyToMessageId,
+    }).catch(() => undefined);
+    await touchSession(ctx, sessionId);
+    ctx.invalidateQueries();
+    return {
+      accepted: false, executionId: execution?.id ?? args.executionId ?? null,
+      messageId: inserted.id, sessionId, hostStatus: repliedTo?.hostStatus ?? null,
+      remainingTargetNames: [], attachmentIds,
+    };
+  }
+  if (execution) {
+    await settleExecution(ctx, execution.id, "replied", {
+      replyMessageId: inserted.id,
+      actualInputTokens: args.usage?.inputTokens ?? null,
+      actualOutputTokens: args.usage?.outputTokens ?? null,
+      actualTotalTokens: args.usage?.totalTokens ?? ((args.usage?.inputTokens ?? 0) + (args.usage?.outputTokens ?? 0) || null),
+    });
+  } else if (repliedTo && repliedTo.senderType === "user" && parseTargetIds(repliedTo.targetMemberIds).includes(seat.id)) {
+    const created = await createExecutions(ctx, { message: repliedTo, members: [seat], route: args.route ?? "relay" });
+    const row = created.get(seat.id);
+    if (row) await settleExecution(ctx, row.id, "replied", { replyMessageId: inserted.id });
+    execution = row ?? null;
+  }
   let hostStatus: z.infer<typeof hostStatusSchema> | null = null;
   let remainingTargetNames: string[] = [];
   if (repliedTo && repliedTo.hostStatus) {
@@ -5593,11 +5753,20 @@ async function postSeatReply(
     for (const row of latestHub.values()) {
       if (row.status === "failed") terminalIds.add(row.memberId);
     }
+    const executionRows = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.userMessageId, repliedTo.id));
+    const latestExecutionByMember = new Map<number, ExecutionRow>();
+    for (const row of executionRows) {
+      const prev = latestExecutionByMember.get(row.memberId);
+      if (!prev || row.id > prev.id) latestExecutionByMember.set(row.memberId, row);
+    }
+    for (const row of latestExecutionByMember.values()) {
+      if (["failed", "cancelled", "superseded"].includes(row.status) && row.revision === (repliedTo.revision ?? 1)) terminalIds.add(row.memberId);
+    }
     const remaining = expected.filter(
       (member) => !repliedIds.has(member.id) && !terminalIds.has(member.id),
     );
     remainingTargetNames = remaining.map((member) => member.name);
-    hostStatus = remaining.length === 0 ? "replied" : "processing";
+    hostStatus = remaining.length > 0 ? "processing" : repliedIds.size > 0 ? "replied" : [...latestExecutionByMember.values()].some((row) => row.status === "cancelled") ? "cancelled" : "failed";
     await db
       .update(schema.messages)
       .set({ hostStatus })
@@ -5609,8 +5778,10 @@ async function postSeatReply(
   // （上一步全文+图片随下一步一起去）；推进失败不影响回复本身，
   // 下一次同步会重试。
   await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
   await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
   return {
+    accepted: true, executionId: execution?.id ?? null,
     messageId: inserted.id,
     sessionId,
     hostStatus,
@@ -5761,6 +5932,8 @@ async function dispatchToHub(
     // sendMessage 落库+建派发记录就返回、派发后台跑，预认领行
     // 让重新发送/停止/结算在派发完成前就有据、防重复派发。
     preclaimIds?: Map<number, number>;
+    executionIds?: Map<number, number>;
+    messageRevision?: number;
   },
 ): Promise<{
   dispatched: MemberRow[];
@@ -5823,6 +5996,8 @@ async function dispatchToHub(
         hubMessageId: 0,
         status: "failed",
         error: "Hub 里没找到对应成员",
+        executionId: args.executionIds?.get(seat.id) ?? null,
+        messageRevision: args.messageRevision ?? 1,
         chainStepId: args.chainStepId ?? null,
         chainAttempt: args.chainAttempt ?? null,
       })
@@ -6033,6 +6208,8 @@ async function dispatchToHub(
           hubChannelId: channelId,
           hubMessageId: 0,
           status: "processing",
+          executionId: args.executionIds?.get(member.id) ?? null,
+          messageRevision: args.messageRevision ?? 1,
           chainStepId: args.chainStepId ?? null,
           chainAttempt: args.chainAttempt ?? null,
         })
@@ -6963,6 +7140,9 @@ async function importHubTurnMessage(
       route: "hub",
       attachmentOrigin: "hub",
       sourceKey,
+      executionId: dispatch.executionId ?? null,
+      revision: dispatch.messageRevision ?? null,
+      trustedDispatch: true,
     });
     [existing] = await db
       .select()
@@ -7686,6 +7866,9 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
           route: "hub",
           attachmentOrigin: "hub",
           sourceKey: `hub:${dispatch.hubChannelId}:${reply.id}`,
+          executionId: dispatch.executionId ?? null,
+          revision: dispatch.messageRevision ?? null,
+          trustedDispatch: true,
         });
         // 迟到/历史回复按 Hub 里的真实时间显示，不冒充刚收到。
         const replyTime = hubMessageTime(reply);
@@ -7830,6 +8013,7 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
   if (settledFailures > 0) {
     // 失败结算立刻推进流水线/讨论（停链、表态计票），不等下一轮。
     await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
     await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
   }
   if (landed > 0 || settledFailures > 0 || changedAny) {
@@ -10601,6 +10785,9 @@ async function executeDirectDispatch(
         durationMs: Date.now() - startedMs,
         route: "api-direct",
         sourceKey: `direct:${dispatch.id}:${attempt}`,
+        executionId: dispatch.executionId ?? null,
+        revision: dispatch.messageRevision ?? null,
+        trustedDispatch: true,
       });
     } else {
       let assembly = parseContextSnapshot(userMessage.contextSnapshot).find(
@@ -10686,6 +10873,9 @@ async function executeDirectDispatch(
         toolTrace: result.toolTrace,
         skipCalibration: Boolean(result.toolTrace?.length),
         sourceKey: `direct:${dispatch.id}:${attempt}`,
+        executionId: dispatch.executionId ?? null,
+        revision: dispatch.messageRevision ?? null,
+        trustedDispatch: true,
       });
     }
     const durationMs = Date.now() - startedMs;
@@ -11423,6 +11613,7 @@ if (outstanding.length === 0) {
     .where(eq(schema.messages.id, messageId));
   return { hostStatus: settled };
 }
+const executions = await createExecutions(ctx, { message, members: outstanding, assemblies: parseContextSnapshot(message.contextSnapshot) });
 const claudeOutstanding = outstanding.filter((member) => isClaudeSeat(member));
 // API 直连座位：默认重置派发行等前端轮询认领并行直连；
 // viaManager 时派发转 relayed，改由总管中转调用。
@@ -11478,11 +11669,9 @@ if (directOutstanding.length > 0 && session) {
       }
     } else if (!existing) {
       await db.insert(schema.directDispatches).values({
-        userMessageId: messageId,
-        sessionId: session.id,
-        memberId: member.id,
-        modelName: member.modelName,
-        status: "pending",
+        userMessageId: messageId, sessionId: session.id, memberId: member.id,
+        modelName: member.modelName, status: "pending",
+        executionId: executions.get(member.id)?.id ?? null, messageRevision: message.revision ?? 1,
       });
     } else if (
       existing.status !== "processing" ||
@@ -11491,7 +11680,7 @@ if (directOutstanding.length > 0 && session) {
     ) {
       await db
         .update(schema.directDispatches)
-        .set({ status: "pending", error: null, leaseExpiresAt: null, updatedAt: new Date() })
+        .set({ status: "pending", error: null, leaseExpiresAt: null, executionId: executions.get(member.id)?.id ?? null, messageRevision: message.revision ?? 1, updatedAt: new Date() })
         .where(
           and(
             eq(schema.directDispatches.id, existing.id),
@@ -11505,6 +11694,7 @@ if (directOutstanding.length > 0 && session) {
   const relayedNow = directOutstanding.filter(
     (member) => !inFlightDirectIds.has(member.id),
   );
+  for (const member of relayedNow) await updateExecutionRoute(ctx, messageId, member.id, viaManager ? "relay" : "api-direct", "processing");
   if (viaManager && relayedNow.length > 0) {
     await db.insert(schema.messages).values({
       sessionId: session.id,
@@ -11584,6 +11774,8 @@ if (claudeOutstanding.length > 0 && hubConfigured(config) && session) {
       userMessageId: messageId,
       session,
       seats: claudeOutstanding,
+      executionIds: new Map([...executions.entries()].map(([id,row])=>[id,row.id])),
+      messageRevision: message.revision ?? 1,
       assemblies: new Map(
         hubAssemblies.map((entry) => [
           entry.memberId as number,
@@ -11721,6 +11913,11 @@ type SendArgs = {
   // 自主讨论强制完整上下文：成员必须看到主持人开场与彼此发言，
   // 不受会话发送范围（仅问题/仅成员）影响；范围设置本身不改。
   contextScopeOverride?: ContextScope;
+  sourceQueuedSendId?: number | null;
+  planId?: number | null;
+  planStepId?: number | null;
+  budgetTokens?: number | null;
+  costConfirmed?: boolean;
 };
 
 // 发送一条用户消息的完整逻辑（sendMessage action 与服务端排队
@@ -11738,10 +11935,20 @@ async function performSend(
       const db = ctx.db<typeof schema>();
       // 流水线同一次尝试已发出过（并发推进撞车）：直接返回已有
       // 消息，绝不重复派发烧额度。
+      const rawClientKey = args.clientRequestKey?.trim() || null;
+      const isInternalKey = rawClientKey?.startsWith("queued:") || rawClientKey?.startsWith("discussion:") || rawClientKey?.startsWith("plan:");
       const chainSourceKey =
         args.chainStepId !== undefined && args.chainAttempt !== undefined
           ? `chain-step:${args.chainStepId}:attempt:${args.chainAttempt}`
-          : (args.clientRequestKey ?? null);
+          : rawClientKey
+            ? isInternalKey ? rawClientKey : `client:${args.sessionId}:${rawClientKey}`
+            : null;
+      const sendRequestHash = requestHashOf({
+        sessionId: args.sessionId, content: args.content, targetMemberIds: args.targetMemberIds,
+        attachmentIds: args.attachmentIds, quotes: args.quotes ?? [], quoteMessageId: args.quoteMessageId,
+        quoteExcerpt: args.quoteExcerpt, roundKind: args.roundKind, chainMode: args.chainMode ?? "auto",
+        skillId: args.skillId ?? null, skillAuto: args.skillAuto ?? true,
+      });
       if (chainSourceKey) {
         const [existing] = await db
           .select()
@@ -11749,12 +11956,32 @@ async function performSend(
           .where(eq(schema.messages.sourceKey, chainSourceKey))
           .limit(1);
         if (existing) {
+          if (existing.requestHash && existing.requestHash !== sendRequestHash) {
+            throw new Error("同一个发送请求 ID 对应了不同内容，已拒绝重复提交；请重新发送。");
+          }
           return {
             messageId: existing.id,
             sessionId: existing.sessionId ?? args.sessionId,
             targetMemberIds: parseTargetIds(existing.targetMemberIds),
             hostStatus: existing.hostStatus,
           };
+        }
+        const [existingChain] = await db.select().from(schema.chainRuns).where(
+          args.sourceQueuedSendId
+            ? eq(schema.chainRuns.sourceQueuedSendId, args.sourceQueuedSendId)
+            : and(eq(schema.chainRuns.sessionId, args.sessionId), eq(schema.chainRuns.sourceClientKey, chainSourceKey)),
+        ).limit(1);
+        if (existingChain) {
+          const [firstStep] = await db.select().from(schema.chainSteps).where(eq(schema.chainSteps.chainId, existingChain.id)).orderBy(asc(schema.chainSteps.id)).limit(1);
+          if (firstStep?.userMessageId) {
+            const [firstMessage] = await db.select().from(schema.messages).where(eq(schema.messages.id, firstStep.userMessageId)).limit(1);
+            if (firstMessage) return { messageId: firstMessage.id, sessionId: args.sessionId, targetMemberIds: parseTargetIds(firstMessage.targetMemberIds), hostStatus: firstMessage.hostStatus };
+          }
+          // 父链已认领但首步消息尚未落库：推进一次后返回占位状态，避免再建父链。
+          await advanceChains(ctx).catch(backgroundError("接力恢复推进", 0));
+          const [stepAfter] = await db.select().from(schema.chainSteps).where(eq(schema.chainSteps.chainId, existingChain.id)).orderBy(asc(schema.chainSteps.id)).limit(1);
+          if (stepAfter?.userMessageId) return { messageId: stepAfter.userMessageId, sessionId: args.sessionId, targetMemberIds: [stepAfter.memberId], hostStatus: "pending" };
+          throw new Error("这条接力已在恢复中，请稍后刷新，不要重复发送。");
         }
       }
       const session = await loadSession(ctx, args.sessionId);
@@ -11970,6 +12197,18 @@ async function performSend(
             matchText: args.skillMatchText ?? args.content,
           })
         : null;
+      const attachmentClaimKey = attachmentRows.length > 0 ? `claim:${Date.now()}:${Math.random().toString(36).slice(2, 12)}` : null;
+      if (attachmentClaimKey) {
+        const claimed = await db.update(schema.attachments).set({ claimKey: attachmentClaimKey, claimedAt: new Date() }).where(and(
+          inArray(schema.attachments.id, attachmentRows.map((row) => row.id)),
+          isNull(schema.attachments.messageId), eq(schema.attachments.sessionId, session.id),
+          or(isNull(schema.attachments.claimKey), lt(schema.attachments.claimedAt, new Date(Date.now() - 10 * 60_000))),
+        )).returning({ id: schema.attachments.id });
+        if (claimed.length !== attachmentRows.length) {
+          await db.update(schema.attachments).set({ claimKey: null, claimedAt: null }).where(eq(schema.attachments.claimKey, attachmentClaimKey));
+          throw new Error("有附件已被另一条消息发送，请移除后重新添加");
+        }
+      }
       let inserted: MessageRow | undefined;
       try {
         [inserted] = await db
@@ -11994,6 +12233,9 @@ async function performSend(
             skillId: resolvedSkill?.id ?? null,
             skillName: resolvedSkill?.name ?? "",
             sourceKey: chainSourceKey,
+            clientRequestKey: rawClientKey && !isInternalKey ? rawClientKey : null,
+            requestHash: sendRequestHash,
+            revision: 1,
             chainStepId: args.chainStepId ?? null,
             chainAttempt: args.chainAttempt ?? null,
           })
@@ -12001,6 +12243,7 @@ async function performSend(
       } catch (error) {
         // source_key 唯一索引撞车 = 并发推进已先发出同一步，
         // 返回那条、不再派发。
+        if (attachmentClaimKey) await db.update(schema.attachments).set({ claimKey: null, claimedAt: null }).where(eq(schema.attachments.claimKey, attachmentClaimKey)).catch(() => undefined);
         if (chainSourceKey) {
           const [existing] = await db
             .select()
@@ -12008,6 +12251,7 @@ async function performSend(
             .where(eq(schema.messages.sourceKey, chainSourceKey))
             .limit(1);
           if (existing) {
+            if (existing.requestHash && existing.requestHash !== sendRequestHash) throw new Error("同一个发送请求 ID 对应了不同内容，已拒绝重复提交；请重新发送。");
             return {
               messageId: existing.id,
               sessionId: existing.sessionId ?? args.sessionId,
@@ -12024,19 +12268,14 @@ async function performSend(
         // 明确报错而不是把附件从赢家消息上抢走。
         const bound = await db
           .update(schema.attachments)
-          .set({ messageId: inserted.id })
-          .where(
-            and(
-              inArray(
-                schema.attachments.id,
-                attachmentRows.map((row) => row.id),
-              ),
-              isNull(schema.attachments.messageId),
-              eq(schema.attachments.sessionId, session.id),
-            ),
-          )
+          .set({ messageId: inserted.id, claimKey: null, claimedAt: null })
+          .where(and(eq(schema.attachments.claimKey, attachmentClaimKey ?? ""), isNull(schema.attachments.messageId), eq(schema.attachments.sessionId, session.id)))
           .returning({ id: schema.attachments.id });
         if (bound.length !== attachmentRows.length) {
+          await db.batch([
+            db.update(schema.attachments).set({ messageId: null, claimKey: null, claimedAt: null }).where(eq(schema.attachments.messageId, inserted.id)),
+            db.delete(schema.messages).where(eq(schema.messages.id, inserted.id)),
+          ]);
           throw new Error("有附件已被另一条消息发送，请移除后重新添加");
         }
       }
@@ -12177,6 +12416,29 @@ async function performSend(
       // 或烧大额 token。消息已保存，系统提示说明，并立即请求压缩；
       // 摘要回来后重新发送，或改「仅问题」范围立刻发。Hub 座位有
       // 自己的裁剪，不在此列；生图不发对话上下文，也不在此列。
+      const executions = await createExecutions(ctx, {
+        message: inserted, members: queuedTargets, assemblies: contextAssemblies,
+        planId: args.planId ?? null, planStepId: args.planStepId ?? null,
+        chainStepId: args.chainStepId ?? null,
+      });
+      const reservedThisSend = [...executions.values()].reduce((sum, row) => sum + row.reservedTokens, 0);
+      const budgetLimit = args.budgetTokens ?? session.costBudgetTokens ?? null;
+      let budgetBlocked = false;
+      if (budgetLimit !== null && !args.costConfirmed && reservedThisSend > 0) {
+        const [usageRow] = await db.all<{ total: number }>(sql`SELECT COALESCE(SUM(usage_total_tokens),0) AS total FROM messages WHERE session_id = ${session.id} AND superseded_at IS NULL`);
+        const [activeRow] = await db.all<{ total: number }>(sql`SELECT COALESCE(SUM(reserved_tokens),0) AS total FROM message_executions WHERE session_id = ${session.id} AND status IN ('pending','processing') AND user_message_id <> ${inserted.id}`);
+        const already = (usageRow?.total ?? 0) + (activeRow?.total ?? 0);
+        budgetBlocked = args.budgetTokens != null ? reservedThisSend > budgetLimit : already + reservedThisSend > budgetLimit;
+        if (budgetBlocked) {
+          for (const row of executions.values()) await settleExecution(ctx, row.id, "failed", { error: "成本预算不足，已暂停派发" });
+          await db.insert(schema.messages).values({
+            sessionId: session.id, senderType: "system", memberId: null, senderName: "系统",
+            content: `成本控制已暂停这次派发：预计预留约 ${reservedThisSend.toLocaleString()} token，预算上限 ${budgetLimit.toLocaleString()} token${args.budgetTokens == null ? `，本会话已用/已预留约 ${already.toLocaleString()} token` : ""}。消息已保存；提高预算或确认追加后再重新发送，已发出的外部操作与费用不会因暂停而回滚。`,
+            targetMemberIds: "[]", hostStatus: null, replyToId: inserted.id,
+          });
+          await db.update(schema.messages).set({ hostStatus: "failed" }).where(eq(schema.messages.id, inserted.id));
+        }
+      }
       const overWindow = new Map<number, { window: number; calibrated: number }>();
       for (const entry of contextAssemblies) {
         if (entry.memberId === null || entry.windowTokens === null) continue;
@@ -12208,15 +12470,17 @@ async function performSend(
         });
       }
 
+      for (const memberId of overWindow.keys()) {
+        const row = executions.get(memberId);
+        if (row) await settleExecution(ctx, row.id, "failed", { error: "上下文接近窗口上限，未硬发" });
+      }
       // 异步派发解耦（2026-12-20）：同步段只做落库+建派发记录
       // 就快速返回；Hub 派发（实测混派时 8–15 秒）与总管通知、
       // 结算放后台，与外部直连调用并行启动、互不等待——任一路
       // 线慢/失败不阻塞其他座位开始生成。认领/幂等/lease 语义
       // 不变：Hub 座位先落 processing 预认领行，重新发送撞活跃
       // 唯一索引不会重复派发，停止等待标失败后后台绝不发进 Hub。
-      const claudeTargets = queuedTargets.filter((member) =>
-        isClaudeSeat(member),
-      );
+      const claudeTargets = budgetBlocked ? [] : queuedTargets.filter((member) => isClaudeSeat(member));
       const hubConfig = await loadHubConfig(ctx);
       const directReady = hubConfigured(hubConfig);
       const externalTargets = queuedTargets.filter((member) =>
@@ -12225,10 +12489,10 @@ async function performSend(
       // API 直连座位：落派发行，前端等待轮询触发后端并行调用，
       // 发送本身不阻塞；没填 Key 的座位保持总管中转兜底。
       const directTargets = externalTargets.filter(
-        (member) => isApiDirectReady(member) && !overWindow.has(member.id),
+        (member) => !budgetBlocked && isApiDirectReady(member) && !overWindow.has(member.id),
       );
       const relayExternalTargets = externalTargets.filter(
-        (member) => !isApiDirectReady(member) && !overWindow.has(member.id),
+        (member) => !budgetBlocked && !isApiDirectReady(member) && !overWindow.has(member.id),
       );
       for (const member of directTargets) {
         try {
@@ -12239,9 +12503,12 @@ async function performSend(
             modelName:
               targetModels[String(member.id)] ?? selectedModelOf(member),
             status: "pending",
+            executionId: executions.get(member.id)?.id ?? null,
+            messageRevision: inserted.revision ?? 1,
             chainStepId: args.chainStepId ?? null,
             chainAttempt: args.chainAttempt ?? null,
           });
+          await updateExecutionRoute(ctx, inserted.id, member.id, "api-direct", "pending");
         } catch (error) {
           // 流水线同一次尝试的直连派发已落行（唯一键撞车）：
           // 已有那行会执行，不重复落行重复调用。
@@ -12347,6 +12614,8 @@ async function performSend(
                 hubChannelId: 0,
                 hubMessageId: 0,
                 status: "processing",
+                executionId: executions.get(seat.id)?.id ?? null,
+                messageRevision: inserted.revision ?? 1,
                 chainStepId: args.chainStepId ?? null,
                 chainAttempt: args.chainAttempt ?? null,
               })
@@ -12406,9 +12675,7 @@ async function performSend(
 
       // 同步段结算口径：有座位在派发/生成就是 pending（后台
       // 结算会改 failed/null）；全部被超窗拦下或无人可派才 null。
-      let hostStatus: z.infer<typeof hostStatusSchema> | null = queued
-        ? "pending"
-        : null;
+      let hostStatus: z.infer<typeof hostStatusSchema> | null = budgetBlocked ? "failed" : queued ? "pending" : null;
       if (
         queued &&
         queuedTargets.length > 0 &&
@@ -12452,6 +12719,8 @@ async function performSend(
               ),
               chainStepId: args.chainStepId,
               chainAttempt: args.chainAttempt,
+              executionIds: new Map([...executions.entries()].map(([id,row])=>[id,row.id])),
+              messageRevision: inserted.revision ?? 1,
             });
             dispatchedSeats = [...alreadyDispatchingSeats, ...result.dispatched];
             for (const seat of result.stopped) stoppedIds.add(seat.id);
@@ -12617,6 +12886,9 @@ async function performSend(
         // directly: external models without a saved key (manager relay via
         // secure connector) and, when Hub direct is not configured,
         // Muse seats. API-direct seats are called by this backend.
+        for (const seat of dispatchedSeats) await updateExecutionRoute(ctx, inserted.id, seat.id, "hub", "processing");
+        for (const memberId of stoppedIds) { const row = executions.get(memberId); if (row) await settleExecution(ctx, row.id, "cancelled", { error: "已停止等待" }); }
+        for (const memberId of hubUndeliveredIds) { const row = executions.get(memberId); if (row) await settleExecution(ctx, row.id, "failed", { error: "Hub 未送达" }); }
         const managerTargets = queuedTargets.filter(
           (member) =>
             !overWindow.has(member.id) &&
@@ -12655,6 +12927,7 @@ async function performSend(
             .set({ hostStatus: "failed" })
             .where(eq(schema.messages.id, inserted.id));
         } else if (managerTargets.length > 0) {
+          for (const member of managerTargets) await updateExecutionRoute(ctx, inserted.id, member.id, member.isHost ? "host" : isClaudeSeat(member) ? "hub-relay" : "relay", "processing");
           const notified = await notifyManager(
             ctx,
             inserted.id,
@@ -12765,6 +13038,8 @@ async function performSend(
                 summaryStatus: "pending",
                 summaryRequestedUpToMessageId: cutoff.upToMessageId,
                 summaryRequestedAt: new Date(),
+                summaryRequestId: `summary:${session.id}:${cutoff.upToMessageId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+                summarySourceRevision: (session.summarySourceRevision ?? 0) + 1,
                 updatedAt: new Date(),
               })
               .where(eq(schema.sessions.id, session.id));
@@ -12780,6 +13055,7 @@ async function performSend(
         // 后台结算可能让链/讨论/排队进入下一步或失败态，立即
         // 推进一次，不等下一轮前端同步。
         await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
         await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
         await flushQueuedSends(ctx).catch(backgroundError("排队发送发出", 0));
       };
@@ -12876,6 +13152,7 @@ async function sessionWaiting(ctx: Ctx, sessionId: number): Promise<boolean> {
 async function flushQueuedSends(ctx: Ctx): Promise<number> {
   // 流水线下一步优先于排队消息发出，避免排队消息插进链中间。
   await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
   await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
   const db = ctx.db<typeof schema>();
   // sending 租约回收：认领者崩溃超 5 分钟的行回 pending 重发；
@@ -12884,11 +13161,11 @@ async function flushQueuedSends(ctx: Ctx): Promise<number> {
   // 不越序。
   await db
     .update(schema.queuedSends)
-    .set({ status: "pending", updatedAt: new Date() })
+    .set({ status: "pending", leaseExpiresAt: null, updatedAt: new Date() })
     .where(
       and(
         eq(schema.queuedSends.status, "sending"),
-        lt(schema.queuedSends.updatedAt, new Date(Date.now() - 5 * 60_000)),
+        or(lt(schema.queuedSends.updatedAt, new Date(Date.now() - 5 * 60_000)), and(isNotNull(schema.queuedSends.leaseExpiresAt), lt(schema.queuedSends.leaseExpiresAt, new Date()))),
       ),
     );
   const sendingRows = await db
@@ -12896,12 +13173,22 @@ async function flushQueuedSends(ctx: Ctx): Promise<number> {
     .from(schema.queuedSends)
     .where(eq(schema.queuedSends.status, "sending"));
   const sendingSessions = new Set(sendingRows.map((row) => row.sessionId));
-  const pending = await db
-    .select()
+  // 公平调度：先取每会话最早一条 pending，再按 id 顺序处理，
+  // A 会话排 20 条等待时 B 会话的可发消息不被全局 limit 挡住。
+  const sessionHeads = await db
+    .select({ sessionId: schema.queuedSends.sessionId })
     .from(schema.queuedSends)
     .where(eq(schema.queuedSends.status, "pending"))
-    .orderBy(asc(schema.queuedSends.id))
-    .limit(20);
+    .groupBy(schema.queuedSends.sessionId)
+    .limit(100);
+  const pending: (typeof schema.queuedSends.$inferSelect)[] = [];
+  for (const head of sessionHeads) {
+    const [row] = await db.select().from(schema.queuedSends)
+      .where(and(eq(schema.queuedSends.sessionId, head.sessionId), eq(schema.queuedSends.status, "pending")))
+      .orderBy(asc(schema.queuedSends.id)).limit(1);
+    if (row) pending.push(row);
+  }
+  pending.sort((a, b) => a.id - b.id);
   if (pending.length === 0) return 0;
   const seenSessions = new Set<number>();
   let sent = 0;
@@ -12912,7 +13199,7 @@ async function flushQueuedSends(ctx: Ctx): Promise<number> {
     if (await sessionWaiting(ctx, row.sessionId)) continue;
     const [claimed] = await db
       .update(schema.queuedSends)
-      .set({ status: "sending", updatedAt: new Date() })
+      .set({ status: "sending", leaseExpiresAt: new Date(Date.now() + 5 * 60_000), attempts: (row.attempts ?? 0) + 1, updatedAt: new Date() })
       .where(
         and(
           eq(schema.queuedSends.id, row.id),
@@ -12933,6 +13220,7 @@ async function flushQueuedSends(ctx: Ctx): Promise<number> {
         roundKind: "",
         chainMode: row.chainMode,
         clientRequestKey: `queued:${row.id}`,
+        sourceQueuedSendId: row.id,
         skillId: row.skillId,
         skillAuto: row.skillAuto,
       });
@@ -13069,29 +13357,7 @@ function matchChainMemberAt(
 
 // 把引号内的文字抹成空格（长度不变）：引用/转述里提到的 @成员
 // 与「然后」不触发接力识别，指令原文仍按原位置取。
-function maskQuotedText(text: string): string {
-  const pairs: Record<string, string> = {
-    "「": "」",
-    "『": "』",
-    "“": "”",
-    "《": "》",
-    '"': '"',
-  };
-  const chars = [...text];
-  let i = 0;
-  while (i < chars.length) {
-    const close = pairs[chars[i] ?? ""];
-    if (!close) {
-      i += 1;
-      continue;
-    }
-    const end = chars.indexOf(close, i + 1);
-    if (end === -1) break;
-    for (let j = i; j <= end; j += 1) chars[j] = " ".repeat((chars[j] ?? " ").length);
-    i = end + 1;
-  }
-  return chars.join("");
-}
+function maskQuotedText(text: string): string { return maskProtectedText(text); }
 
 // 连续 @ 判定：两个 @ 之间只有分隔符（空格/逗号/顿号/分号/冒号
 // 等）或连接词（和/与/还有…）、没有实质指令文字 = 同一步并行；
@@ -13729,27 +13995,38 @@ throw new Error("有被引用的消息不在这个会话里，请取消那条引
 }
 }
 }
-const [chain] = await db
-.insert(schema.chainRuns)
-.values({
-sessionId: args.sessionId,
-status: "running",
-currentStep: 1,
-totalSteps,
-originalContent: args.content,
-})
-.returning();
+let chain: ChainRunRow | undefined;
+try {
+  [chain] = await db.insert(schema.chainRuns).values({
+    sessionId: args.sessionId, status: "running", currentStep: 1, totalSteps,
+    originalContent: args.content,
+    sourceQueuedSendId: args.sourceQueuedSendId ?? null,
+    sourceClientKey: args.clientRequestKey ? (args.clientRequestKey.startsWith("queued:") ? args.clientRequestKey : `client:${args.sessionId}:${args.clientRequestKey}`) : null,
+    planId: args.planId ?? null, budgetTokens: args.budgetTokens ?? null,
+  }).returning();
+} catch (error) {
+  const [existing] = await db.select().from(schema.chainRuns).where(
+    args.sourceQueuedSendId ? eq(schema.chainRuns.sourceQueuedSendId, args.sourceQueuedSendId)
+      : and(eq(schema.chainRuns.sessionId, args.sessionId), eq(schema.chainRuns.sourceClientKey, args.clientRequestKey ? `client:${args.sessionId}:${args.clientRequestKey}` : "")),
+  ).limit(1);
+  if (!existing) throw error;
+  chain = existing;
+  const existingSteps = await db.select().from(schema.chainSteps).where(eq(schema.chainSteps.chainId, chain.id));
+  if (existingSteps.length > 0) {
+    await advanceChains(ctx).catch(backgroundError("接力恢复推进", 0));
+    const [first] = existingSteps.sort((a,b)=>a.id-b.id);
+    if (first?.userMessageId) return { messageId: first.userMessageId, sessionId: args.sessionId, targetMemberIds: [first.memberId], hostStatus: "pending" };
+    throw new Error("这条接力已在恢复中，请稍后刷新，不要重复发送。");
+  }
+}
 if (!chain) throw new Error("流水线没能创建，请再试一次");
-for (const step of parsed) {
-await db.insert(schema.chainSteps).values({
-chainId: chain.id,
-// stepIndex 即组号：同组（连续 @ 并行）多行共享。
-stepIndex: step.groupIndex,
-memberId: step.member.id,
-instruction: step.instruction,
-modelOverride: step.modelOverride ?? "",
-status: "pending",
-});
+{
+  const statements: BatchItem<"sqlite">[] = parsed.map((step) => db.insert(schema.chainSteps).values({
+    chainId: chain.id, stepIndex: step.groupIndex, memberId: step.member.id,
+    instruction: step.instruction, modelOverride: step.modelOverride ?? "", status: "pending",
+  }));
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
 }
 let results: Awaited<ReturnType<typeof executeChainGroup>>;
 try {
@@ -14373,6 +14650,15 @@ turn: claimed,
 members,
 toolsEnabled: session.toolsEnabled,
 });
+const reserveEstimate = estimateTokens(content) + 8000 + (turn.kind === "summary" ? 0 : 12000);
+if (run.tokensUsed + (run.reservedTokens ?? 0) + reserveEstimate > run.tokenBudget) {
+  await db.update(schema.discussionTurns).set({ status: "pending", error: `预算不足：已用约 ${run.tokensUsed}、已预留约 ${run.reservedTokens ?? 0}、本回合需预留约 ${reserveEstimate}，上限 ${run.tokenBudget}。追加预算后继续。`, updatedAt: new Date() }).where(eq(schema.discussionTurns.id, turn.id));
+  await db.update(schema.discussionRuns).set({ budgetStatus: "paused", updatedAt: new Date() }).where(eq(schema.discussionRuns.id, run.id));
+  await discussionSystemNote(ctx, run, `讨论已因成本预算暂停：已用约 ${Math.round(run.tokensUsed / 1000)}k、已预留约 ${Math.round((run.reservedTokens ?? 0) / 1000)}k、本回合需预留约 ${Math.round(reserveEstimate / 1000)}k，上限 ${Math.round(run.tokenBudget / 1000)}k。在讨论条追加预算后继续；已发出的外部操作与费用不会回滚。`);
+  ctx.invalidateQueries();
+  return false;
+}
+await db.update(schema.discussionRuns).set({ reservedTokens: sql`${schema.discussionRuns.reservedTokens} + ${reserveEstimate}`, budgetStatus: "ok", updatedAt: new Date() }).where(eq(schema.discussionRuns.id, run.id));
 try {
 const result = await performSend(ctx, {
 sessionId: run.sessionId,
@@ -15651,6 +15937,113 @@ function kickImageRegenJobs(ctx: Ctx): void {
   void processImageRegenJobs(ctx).catch(backgroundError("生图重生后台队列", undefined));
 }
 
+function toExecution(row: ExecutionRow, members: MemberRow[]): z.infer<typeof executionSchema> {
+  const member = members.find((m) => m.id === row.memberId);
+  return { id: row.id, userMessageId: row.userMessageId, sessionId: row.sessionId, memberId: row.memberId,
+    memberName: member ? vendorName(member) : `#${row.memberId}`, revision: row.revision, attempt: row.attempt,
+    route: row.route, status: row.status, replyMessageId: row.replyMessageId, error: row.error,
+    estimatedInputTokens: row.estimatedInputTokens, reservedTokens: row.reservedTokens,
+    actualTotalTokens: row.actualTotalTokens, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
+}
+type PlanRow = typeof schema.planRuns.$inferSelect;
+type PlanStepRow = typeof schema.planSteps.$inferSelect;
+function toPlan(row: PlanRow, steps: PlanStepRow[], members: MemberRow[]): z.infer<typeof planSchema> {
+  return { id: row.id, sessionId: row.sessionId, title: row.title, goal: row.goal, status: row.status,
+    sourceContent: row.sourceContent, budgetTokens: row.budgetTokens, reservedTokens: row.reservedTokens,
+    actualTokens: row.actualTokens, chainId: row.chainId,
+    steps: steps.filter((st) => st.planId === row.id).sort((a,b)=>a.stepIndex-b.stepIndex || a.id-b.id).map((st) => {
+      const ids = parseTargetIds(st.memberIds);
+      return { id: st.id, planId: st.planId, stepIndex: st.stepIndex, title: st.title, instruction: st.instruction,
+        memberIds: ids, memberNames: ids.map((id) => { const m = members.find((x)=>x.id===id); return m ? vendorName(m) : `#${id}`; }),
+        toolsEnabled: st.toolsEnabled, expectedOutput: st.expectedOutput, estimatedTokens: st.estimatedTokens,
+        status: st.status, userMessageId: st.userMessageId, replyMessageId: st.replyMessageId, error: st.error };
+    }), createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
+}
+function toCheckpoint(row: typeof schema.checkpoints.$inferSelect): z.infer<typeof checkpointSchema> {
+  let evidence: number[] = [];
+  try { const parsed = JSON.parse(row.evidenceMessageIds); if (Array.isArray(parsed)) evidence = parsed.filter((x): x is number => typeof x === "number"); } catch { evidence = []; }
+  return { id: row.id, sessionId: row.sessionId, title: row.title, note: row.note, messageId: row.messageId,
+    summaryVersion: row.summaryVersion, summaryUpToMessageId: row.summaryUpToMessageId, planId: row.planId,
+    evidenceMessageIds: evidence, createdAt: row.createdAt.toISOString() };
+}
+async function advancePlans(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const plans = await db.select().from(schema.planRuns).where(eq(schema.planRuns.status, "running")).orderBy(asc(schema.planRuns.id)).limit(10);
+  let advanced = 0;
+  for (const plan of plans) {
+    const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)).orderBy(asc(schema.planSteps.stepIndex), asc(schema.planSteps.id));
+    const running = steps.find((st) => st.status === "running");
+    if (running?.userMessageId) {
+      const execs = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.userMessageId, running.userMessageId));
+      const replies = await db.select().from(schema.messages).where(and(eq(schema.messages.replyToId, running.userMessageId), eq(schema.messages.senderType, "member"), isNull(schema.messages.supersededAt)));
+      const active = execs.some((e) => ["pending","processing"].includes(e.status));
+      if (active) continue;
+      const memberIds = parseTargetIds(running.memberIds);
+      const repliedMembers = new Set(replies.map((r) => r.memberId));
+      const allReplied = memberIds.length > 0 && memberIds.every((id) => repliedMembers.has(id));
+      if (allReplied) {
+        await db.update(schema.planSteps).set({ status: "done", replyMessageId: replies[replies.length-1]?.id ?? null, error: null, updatedAt: new Date() }).where(eq(schema.planSteps.id, running.id));
+        const actual = execs.reduce((sum,e)=>sum+(e.actualTotalTokens??0),0);
+        await db.update(schema.planRuns).set({ actualTokens: sql`${schema.planRuns.actualTokens} + ${actual}`, updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id));
+        advanced += 1;
+      } else if (execs.length > 0 || replies.length === 0) {
+        const err = execs.find((e)=>e.error)?.error ?? "这一步没有完成";
+        await db.batch([
+          db.update(schema.planSteps).set({ status: "failed", error: err, updatedAt: new Date() }).where(eq(schema.planSteps.id, running.id)),
+          db.update(schema.planRuns).set({ status: "paused", updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id)),
+        ]);
+        advanced += 1;
+        continue;
+      } else continue;
+    }
+    const freshSteps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)).orderBy(asc(schema.planSteps.stepIndex), asc(schema.planSteps.id));
+    if (freshSteps.every((st) => ["done","skipped"].includes(st.status))) {
+      await db.update(schema.planRuns).set({ status: "done", updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id));
+      const evidence = freshSteps.map((st)=>st.replyMessageId).filter((id): id is number => id !== null);
+      await db.insert(schema.checkpoints).values({ sessionId: plan.sessionId, title: `计划完成：${plan.title}`, note: "计划全部步骤完成自动检查点。已发出的外部操作与费用不会因回滚而撤销。", messageId: evidence[evidence.length-1] ?? null, planId: plan.id, evidenceMessageIds: JSON.stringify(evidence) }).catch(() => undefined);
+      advanced += 1;
+      continue;
+    }
+    const next = freshSteps.find((st) => st.status === "pending" || st.status === "draft");
+    if (!next) continue;
+    const prevDone = freshSteps.filter((st) => st.status === "done" && st.replyMessageId !== null);
+    let prevText = "";
+    if (prevDone.length > 0) {
+      const prevReplies = await db.select().from(schema.messages).where(inArray(schema.messages.id, prevDone.map((st)=>st.replyMessageId as number)));
+      prevText = prevReplies.map((r)=>`「上一步成果（${r.senderName}）」\n${r.content}`).join("\n\n");
+    }
+    const [claimed] = await db.update(schema.planSteps).set({ status: "running", error: null, updatedAt: new Date() }).where(and(eq(schema.planSteps.id, next.id), inArray(schema.planSteps.status, ["pending","draft"]))).returning();
+    if (!claimed) continue;
+    try {
+      const remainingBudget = plan.budgetTokens !== null ? Math.max(0, plan.budgetTokens - plan.actualTokens) : null;
+      const result = await performSend(ctx, {
+        sessionId: plan.sessionId,
+        content: prevText ? `${prevText}\n\n「计划第 ${next.stepIndex} 步：${next.title}」${next.instruction}` : next.instruction,
+        targetMemberIds: parseTargetIds(next.memberIds), attachmentIds: [], quoteMessageId: null, quoteExcerpt: "",
+        roundKind: "", chainMode: "parallel", clientRequestKey: `plan:${plan.id}:step:${next.id}:${Date.now()}`,
+        skillAuto: true, planId: plan.id, planStepId: next.id,
+        budgetTokens: remainingBudget, costConfirmed: false,
+      });
+      await db.update(schema.planSteps).set({ userMessageId: result.messageId, updatedAt: new Date() }).where(eq(schema.planSteps.id, next.id));
+      if (result.hostStatus === "failed" || result.hostStatus === "cancelled") {
+        await db.batch([
+          db.update(schema.planSteps).set({ status: "failed", error: "这一步派发被预算或路线拦截，见会话说明", updatedAt: new Date() }).where(eq(schema.planSteps.id, next.id)),
+          db.update(schema.planRuns).set({ status: "paused", updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id)),
+        ]);
+      }
+      advanced += 1;
+    } catch (error) {
+      await db.batch([
+        db.update(schema.planSteps).set({ status: "failed", error: error instanceof Error ? error.message : "这一步没能发出去", updatedAt: new Date() }).where(eq(schema.planSteps.id, next.id)),
+        db.update(schema.planRuns).set({ status: "paused", updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id)),
+      ]);
+      advanced += 1;
+    }
+  }
+  if (advanced > 0) ctx.invalidateQueries();
+  return advanced;
+}
+
 export const Actions = {
   getState: defineAction({
     description:
@@ -15810,6 +16203,14 @@ export const Actions = {
           createdAt: z.string(),
         }),
       ),
+      executions: z.array(executionSchema),
+      plans: z.array(planSchema),
+      checkpoints: z.array(checkpointSchema),
+      timeline: z.array(timelineSchema),
+      cost: z.object({
+        budgetTokens: z.number().nullable(), usedTokens: z.number(), reservedTokens: z.number(),
+        estimatedNextTokens: z.number(), planModeEnabled: z.boolean(),
+      }),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -15920,6 +16321,9 @@ export const Actions = {
           archived: session.archivedAt !== null,
           draftText: session.draftText,
           draftTargetIds: parseTargetIds(session.draftTargetIds),
+          draftRevision: session.draftRevision ?? 0,
+          costBudgetTokens: session.costBudgetTokens ?? null,
+          planModeEnabled: session.planModeEnabled ?? false,
           debateEnabled: session.debateEnabled,
           toolsEnabled: session.toolsEnabled,
           templateName: session.templateName,
@@ -16558,6 +16962,41 @@ export const Actions = {
             createdAt: run.createdAt.toISOString(),
           }));
         })(),
+        executions: await (async () => {
+          const rows = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.sessionId, active.id)).orderBy(desc(schema.messageExecutions.id)).limit(80);
+          return rows.reverse().map((row) => toExecution(row, members));
+        })(),
+        plans: await (async () => {
+          const rows = await db.select().from(schema.planRuns).where(eq(schema.planRuns.sessionId, active.id)).orderBy(desc(schema.planRuns.id)).limit(10);
+          if (rows.length === 0) return [];
+          const steps = await db.select().from(schema.planSteps).where(inArray(schema.planSteps.planId, rows.map((r)=>r.id)));
+          return rows.map((row) => toPlan(row, steps, members));
+        })(),
+        checkpoints: (await db.select().from(schema.checkpoints).where(eq(schema.checkpoints.sessionId, active.id)).orderBy(desc(schema.checkpoints.id)).limit(30)).map(toCheckpoint),
+        timeline: await (async () => {
+          const items: z.infer<typeof timelineSchema>[] = [];
+          const execRows = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.sessionId, active.id)).orderBy(desc(schema.messageExecutions.id)).limit(40);
+          for (const row of execRows) {
+            const member = members.find((m)=>m.id===row.memberId);
+            items.push({ id: `exec:${row.id}`, kind: "execution", title: `${member ? vendorName(member) : "成员"} · 第 ${row.attempt} 次尝试`, subtitle: row.error ?? (row.status === "processing" ? "上游已开始，仍可能计费；停止只停后续等待" : row.route), status: row.status, memberId: row.memberId, messageId: row.userMessageId, sessionId: active.id, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(), reservedTokens: row.reservedTokens, actualTokens: row.actualTotalTokens });
+          }
+          const planRows = await db.select().from(schema.planRuns).where(eq(schema.planRuns.sessionId, active.id)).orderBy(desc(schema.planRuns.id)).limit(5);
+          for (const row of planRows) items.push({ id: `plan:${row.id}`, kind: "plan", title: `计划：${row.title}`, subtitle: row.goal, status: row.status, memberId: null, messageId: null, sessionId: active.id, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(), reservedTokens: row.reservedTokens, actualTokens: row.actualTokens });
+          const cpRows = await db.select().from(schema.checkpoints).where(eq(schema.checkpoints.sessionId, active.id)).orderBy(desc(schema.checkpoints.id)).limit(10);
+          for (const row of cpRows) items.push({ id: `checkpoint:${row.id}`, kind: "checkpoint", title: `检查点：${row.title}`, subtitle: row.note, status: "done", memberId: null, messageId: row.messageId, sessionId: active.id, createdAt: row.createdAt.toISOString(), updatedAt: row.createdAt.toISOString(), reservedTokens: 0, actualTokens: null });
+          const queuedRows = await db.select().from(schema.queuedSends).where(and(eq(schema.queuedSends.sessionId, active.id), inArray(schema.queuedSends.status, ["pending","sending","failed"]))).orderBy(desc(schema.queuedSends.id)).limit(10);
+          for (const row of queuedRows) items.push({ id: `queued:${row.id}`, kind: "queued", title: "排队发送", subtitle: row.content.slice(0, 80), status: row.status, memberId: null, messageId: row.sentMessageId, sessionId: active.id, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(), reservedTokens: 0, actualTokens: null });
+          const pendingApprovalsForTimeline = approvalRows.filter((row)=>row.status==="pending").slice(0,10);
+          for (const row of pendingApprovalsForTimeline) items.push({ id: `approval:${row.id}`, kind: "approval", title: `等审批：${row.title}`, subtitle: row.detail.slice(0,80), status: "awaiting_approval", memberId: row.memberId, messageId: null, sessionId: active.id, createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString(), reservedTokens: 0, actualTokens: null });
+          return items.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)).slice(0, 60);
+        })(),
+        cost: await (async () => {
+          const activeExecs = await db.select().from(schema.messageExecutions).where(and(eq(schema.messageExecutions.sessionId, active.id), inArray(schema.messageExecutions.status, ["pending","processing"])));
+          return { budgetTokens: active.costBudgetTokens ?? null, usedTokens: active.usageTotalTokens ?? 0,
+            reservedTokens: activeExecs.reduce((sum,row)=>sum+row.reservedTokens,0),
+            estimatedNextTokens: activeExecs.reduce((sum,row)=>sum+row.estimatedInputTokens,0),
+            planModeEnabled: active.planModeEnabled ?? false };
+        })(),
       };
     },
   }),
@@ -16599,6 +17038,9 @@ export const Actions = {
           archived: false,
           draftText: "",
           draftTargetIds: [],
+          draftRevision: 0,
+          costBudgetTokens: null,
+          planModeEnabled: false,
           debateEnabled: false,
           toolsEnabled: false,
           templateName: "",
@@ -16637,24 +17079,7 @@ export const Actions = {
     async handler(ctx, args): Promise<{ ok: true; activeSessionId: number }> {
       const db = ctx.db<typeof schema>();
       await loadSession(ctx, args.id);
-      await deleteSessionOperations(ctx, args.id);
-      await deleteSessionAttachments(ctx, args.id);
-      // 会话的 Hub 频道映射与增量水位一并清掉（Hub 频道本身
-      // 保留在 Hub 里，不远程删除，避免误删成员上下文）。
-      // 频道映射/水位/消息/会话一批原子删除，不留半删状态。
-      await db.batch([
-        db
-          .delete(schema.appMeta)
-          .where(
-            or(
-              eq(schema.appMeta.key, `hub-session-channel:${args.id}`),
-              like(schema.appMeta.key, `hub-watermark:%:${args.id}`),
-              like(schema.appMeta.key, `identity-doc-sent:%:${args.id}`),
-            ),
-          ),
-        db.delete(schema.messages).where(eq(schema.messages.sessionId, args.id)),
-        db.delete(schema.sessions).where(eq(schema.sessions.id, args.id)),
-      ]);
+      await sessionCleanupBatch(ctx, args.id, "delete");
       const remaining = await db
         .select()
         .from(schema.sessions)
@@ -16701,6 +17126,9 @@ export const Actions = {
       // 用户在预览处关掉自动匹配。都不传则按触发词自动匹配。
       skillId: z.number().int().positive().nullable().default(null),
       skillAuto: z.boolean().default(true),
+      clientRequestKey: z.string().trim().max(120).default(""),
+      costConfirmed: z.boolean().default(false),
+      budgetTokens: z.number().int().min(0).nullable().default(null),
     }),
     response: z.object({
       messageId: z.number(),
@@ -16741,7 +17169,7 @@ export const Actions = {
       targetMemberIds: z.array(z.number().int().positive()).max(20).optional(),
     }),
     response: z.object({ ok: z.literal(true), hostStatus: hostStatusSchema.nullable() }),
-    async handler(ctx, args): Promise<{ ok: true; hostStatus: "pending" | "failed" | "replied" | null }> {
+    async handler(ctx, args): Promise<{ ok: true; hostStatus: "pending" | "processing" | "failed" | "replied" | "cancelled" | null }> {
       const db = ctx.db<typeof schema>();
       await ensureSeed(ctx);
       const [message] = await db
@@ -16789,6 +17217,7 @@ export const Actions = {
         }
       }
       const now = new Date();
+      await cancelExecutions(ctx, message, null, "superseded", "问题已编辑，旧修订执行作废");
       // 只把这条问题自己的旧回复（及派发提示）标旧版本；后续
       // 用户问题和他们的回复不受影响，不再整段藏掉。
       await db
@@ -16814,7 +17243,7 @@ export const Actions = {
         );
       await db
         .update(schema.hubDispatches)
-        .set({ status: "failed", error: "已编辑重新生成", updatedAt: now })
+        .set({ status: "cancelled", error: "已编辑重新生成", updatedAt: now })
         .where(
           and(
             eq(schema.hubDispatches.userMessageId, message.id),
@@ -16851,6 +17280,7 @@ export const Actions = {
           targetMemberIds: JSON.stringify(targets.map((member) => member.id)),
           targetModels: JSON.stringify(targetModels),
           hostStatus: targets.length > 0 ? "pending" : null,
+          revision: (message.revision ?? 1) + 1,
         })
         .where(eq(schema.messages.id, message.id));
       // Summary covering the edited point is stale: clear it so usage
@@ -16868,6 +17298,8 @@ export const Actions = {
             summaryStatus: "none",
             summaryRequestedUpToMessageId: null,
             summaryRequestedAt: null,
+            summaryRequestId: null,
+            summarySourceRevision: (session.summarySourceRevision ?? 0) + 1,
           })
           .where(eq(schema.sessions.id, session.id));
       }
@@ -18067,7 +18499,7 @@ export const Actions = {
         args.memberId !== null ? [eq(schema.hubDispatches.memberId, args.memberId)] : [];
       await db
         .update(schema.hubDispatches)
-        .set({ status: "failed", error: "已停止等待", updatedAt: now })
+        .set({ status: "cancelled", error: "已停止等待", updatedAt: now })
         .where(
           and(
             eq(schema.hubDispatches.userMessageId, message.id),
@@ -18078,6 +18510,7 @@ export const Actions = {
             ...hubFilter,
           ),
         );
+      await cancelExecutions(ctx, message, args.memberId, "cancelled", "用户停止等待");
       const members = await loadMembers(ctx);
       const replies = await db
         .select({ memberId: schema.messages.memberId })
@@ -18092,16 +18525,16 @@ export const Actions = {
       const repliedIds = new Set(
         replies.map((r) => r.memberId).filter((id): id is number => id !== null),
       );
-      const stillWaiting = parseTargetIds(message.targetMemberIds).some((id) => {
+      const stillWaiting = args.memberId === null ? false : parseTargetIds(message.targetMemberIds).some((id) => {
         if (repliedIds.has(id)) return false;
-        if (args.memberId !== null && id === args.memberId) return false;
+        if (id === args.memberId) return false;
         const resolved = resolveMember(members, id);
         return resolved !== undefined && isReachableSeat(resolved);
       });
       if (!stillWaiting) {
         await db
           .update(schema.messages)
-          .set({ hostStatus: repliedIds.size > 0 ? "replied" : "failed" })
+          .set({ hostStatus: repliedIds.size > 0 ? "replied" : "cancelled" })
           .where(eq(schema.messages.id, message.id));
       }
       if (message.sessionId !== null) {
@@ -18155,7 +18588,7 @@ export const Actions = {
             );
           await db
             .update(schema.hubDispatches)
-            .set({ status: "failed", error: "流水线已停止", updatedAt: now })
+            .set({ status: "cancelled", error: "流水线已停止", updatedAt: now })
             .where(
               and(
                 eq(schema.hubDispatches.userMessageId, sibling.userMessageId),
@@ -18554,6 +18987,8 @@ export const Actions = {
             }),
           ),
           hostStatus: hostStatusSchema,
+          revision: z.number(),
+          executions: z.array(z.object({ memberId: z.number(), executionId: z.number(), attempt: z.number(), route: z.string(), status: z.string(), toolsEnabled: z.boolean() })),
           roundKind: z.string(),
           // 工具开关快照 + 工具定义（OpenAI function calling 格式）：
           // 中转调用外部文本座位时原样带上，模型自主决定调用。
@@ -18602,6 +19037,8 @@ export const Actions = {
             }),
           ),
           estimatedTokens: z.number(),
+          summaryRequestId: z.string().nullable(),
+          summarySourceRevision: z.number(),
         }),
       ),
       pendingApprovals: z.array(approvalSchema),
@@ -18625,7 +19062,7 @@ export const Actions = {
       const pendingRows = await db
         .select()
         .from(schema.messages)
-        .where(and(inArray(schema.messages.hostStatus, ["pending", "processing", "failed"]), isNull(schema.messages.supersededAt)))
+        .where(and(inArray(schema.messages.hostStatus, ["pending", "processing"]), isNull(schema.messages.supersededAt)))
         .orderBy(asc(schema.messages.id));
 
       const historyBySession = new Map<number, MessageRow[]>();
@@ -18679,10 +19116,15 @@ export const Actions = {
         const directByMember = new Map(
           directRows.map((dispatch) => [dispatch.memberId, dispatch]),
         );
+        const executionRows = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.userMessageId, row.id)).orderBy(asc(schema.messageExecutions.id));
+        const latestExecByMember = new Map<number, ExecutionRow>();
+        for (const e of executionRows) latestExecByMember.set(e.memberId, e);
         const remaining = targetMembers.filter((member) => {
           if (!isReachableSeat(member) || repliedIds.has(member.id)) {
             return false;
           }
+          const exec = latestExecByMember.get(member.id);
+          if (exec && (exec.revision !== (row.revision ?? 1) || ["failed","cancelled","superseded","replied"].includes(exec.status))) return false;
           const dispatch = directByMember.get(member.id);
           // Direct seats are the backend's job unless the user routed
           // them back to the manager after a failure.
@@ -18757,6 +19199,8 @@ export const Actions = {
             error: dispatch.error,
           })),
           hostStatus: row.hostStatus,
+          revision: row.revision ?? 1,
+          executions: [...latestExecByMember.values()].filter((e)=>["pending","processing"].includes(e.status)).map((e)=>({ memberId: e.memberId, executionId: e.id, attempt: e.attempt, route: e.route, status: e.status, toolsEnabled: e.toolsEnabled })),
           roundKind: row.roundKind,
           toolsEnabled: row.toolsEnabled,
           toolDefinitions: row.toolsEnabled ? toolDefinitions() : [],
@@ -18824,6 +19268,8 @@ export const Actions = {
             (sum, entry) => sum + messageTokens(entry),
             0,
           ),
+          summaryRequestId: session.summaryRequestId ?? null,
+          summarySourceRevision: session.summarySourceRevision ?? 0,
         });
       }
 
@@ -18868,8 +19314,11 @@ export const Actions = {
       content: z.string().trim().min(1).max(8000),
       replyToMessageId: z.number().int().positive().nullable().default(null),
       sessionId: z.number().int().positive().nullable().default(null),
+      executionId: z.number().int().positive().nullable().default(null),
+      revision: z.number().int().positive().nullable().default(null),
     }),
     response: z.object({
+      accepted: z.boolean(), executionId: z.number().nullable(),
       messageId: z.number(),
       sessionId: z.number(),
       hostStatus: hostStatusSchema.nullable(),
@@ -18882,7 +19331,7 @@ export const Actions = {
       if (!host) throw new Error("找不到 Muse 总管座位");
       return postSeatReply(ctx, host, {
         ...args,
-        sourceKey: await relayReplySourceKey(ctx, args.replyToMessageId, host.id),
+        sourceKey: await relayReplySourceKey(ctx, args.replyToMessageId, host.id, args.executionId),
       });
     },
   }),
@@ -18916,8 +19365,11 @@ export const Actions = {
       // 工具轨迹：中转时模型自主调用工具的每一步（与直连同形状），
       // 界面在回复里可折叠查看；没调工具留空。
       toolTrace: z.array(toolStepSchema).max(24).default([]),
+      executionId: z.number().int().positive().nullable().default(null),
+      revision: z.number().int().positive().nullable().default(null),
     }),
     response: z.object({
+      accepted: z.boolean(), executionId: z.number().nullable(),
       messageId: z.number(),
       sessionId: z.number(),
       hostStatus: hostStatusSchema.nullable(),
@@ -18956,7 +19408,8 @@ export const Actions = {
         reasoningText: args.reasoningText,
         toolTrace: args.toolTrace,
         skipCalibration: args.toolTrace.length > 0,
-        sourceKey: await relayReplySourceKey(ctx, args.replyToMessageId, seat.id),
+        executionId: args.executionId, revision: args.revision,
+        sourceKey: await relayReplySourceKey(ctx, args.replyToMessageId, seat.id, args.executionId),
       });
     },
   }),
@@ -18973,15 +19426,21 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(ctx);
+      const [current] = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
+      if (!current) throw new Error("找不到这条消息");
+      if (current.hostStatus === "cancelled" || current.hostStatus === "failed") {
+        return { hostStatus: current.hostStatus };
+      }
       const hostStatus: "processing" | "replied" =
         args.status === "processing" ? "processing" : "replied";
       await db
         .update(schema.messages)
         .set({ hostStatus })
-        .where(eq(schema.messages.id, args.messageId));
+        .where(and(eq(schema.messages.id, args.messageId), inArray(schema.messages.hostStatus, ["pending", "processing", "replied"])));
       ctx.invalidateQueries();
       // 流水线某步队列结束却没收到回复时，靠这里判定停链。
       await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
       await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       return { hostStatus };
     },
@@ -19202,6 +19661,8 @@ export const Actions = {
           summaryStatus: "pending",
           summaryRequestedUpToMessageId: cutoff.upToMessageId,
           summaryRequestedAt: new Date(),
+          summaryRequestId: `summary:${session.id}:${cutoff.upToMessageId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+          summarySourceRevision: (session.summarySourceRevision ?? 0) + 1,
           updatedAt: new Date(),
         })
         .where(eq(schema.sessions.id, session.id));
@@ -19233,6 +19694,8 @@ export const Actions = {
       summary: z.string().trim().min(1, "摘要不能为空").max(20000),
       upToMessageId: z.number().int().positive().nullable().default(null),
       source: z.enum(["manager", "manual"]).default("manager"),
+      summaryRequestId: z.string().max(160).nullable().default(null),
+      summarySourceRevision: z.number().int().min(0).nullable().default(null),
     }),
     response: z.object({
       context: contextInfoSchema,
@@ -19259,24 +19722,27 @@ export const Actions = {
       if (!covered) {
         throw new Error("摘要覆盖的那条消息不在这个会话里");
       }
-      await db
-        .update(schema.sessions)
-        .set({
-          contextSummary: args.summary,
-          summaryUpToMessageId: upTo,
-          summaryUpdatedAt: new Date(),
-          summaryStatus: "ready",
-          summaryRequestedUpToMessageId: null,
-          summaryRequestedAt: null,
+      if (args.source === "manager") {
+        if (session.summaryRequestId) {
+          if (args.summaryRequestId !== session.summaryRequestId || (args.summarySourceRevision !== null && args.summarySourceRevision !== (session.summarySourceRevision ?? 0)) || upTo !== session.summaryRequestedUpToMessageId) {
+            throw new Error("这份摘要对应的是旧的压缩请求，已被更新的请求/手动编辑取代，未覆盖当前摘要。");
+          }
+        } else if (session.summaryUpToMessageId !== null && upTo < session.summaryUpToMessageId) {
+          throw new Error("这份摘要覆盖点早于当前摘要，已拒绝旧摘要覆盖新摘要。");
+        }
+      }
+      const [latestV] = await db.select({ version: schema.summaryVersions.version }).from(schema.summaryVersions).where(eq(schema.summaryVersions.sessionId, session.id)).orderBy(desc(schema.summaryVersions.version)).limit(1);
+      const version = (latestV?.version ?? 0) + 1;
+      await db.batch([
+        db.insert(schema.summaryVersions).values({ sessionId: session.id, version, summary: args.summary, upToMessageId: upTo, source: args.source, requestId: args.summaryRequestId, sourceRevision: args.summarySourceRevision ?? session.summarySourceRevision ?? 0 }),
+        db.update(schema.sessions).set({
+          contextSummary: args.summary, summaryUpToMessageId: upTo, summaryUpdatedAt: new Date(),
+          summaryStatus: "ready", summaryRequestedUpToMessageId: null, summaryRequestedAt: null,
+          summaryRequestId: null,
+          summarySourceRevision: args.source === "manual" ? (session.summarySourceRevision ?? 0) + 1 : (session.summarySourceRevision ?? 0),
           updatedAt: new Date(),
-        })
-        .where(eq(schema.sessions.id, session.id));
-      const version = await recordSummaryVersion(ctx, {
-        sessionId: session.id,
-        summary: args.summary,
-        upToMessageId: upTo,
-        source: args.source,
-      });
+        }).where(eq(schema.sessions.id, session.id)),
+      ]);
       const updated = await loadSession(ctx, session.id);
       const history = await loadSessionHistory(ctx, session.id);
       ctx.invalidateQueries();
@@ -19310,6 +19776,8 @@ export const Actions = {
           summaryStatus: "none",
           summaryRequestedUpToMessageId: null,
           summaryRequestedAt: null,
+          summaryRequestId: null,
+          summarySourceRevision: (session.summarySourceRevision ?? 0) + 1,
           updatedAt: new Date(),
         })
         .where(eq(schema.sessions.id, session.id));
@@ -19418,24 +19886,16 @@ export const Actions = {
         )
         .limit(1);
       if (!target) throw new Error("找不到这个摘要版本");
-      await db
-        .update(schema.sessions)
-        .set({
-          contextSummary: target.summary,
-          summaryUpToMessageId: target.upToMessageId,
-          summaryUpdatedAt: new Date(),
-          summaryStatus: "ready",
-          summaryRequestedUpToMessageId: null,
-          summaryRequestedAt: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.sessions.id, session.id));
-      const version = await recordSummaryVersion(ctx, {
-        sessionId: session.id,
-        summary: target.summary,
-        upToMessageId: target.upToMessageId,
-        source: "rollback",
-      });
+      const [latestV] = await db.select({ version: schema.summaryVersions.version }).from(schema.summaryVersions).where(eq(schema.summaryVersions.sessionId, session.id)).orderBy(desc(schema.summaryVersions.version)).limit(1);
+      const version = (latestV?.version ?? 0) + 1;
+      await db.batch([
+        db.insert(schema.summaryVersions).values({ sessionId: session.id, version, summary: target.summary, upToMessageId: target.upToMessageId, source: "rollback", sourceRevision: (session.summarySourceRevision ?? 0) + 1 }),
+        db.update(schema.sessions).set({
+          contextSummary: target.summary, summaryUpToMessageId: target.upToMessageId, summaryUpdatedAt: new Date(),
+          summaryStatus: "ready", summaryRequestedUpToMessageId: null, summaryRequestedAt: null,
+          summaryRequestId: null, summarySourceRevision: (session.summarySourceRevision ?? 0) + 1, updatedAt: new Date(),
+        }).where(eq(schema.sessions.id, session.id)),
+      ]);
       const updated = await loadSession(ctx, session.id);
       const history = await loadSessionHistory(ctx, session.id);
       ctx.invalidateQueries();
@@ -19512,11 +19972,20 @@ export const Actions = {
       skillId: z.number().int().positive().nullable().default(null),
       skillAuto: z.boolean().default(true),
       quotes: z.array(quoteRefSchema).max(MAX_QUOTES).default([]),
+      clientRequestKey: z.string().trim().max(120).default(""),
     }),
     response: z.object({ id: z.number(), sessionId: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const session = await loadSession(ctx, args.sessionId);
+      const queueHash = requestHashOf({ sessionId: session.id, content: args.content, targetMemberIds: args.targetMemberIds, chainMode: args.chainMode, skillId: args.skillId, skillAuto: args.skillAuto, quotes: args.quotes });
+      if (args.clientRequestKey) {
+        const [existingQ] = await db.select().from(schema.queuedSends).where(and(eq(schema.queuedSends.sessionId, session.id), eq(schema.queuedSends.clientRequestKey, args.clientRequestKey))).limit(1);
+        if (existingQ) {
+          if (existingQ.requestHash && existingQ.requestHash !== queueHash) throw new Error("这个排队请求键已用于不同内容，未重复排队。");
+          return { id: existingQ.id, sessionId: session.id };
+        }
+      }
       const [created] = await db
         .insert(schema.queuedSends)
         .values({
@@ -19528,6 +19997,8 @@ export const Actions = {
           skillAuto: args.skillAuto,
           quotesJson:
             args.quotes.length > 0 ? JSON.stringify(args.quotes) : "",
+          clientRequestKey: args.clientRequestKey || null,
+          requestHash: queueHash,
           status: "pending",
         })
         .returning();
@@ -19681,6 +20152,7 @@ export const Actions = {
       await ensureSeed(ctx);
       // 先推进一次：失败步若已收到回复会自动续跑，不用重试。
       await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
       const loaded = await loadChain(ctx, args.chainId);
       if (!loaded) throw new Error("找不到这条流水线");
       const { chain, steps } = loaded;
@@ -19881,7 +20353,8 @@ export const Actions = {
     privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
     request: z.object({
       discussionId: z.number().int().positive(),
-      action: z.enum(["steer", "end", "extend", "stop", "retry"]),
+      action: z.enum(["steer", "end", "extend", "stop", "retry", "addBudget"]),
+      addTokens: z.number().int().min(1000).max(2000000).default(100000),
       text: z.string().trim().max(1000).default(""),
     }),
     response: z.object({ ok: z.literal(true) }),
@@ -19897,6 +20370,12 @@ export const Actions = {
       const members = await loadMembers(ctx);
       const hostId =
         run.hostMemberId ?? members.find((member) => member.isHost)?.id;
+      if (args.action === "addBudget") {
+        await db.update(schema.discussionRuns).set({ tokenBudget: run.tokenBudget + args.addTokens, budgetStatus: "ok", updatedAt: new Date() }).where(eq(schema.discussionRuns.id, run.id));
+        ctx.invalidateQueries();
+        await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
+        return { ok: true };
+      }
       if (args.action === "steer") {
         if (!args.text) throw new Error("先写要插的话");
         const notes = [...parseSteerNotes(run.steerNotes), args.text];
@@ -20356,46 +20835,12 @@ export const Actions = {
   }),
 
   clearMessages: defineAction({
-    description: "只清空指定会话（sessionId）的消息记录，其他会话和成员名单不受影响。",
+    description: "只清空指定会话（sessionId）的消息记录，其他会话和成员名单不受影响；运营表/附件/消息/摘要同事务清理，blob 登记 GC 后核查跨会话引用再删，故障完整回滚。",
     request: z.object({ sessionId: z.number().int().positive() }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
-      const db = ctx.db<typeof schema>();
       await loadSession(ctx, args.sessionId);
-      await deleteSessionOperations(ctx, args.sessionId);
-      await deleteSessionAttachments(ctx, args.sessionId);
-      // 消息/摘要重置/Hub 增量水位一批原子清理：水位指向已删
-      // 消息会让后续 Hub 增量派发误判已送达，必须一并清掉
-      // （频道映射保留，会话还在、频道可继续用）。
-      await db.batch([
-        db
-          .delete(schema.messages)
-          .where(eq(schema.messages.sessionId, args.sessionId)),
-        db
-          .update(schema.sessions)
-          .set({
-            contextSummary: "",
-            summaryUpToMessageId: null,
-            summaryUpdatedAt: null,
-            summaryStatus: "none",
-            summaryRequestedUpToMessageId: null,
-            summaryRequestedAt: null,
-            recallMessageIds: "[]",
-            draftText: "",
-          })
-          .where(eq(schema.sessions.id, args.sessionId)),
-        db
-          .delete(schema.appMeta)
-          .where(
-            or(
-              like(schema.appMeta.key, `hub-watermark:%:${args.sessionId}`),
-              like(
-                schema.appMeta.key,
-                `identity-doc-sent:%:${args.sessionId}`,
-              ),
-            ),
-          ),
-      ]);
+      await sessionCleanupBatch(ctx, args.sessionId, "clear");
       await touchSession(ctx, args.sessionId);
       ctx.invalidateQueries();
       return { ok: true };
@@ -20795,7 +21240,7 @@ export const Actions = {
 
   decideApproval: defineAction({
     description:
-      "用户在指挥台批准或拒绝一条审批事项（可附备注）；决定进入转发队列并通知总管，由总管经 Muse Hub 转达给申请的成员。",
+      "用户在指挥台批准或拒绝一条审批事项（可附备注）：带 pending 条件的单次 CAS 抢决定，并发双决定只有一方成功、另一方看到真实结果；Hub 卡先持久化唯一决定与待同步事件再同步 Hub，失败可按 decisionId 重试对账；普通决定进入转发队列并通知总管。",
     privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
     request: z.object({
       id: z.number().int().positive(),
@@ -20805,79 +21250,94 @@ export const Actions = {
     response: z.object({
       approval: approvalSchema,
       notified: z.boolean(),
+      alreadyDecided: z.boolean().default(false),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const members = await loadMembers(ctx);
-      const [existing] = await db
-        .select()
-        .from(schema.approvals)
-        .where(eq(schema.approvals.id, args.id))
-        .limit(1);
+      const [existing] = await db.select().from(schema.approvals).where(eq(schema.approvals.id, args.id)).limit(1);
       if (!existing) throw new Error("找不到这条审批事项");
       if (existing.status !== "pending") {
-        throw new Error("这条审批已经决定过了");
+        return { approval: toApproval(existing, members), notified: false, alreadyDecided: true };
       }
-      // Hub interaction cards are decided directly on the Hub — the
-      // decision takes effect there immediately, no relay needed.
-      if (existing.hubInteractionId !== null) {
+      const decisionId = `approval:${args.id}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+      const isHub = existing.hubInteractionId !== null;
+      const [decided] = await db.update(schema.approvals).set({
+        status: args.decision, decisionNote: args.note,
+        relayStatus: isHub ? "none" : "pending",
+        decisionId, decisionSyncStatus: isHub ? "pending" : "none", decisionSyncError: null,
+        decidedAt: new Date(), updatedAt: new Date(),
+      }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.status, "pending"))).returning();
+      if (!decided) {
+        const [current] = await db.select().from(schema.approvals).where(eq(schema.approvals.id, args.id)).limit(1);
+        if (!current) throw new Error("找不到这条审批事项");
+        return { approval: toApproval(current, members), notified: false, alreadyDecided: true };
+      }
+      await db.insert(schema.approvalDecisionEvents).values({
+        approvalId: args.id, decisionId, decision: args.decision, note: args.note,
+        syncStatus: isHub ? "pending" : "none",
+      }).onConflictDoNothing();
+      if (isHub) {
         try {
-          await hubCall(
-            ctx,
-            `/api/interactions/${existing.hubInteractionId}/respond`,
-            {
-              method: "POST",
-              body: {
-                action: args.decision === "approved" ? "approve" : "reject",
-                note: args.note || null,
-              },
-            },
-            "Hub 审批",
-          );
+          await hubCall(ctx, `/api/interactions/${existing.hubInteractionId}/respond`, {
+            method: "POST", body: { action: args.decision === "approved" ? "approve" : "reject", note: args.note || null },
+          }, "Hub 审批");
+          await db.batch([
+            db.update(schema.approvals).set({ relayStatus: "relayed", decisionSyncStatus: "synced", decisionSyncError: null, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, decisionId))),
+            db.update(schema.approvalDecisionEvents).set({ syncStatus: "synced", attempts: 1, updatedAt: new Date() }).where(eq(schema.approvalDecisionEvents.decisionId, decisionId)),
+          ]);
+          const [synced] = await db.select().from(schema.approvals).where(eq(schema.approvals.id, args.id)).limit(1);
+          ctx.invalidateQueries();
+          return { approval: toApproval(synced ?? decided, members), notified: true, alreadyDecided: false };
         } catch (error) {
-          throw new Error(await noteHubError(ctx, error));
+          const message = await noteHubError(ctx, error);
+          await db.batch([
+            db.update(schema.approvals).set({ decisionSyncStatus: "failed", decisionSyncError: message, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, decisionId))),
+            db.update(schema.approvalDecisionEvents).set({ syncStatus: "failed", syncError: message, attempts: 1, updatedAt: new Date() }).where(eq(schema.approvalDecisionEvents.decisionId, decisionId)),
+          ]).catch(() => undefined);
+          ctx.invalidateQueries();
+          throw new Error(`决定已保存（${args.decision === "approved" ? "批准" : "拒绝"}），但同步 Hub 失败：${message}。可在指挥台重试同步，不会重复决定。`);
         }
-        const [decided] = await db
-          .update(schema.approvals)
-          .set({
-            status: args.decision,
-            decisionNote: args.note,
-            relayStatus: "relayed",
-            decidedAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.approvals.id, args.id))
-          .returning();
-        if (!decided) throw new Error("决定没能保存，请再试一次");
-        ctx.invalidateQueries();
-        return { approval: toApproval(decided, members), notified: true };
       }
-      const [updated] = await db
-        .update(schema.approvals)
-        .set({
-          status: args.decision,
-          decisionNote: args.note,
-          relayStatus: "pending",
-          decidedAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.approvals.id, args.id))
-        .returning();
-      if (!updated) throw new Error("决定没能保存，请再试一次");
-      const requester = members.find((member) => member.id === updated.memberId);
-      const notified = await notifyConsole(
-        ctx,
-        [
-          `AI 圆桌空间（slug: ai-yuan-zhuo-kong-jian）指挥台有一条审批已决定（approvalId: ${updated.id}）：「${updated.title}」被 Wang ${args.decision === "approved" ? "批准" : "拒绝"}${args.note ? `，备注：${args.note}` : ""}。`,
-          requester
-            ? `请把这个决定经 Muse Hub 转达给申请成员 ${seatLabel(requester)}，然后调用 markApprovalRelayed（id 传 ${updated.id}）标记已转达。`
-            : `请按这个决定继续处理，然后调用 markApprovalRelayed（id 传 ${updated.id}）标记已转达。`,
-          "转达完即可，不需要在主对话里另外汇报；无法转达时保留待转发状态并说明原因。",
-        ].join(""),
-        `roundtable-approval-${updated.id}`,
-      );
+      const requester = members.find((member) => member.id === decided.memberId);
+      const notified = await notifyConsole(ctx, [
+        `AI 圆桌空间（slug: ai-yuan-zhuo-kong-jian）指挥台有一条审批已决定（approvalId: ${decided.id}，decisionId: ${decisionId}）：「${decided.title}」被 Wang ${args.decision === "approved" ? "批准" : "拒绝"}${args.note ? `，备注：${args.note}` : ""}。`,
+        requester ? `请把这个决定经 Muse Hub 转达给申请成员 ${seatLabel(requester)}，然后调用 markApprovalRelayed（id 传 ${decided.id}）标记已转达。` : `请按这个决定继续处理，然后调用 markApprovalRelayed（id 传 ${decided.id}）标记已转达。`,
+        "转达完即可，不需要在主对话里另外汇报；无法转达时保留待转发状态并说明原因。",
+      ].join(""), `roundtable-approval-${decided.id}-${decisionId}`);
       ctx.invalidateQueries();
-      return { approval: toApproval(updated, members), notified };
+      return { approval: toApproval(decided, members), notified, alreadyDecided: false };
+    },
+  }),
+
+  retryApprovalDecisionSync: defineAction({
+    description: "重试把已保存的审批决定同步到 Hub（按 decisionId 对账，不会重新决定）；同步成功后标记 synced。",
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ approval: approvalSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const members = await loadMembers(ctx);
+      const [existing] = await db.select().from(schema.approvals).where(eq(schema.approvals.id, args.id)).limit(1);
+      if (!existing) throw new Error("找不到这条审批事项");
+      if (existing.hubInteractionId === null || existing.status === "pending" || !existing.decisionId) throw new Error("这条审批没有待同步的 Hub 决定");
+      if (existing.decisionSyncStatus === "synced") return { approval: toApproval(existing, members) };
+      try {
+        await hubCall(ctx, `/api/interactions/${existing.hubInteractionId}/respond`, {
+          method: "POST", body: { action: existing.status === "approved" ? "approve" : "reject", note: existing.decisionNote || null },
+        }, "Hub 审批同步重试");
+      } catch (error) {
+        const message = await noteHubError(ctx, error);
+        await db.update(schema.approvals).set({ decisionSyncStatus: "failed", decisionSyncError: message, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, existing.decisionId)));
+        throw new Error(`同步 Hub 仍失败：${message}`);
+      }
+      await db.batch([
+        db.update(schema.approvals).set({ relayStatus: "relayed", decisionSyncStatus: "synced", decisionSyncError: null, updatedAt: new Date() }).where(and(eq(schema.approvals.id, args.id), eq(schema.approvals.decisionId, existing.decisionId))),
+        db.update(schema.approvalDecisionEvents).set({ syncStatus: "synced", syncError: null, updatedAt: new Date() }).where(eq(schema.approvalDecisionEvents.decisionId, existing.decisionId)),
+      ]);
+      const [synced] = await db.select().from(schema.approvals).where(eq(schema.approvals.id, args.id)).limit(1);
+      ctx.invalidateQueries();
+      return { approval: toApproval(synced ?? existing, members) };
     },
   }),
 
@@ -21493,6 +21953,9 @@ export const Actions = {
     privileged: [privileged.apiHttp, privileged.secretCrypto],
     request: z.object({
       sessionId: z.number().int().positive(),
+      messageId: z.number().int().positive().nullable().default(null),
+      revision: z.number().int().positive().nullable().default(null),
+      executionId: z.number().int().positive().nullable().default(null),
       tool: z.enum([
         "web_search",
         "fetch_url",
@@ -21534,7 +21997,20 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       await ensureSeed(ctx);
-      await loadSession(ctx, args.sessionId);
+      const session = await loadSession(ctx, args.sessionId);
+      if (!session.toolsEnabled) throw new Error("这个会话的联网/工具开关已关闭，工具调用被拒绝。");
+      if (args.executionId !== null) {
+        const db = ctx.db<typeof schema>();
+        const [exec] = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.id, args.executionId)).limit(1);
+        if (!exec || exec.sessionId !== args.sessionId || !exec.toolsEnabled || !["pending", "processing"].includes(exec.status)) throw new Error("这次工具调用没有有效的执行授权（已取消/旧修订/工具未开启）。");
+        if (args.messageId !== null && exec.userMessageId !== args.messageId) throw new Error("工具授权与消息不匹配。");
+        if (args.revision !== null && exec.revision !== args.revision) throw new Error("工具授权属于旧修订，已拒绝。");
+      } else if (args.messageId !== null) {
+        const db = ctx.db<typeof schema>();
+        const [msg] = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
+        if (!msg || msg.sessionId !== args.sessionId || !msg.toolsEnabled) throw new Error("这条消息发送时未开启工具，工具调用被拒绝。");
+        if (args.revision !== null && (msg.revision ?? 1) !== args.revision) throw new Error("工具调用属于旧修订，已拒绝。");
+      }
       const started = Date.now();
       const outcome = await executeAgentTool(ctx, args.sessionId, {
         id: "relay",
@@ -21820,6 +22296,7 @@ export const Actions = {
       // 生图重生后台队列兜底认领（不阻塞本请求）。
       kickImageRegenJobs(ctx);
       await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
       await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       const first = await runDirectDispatches(ctx);
       const queuedSent = await flushQueuedSends(ctx).catch(backgroundError("排队发送发出", 0));
@@ -21899,6 +22376,7 @@ export const Actions = {
     async handler(ctx, args) {
       await ensureSeed(ctx);
       await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
       await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       const config = await loadHubConfig(ctx);
       if (!hubConfigured(config)) {
@@ -22603,19 +23081,24 @@ export const Actions = {
       sessionId: z.number().int().positive(),
       draftText: z.string().max(4000),
       targetMemberIds: z.array(z.number().int().positive()).max(20).default([]),
+      draftRevision: z.number().int().min(0).default(0),
     }),
-    response: z.object({ ok: z.literal(true) }),
-    async handler(ctx, args): Promise<{ ok: true }> {
-      await loadSession(ctx, args.sessionId);
-      await ctx
-        .db<typeof schema>()
-        .update(schema.sessions)
-        .set({
-          draftText: args.draftText,
-          draftTargetIds: JSON.stringify(args.targetMemberIds),
-        })
-        .where(eq(schema.sessions.id, args.sessionId));
-      return { ok: true };
+    response: z.object({ ok: z.literal(true), draftRevision: z.number(), accepted: z.boolean() }),
+    async handler(ctx, args) {
+      const session = await loadSession(ctx, args.sessionId);
+      const current = session.draftRevision ?? 0;
+      if (args.draftRevision > 0 && args.draftRevision < current) {
+        return { ok: true as const, draftRevision: current, accepted: false };
+      }
+      const next = Math.max(current + 1, args.draftRevision);
+      const updated = await ctx.db<typeof schema>().update(schema.sessions).set({
+        draftText: args.draftText, draftTargetIds: JSON.stringify(args.targetMemberIds), draftRevision: next,
+      }).where(and(eq(schema.sessions.id, args.sessionId), eq(schema.sessions.draftRevision, current))).returning({ id: schema.sessions.id });
+      if (updated.length === 0) {
+        const fresh = await loadSession(ctx, args.sessionId);
+        return { ok: true as const, draftRevision: fresh.draftRevision ?? 0, accepted: false };
+      }
+      return { ok: true as const, draftRevision: next, accepted: true };
     },
   }),
 
@@ -22629,6 +23112,8 @@ export const Actions = {
       debateEnabled: z.boolean().optional(),
       toolsEnabled: z.boolean().optional(),
       templateName: z.string().max(40).optional(),
+      costBudgetTokens: z.number().int().min(0).nullable().optional(),
+      planModeEnabled: z.boolean().optional(),
     }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
@@ -22650,6 +23135,8 @@ export const Actions = {
           ...(args.templateName !== undefined
             ? { templateName: args.templateName }
             : {}),
+          ...(args.costBudgetTokens !== undefined ? { costBudgetTokens: args.costBudgetTokens } : {}),
+          ...(args.planModeEnabled !== undefined ? { planModeEnabled: args.planModeEnabled } : {}),
         })
         .where(eq(schema.sessions.id, args.sessionId));
       ctx.invalidateQueries();
@@ -22704,7 +23191,7 @@ export const Actions = {
           ORDER BY id DESC
           LIMIT ${args.limit * 2}
         `);
-      if (args.query.length >= 3) {
+      if ([...args.query].length >= 3) {
         try {
           rawRows = await db.all<SearchRow>(sql`
             SELECT m.id, m.session_id, m.sender_type, m.sender_name, m.content, m.created_at
@@ -22755,6 +23242,22 @@ export const Actions = {
         if (results.length >= args.limit) break;
       }
       return { results };
+    },
+  }),
+
+  getMessageContext: defineAction({
+    description: "按消息 id 返回该消息前后片段（搜索直达原文用），不加载整会话历史。",
+    request: z.object({ messageId: z.number().int().positive(), before: z.number().int().min(0).max(80).default(40), after: z.number().int().min(0).max(80).default(40) }),
+    response: z.object({ sessionId: z.number(), messages: z.array(messageSchema), hasMoreBefore: z.boolean(), hasMoreAfter: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [target] = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
+      if (!target || target.sessionId === null) throw new Error("找不到这条消息");
+      const beforeRows = await db.select().from(schema.messages).where(and(eq(schema.messages.sessionId, target.sessionId), lt(schema.messages.id, target.id), isNull(schema.messages.supersededAt))).orderBy(desc(schema.messages.id)).limit(args.before + 1);
+      const afterRows = await db.select().from(schema.messages).where(and(eq(schema.messages.sessionId, target.sessionId), gt(schema.messages.id, target.id), isNull(schema.messages.supersededAt))).orderBy(asc(schema.messages.id)).limit(args.after + 1);
+      const rows = [...beforeRows.slice(0, args.before).reverse(), target, ...afterRows.slice(0, args.after)];
+      const attachmentsByMessage = await loadAttachmentsByMessage(ctx, rows.map((r) => r.id), false);
+      return { sessionId: target.sessionId, messages: rows.map((row) => ({ ...toMessage(row), attachments: attachmentsByMessage.get(row.id) ?? [] })), hasMoreBefore: beforeRows.length > args.before, hasMoreAfter: afterRows.length > args.after };
     },
   }),
 
@@ -23116,10 +23619,13 @@ export const Actions = {
       orphanClaims: z.number(),
       attachmentBytes: z.number(),
       ftsRows: z.number().nullable(),
+      ftsMissing: z.number().nullable(),
+      ftsExtra: z.number().nullable(),
+      blobGcPending: z.number(),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
-      await ensureSeed(ctx);
+      // 健康检查真正只读：不 ensureSeed、不写任何行。
       const count = async (query: ReturnType<typeof sql>) => {
         const [row] = await db.all<{ n: number }>(query);
         return row?.n ?? 0;
@@ -23144,6 +23650,12 @@ export const Actions = {
         ["approvals", sql`SELECT COUNT(*) AS n FROM approvals`],
         ["tasks", sql`SELECT COUNT(*) AS n FROM tasks`],
         ["app_meta", sql`SELECT COUNT(*) AS n FROM app_meta`],
+        ["message_executions", sql`SELECT COUNT(*) AS n FROM message_executions`],
+        ["plan_runs", sql`SELECT COUNT(*) AS n FROM plan_runs`],
+        ["plan_steps", sql`SELECT COUNT(*) AS n FROM plan_steps`],
+        ["checkpoints", sql`SELECT COUNT(*) AS n FROM checkpoints`],
+        ["blob_gc_queue", sql`SELECT COUNT(*) AS n FROM blob_gc_queue`],
+        ["approval_decision_events", sql`SELECT COUNT(*) AS n FROM approval_decision_events`],
       ];
       const tables = [];
       for (const [name, query] of tableQueries) {
@@ -23171,6 +23683,9 @@ export const Actions = {
         ),
         attachmentBytes: bytesRow?.n ?? 0,
         ftsRows,
+        ftsMissing: ftsRows === null ? null : await count(sql`SELECT COUNT(*) AS n FROM messages m LEFT JOIN messages_fts f ON f.rowid = m.id WHERE f.rowid IS NULL`),
+        ftsExtra: ftsRows === null ? null : await count(sql`SELECT COUNT(*) AS n FROM messages_fts f LEFT JOIN messages m ON m.id = f.rowid WHERE m.id IS NULL`),
+        blobGcPending: await count(sql`SELECT COUNT(*) AS n FROM blob_gc_queue WHERE status IN ('pending','failed')`),
       };
     },
   }),
@@ -23190,7 +23705,6 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      await ensureSeed(ctx);
       const cutoff = new Date(Date.now() - args.retentionDays * 86_400_000);
       const deleted: { name: string; rows: number }[] = [];
       const prune = async (
@@ -23261,14 +23775,14 @@ export const Actions = {
       );
       await prune(
         "hub_dispatches",
-        () => countWhere(schema.hubDispatches, ["done", "failed"]),
+        () => countWhere(schema.hubDispatches, ["done", "failed", "cancelled"]),
         async () =>
           (
             await db
               .delete(schema.hubDispatches)
               .where(
                 and(
-                  inArray(schema.hubDispatches.status, ["done", "failed"]),
+                  inArray(schema.hubDispatches.status, ["done", "failed", "cancelled"]),
                   lt(schema.hubDispatches.updatedAt, cutoff),
                 ),
               )
@@ -23321,10 +23835,14 @@ export const Actions = {
             lt(schema.discussionRuns.updatedAt, cutoff),
           ),
         );
+      const chainStepCount = (await db.select({ id: schema.chainSteps.id }).from(schema.chainSteps).where(inArray(schema.chainSteps.chainId, oldChainIds))).length;
+      const discussionTurnCount = (await db.select({ id: schema.discussionTurns.id }).from(schema.discussionTurns).where(inArray(schema.discussionTurns.discussionId, oldDiscussionIds))).length;
       if (!args.dryRun) {
         await db.delete(schema.chainSteps).where(inArray(schema.chainSteps.chainId, oldChainIds));
         await db.delete(schema.discussionTurns).where(inArray(schema.discussionTurns.discussionId, oldDiscussionIds));
       }
+      deleted.push({ name: "chain_steps", rows: chainStepCount });
+      deleted.push({ name: "discussion_turns", rows: discussionTurnCount });
       await prune(
         "chain_runs",
         async () => (await oldChainIds).length,
@@ -23362,9 +23880,16 @@ export const Actions = {
         .select()
         .from(schema.summaryVersions)
         .orderBy(desc(schema.summaryVersions.version));
+      const sessionRowsForSummary = await db.select().from(schema.sessions);
+      const currentVersionIds = new Set<number>();
+      for (const sess of sessionRowsForSummary) {
+        const match = versionRows.find((row) => row.sessionId === sess.id && row.summary === sess.contextSummary && row.upToMessageId === sess.summaryUpToMessageId);
+        if (match) currentVersionIds.add(match.id);
+      }
       const keepPerSession = new Map<number, number>();
       const pruneVersionIds: number[] = [];
       for (const row of versionRows) {
+        if (currentVersionIds.has(row.id)) continue;
         const kept = keepPerSession.get(row.sessionId) ?? 0;
         if (kept >= 10) pruneVersionIds.push(row.id);
         else keepPerSession.set(row.sessionId, kept + 1);
@@ -23387,39 +23912,240 @@ export const Actions = {
             lt(schema.attachments.createdAt, cutoff),
           ),
         );
+      let staleDeleted = staleAttachments.length;
       if (!args.dryRun && staleAttachments.length > 0) {
-        for (let i = 0; i < staleAttachments.length; i += 400) {
-          await db
-            .delete(schema.attachments)
-            .where(
-              inArray(
-                schema.attachments.id,
-                staleAttachments.slice(i, i + 400).map((row) => row.id),
-              ),
-            );
+        const removedKeys: string[] = [];
+        staleDeleted = 0;
+        for (const row of staleAttachments) {
+          const removed = await db.delete(schema.attachments).where(and(eq(schema.attachments.id, row.id), isNull(schema.attachments.messageId))).returning({ id: schema.attachments.id });
+          if (removed.length > 0) { staleDeleted += 1; removedKeys.push(row.blobKey); }
         }
-        for (const key of new Set(staleAttachments.map((row) => row.blobKey))) {
-          await deleteBlobIfUnreferenced(ctx, key);
+        for (const key of new Set(removedKeys)) {
+          await db.insert(schema.blobGcQueue).values({ blobKey: key, reason: "维护清理废稿附件", status: "pending" }).onConflictDoNothing();
         }
+        await processBlobGc(ctx, 100).catch(backgroundError("维护 blob GC", undefined));
       }
-      deleted.push({ name: "stale_attachments", rows: staleAttachments.length });
+      deleted.push({ name: "stale_attachments", rows: staleDeleted });
+      deleted.push({ name: "stale_attachment_files", rows: new Set(staleAttachments.map((row) => row.blobKey)).size });
       let ftsRebuilt = false;
       if (args.rebuildFts && !args.dryRun) {
-        try {
-          await db.run(sql`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`);
-          ftsRebuilt = true;
-        } catch (error) {
-          console.error("[roundtable] FTS5 重建失败", error);
+        await db.run(sql`DELETE FROM messages_fts`);
+        await db.run(sql`INSERT INTO messages_fts (rowid, content, sender_name) SELECT id, content, sender_name FROM messages`);
+        const [mainCount] = await db.all<{ n: number }>(sql`SELECT COUNT(*) AS n FROM messages`);
+        const [ftsCount] = await db.all<{ n: number }>(sql`SELECT COUNT(*) AS n FROM messages_fts`);
+        const [missing] = await db.all<{ n: number }>(sql`SELECT COUNT(*) AS n FROM messages m LEFT JOIN messages_fts f ON f.rowid = m.id WHERE f.rowid IS NULL`);
+        if ((mainCount?.n ?? 0) !== (ftsCount?.n ?? 0) || (missing?.n ?? 0) !== 0) {
+          throw new Error(`FTS 重建验收失败：主表 ${mainCount?.n ?? 0} 行、索引 ${ftsCount?.n ?? 0} 行、缺失 ${missing?.n ?? 0} 行`);
         }
+        ftsRebuilt = true;
       }
       if (!args.dryRun) ctx.invalidateQueries();
       return { dryRun: args.dryRun, deleted, ftsRebuilt };
     },
   }),
 
+
+  createPlan: defineAction({
+    description: "计划模式：把一条多步骤/高成本指令先拆成可编辑计划（步骤、成员、工具、预算、预计产物），状态 awaiting_confirmation，确认前不派发、不计费。接力句式按 @ 位置拆步，普通指令按所选成员拆一步。",
+    request: z.object({
+      sessionId: z.number().int().positive(),
+      content: z.string().trim().min(1).max(4000),
+      targetMemberIds: z.array(z.number().int().positive()).max(20).default([]),
+      budgetTokens: z.number().int().min(0).nullable().default(null),
+      title: z.string().trim().max(120).default(""),
+    }),
+    response: z.object({ plan: planSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const session = await loadSession(ctx, args.sessionId);
+      const members = await loadMembers(ctx);
+      const parsed = parseChain(args.content, members, "auto");
+      type StepDraft = { title: string; instruction: string; memberIds: number[] };
+      let drafts: StepDraft[] = [];
+      if (parsed && parsed.length > 1) {
+        const byGroup = new Map<number, typeof parsed>();
+        for (const step of parsed) { const list = byGroup.get(step.groupIndex) ?? []; list.push(step); byGroup.set(step.groupIndex, list); }
+        drafts = [...byGroup.entries()].sort((a,b)=>a[0]-b[0]).map(([group, steps]) => ({
+          title: `第 ${group} 步`, instruction: steps[0]?.instruction ?? args.content,
+          memberIds: steps.map((st)=>st.member.id),
+        }));
+      } else {
+        const mentioned = mentionedTargets(maskProtectedText(args.content), members).map((e)=>e.member.id);
+        const ids = mentioned.length > 0 ? mentioned : args.targetMemberIds;
+        const host = members.find((m)=>m.isHost);
+        drafts = [{ title: "第 1 步", instruction: args.content, memberIds: ids.length > 0 ? ids : (host ? [host.id] : []) }];
+      }
+      const title = args.title || args.content.replace(/\s+/g, " ").slice(0, 40);
+      const [plan] = await db.insert(schema.planRuns).values({
+        sessionId: session.id, title, goal: args.content, status: "awaiting_confirmation",
+        sourceContent: args.content, budgetTokens: args.budgetTokens ?? session.costBudgetTokens ?? null,
+      }).returning();
+      if (!plan) throw new Error("计划没能创建");
+      const statements: BatchItem<"sqlite">[] = drafts.map((draft, index) => db.insert(schema.planSteps).values({
+        planId: plan.id, stepIndex: index + 1, title: draft.title, instruction: draft.instruction,
+        memberIds: JSON.stringify(draft.memberIds), toolsEnabled: session.toolsEnabled,
+        expectedOutput: "结论先行，交付物单独成块可直接取用",
+        estimatedTokens: estimateTokens(draft.instruction) + 8000 * Math.max(1, draft.memberIds.length),
+        status: "draft",
+      }));
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id));
+      ctx.invalidateQueries();
+      return { plan: toPlan(plan, steps, members) };
+    },
+  }),
+
+  updatePlan: defineAction({
+    description: "编辑计划标题/目标/预算/步骤（成员、工具、预计产物）；修改后回到 awaiting_confirmation，需重新确认才执行。",
+    request: z.object({
+      planId: z.number().int().positive(),
+      title: z.string().trim().max(120).optional(),
+      goal: z.string().trim().max(4000).optional(),
+      budgetTokens: z.number().int().min(0).nullable().optional(),
+      steps: z.array(z.object({
+        title: z.string().trim().min(1).max(120), instruction: z.string().trim().min(1).max(4000),
+        memberIds: z.array(z.number().int().positive()).min(1).max(20),
+        toolsEnabled: z.boolean().default(false), expectedOutput: z.string().trim().max(500).default(""),
+      })).min(1).max(12).optional(),
+    }),
+    response: z.object({ plan: planSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const members = await loadMembers(ctx);
+      const [plan] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, args.planId)).limit(1);
+      if (!plan) throw new Error("找不到这个计划");
+      if (plan.status === "running") throw new Error("计划正在执行，先暂停再编辑");
+      const statements: BatchItem<"sqlite">[] = [
+        db.update(schema.planRuns).set({
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.goal !== undefined ? { goal: args.goal } : {}),
+          ...(args.budgetTokens !== undefined ? { budgetTokens: args.budgetTokens } : {}),
+          status: "awaiting_confirmation", updatedAt: new Date(),
+        }).where(eq(schema.planRuns.id, plan.id)),
+      ];
+      if (args.steps) {
+        statements.push(db.delete(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
+        args.steps.forEach((step, index) => statements.push(db.insert(schema.planSteps).values({
+          planId: plan.id, stepIndex: index + 1, title: step.title, instruction: step.instruction,
+          memberIds: JSON.stringify(step.memberIds), toolsEnabled: step.toolsEnabled,
+          expectedOutput: step.expectedOutput, estimatedTokens: estimateTokens(step.instruction) + 8000 * step.memberIds.length,
+          status: "draft",
+        })));
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      const [fresh] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, plan.id)).limit(1);
+      const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id));
+      ctx.invalidateQueries();
+      return { plan: toPlan(fresh ?? plan, steps, members) };
+    },
+  }),
+
+  controlPlan: defineAction({
+    description: "控制计划：confirm 确认执行、pause 暂停后续步骤（上游已开始仍可能计费）、cancel 取消、retryStep 只重试失败步骤、addBudget 追加预算后继续。",
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    request: z.object({
+      planId: z.number().int().positive(),
+      action: z.enum(["confirm", "pause", "cancel", "retryStep", "addBudget"]),
+      stepId: z.number().int().positive().nullable().default(null),
+      addTokens: z.number().int().min(1000).max(2000000).default(100000),
+    }),
+    response: z.object({ plan: planSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const members = await loadMembers(ctx);
+      const [plan] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, args.planId)).limit(1);
+      if (!plan) throw new Error("找不到这个计划");
+      if (args.action === "confirm") {
+        await db.batch([
+          db.update(schema.planSteps).set({ status: "pending", updatedAt: new Date() }).where(and(eq(schema.planSteps.planId, plan.id), eq(schema.planSteps.status, "draft"))),
+          db.update(schema.planRuns).set({ status: "running", updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id)),
+        ]);
+        await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+      } else if (args.action === "pause") {
+        await db.update(schema.planRuns).set({ status: "paused", updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id));
+      } else if (args.action === "cancel") {
+        const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id));
+        for (const step of steps) {
+          if (step.userMessageId && step.status === "running") {
+            const [msg] = await db.select().from(schema.messages).where(eq(schema.messages.id, step.userMessageId)).limit(1);
+            if (msg) await cancelExecutions(ctx, msg, null, "cancelled", "计划已取消");
+          }
+        }
+        await db.batch([
+          db.update(schema.planSteps).set({ status: "cancelled", updatedAt: new Date() }).where(and(eq(schema.planSteps.planId, plan.id), inArray(schema.planSteps.status, ["draft","pending","running","failed"]))),
+          db.update(schema.planRuns).set({ status: "cancelled", updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id)),
+        ]);
+      } else if (args.action === "retryStep") {
+        const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id));
+        const target = args.stepId !== null ? steps.find((st)=>st.id===args.stepId) : steps.find((st)=>st.status==="failed");
+        if (!target || target.status !== "failed") throw new Error("没有可重试的失败步骤");
+        await db.batch([
+          db.update(schema.planSteps).set({ status: "pending", error: null, userMessageId: null, replyMessageId: null, updatedAt: new Date() }).where(eq(schema.planSteps.id, target.id)),
+          db.update(schema.planRuns).set({ status: "running", updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id)),
+        ]);
+        await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+      } else if (args.action === "addBudget") {
+        await db.update(schema.planRuns).set({ budgetTokens: (plan.budgetTokens ?? 0) + args.addTokens, status: plan.status === "paused" ? "running" : plan.status, updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id));
+        await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+      }
+      const [fresh] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, plan.id)).limit(1);
+      const steps = await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id));
+      ctx.invalidateQueries();
+      return { plan: toPlan(fresh ?? plan, steps, members) };
+    },
+  }),
+
+  createCheckpoint: defineAction({
+    description: "创建检查点：记录被采纳结论/证据消息、当前摘要版本与覆盖点，可从检查点分支或回滚摘要；已发出的外部操作与费用不会回滚。",
+    request: z.object({
+      sessionId: z.number().int().positive(),
+      title: z.string().trim().min(1).max(120),
+      note: z.string().trim().max(2000).default(""),
+      messageId: z.number().int().positive().nullable().default(null),
+      evidenceMessageIds: z.array(z.number().int().positive()).max(20).default([]),
+    }),
+    response: z.object({ checkpoint: checkpointSchema }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const session = await loadSession(ctx, args.sessionId);
+      const [created] = await db.insert(schema.checkpoints).values({
+        sessionId: session.id, title: args.title, note: args.note, messageId: args.messageId,
+        summaryVersion: await latestSummaryVersion(ctx, session.id),
+        summaryText: session.contextSummary, summaryUpToMessageId: session.summaryUpToMessageId,
+        evidenceMessageIds: JSON.stringify(args.evidenceMessageIds.length > 0 ? args.evidenceMessageIds : (args.messageId ? [args.messageId] : [])),
+      }).returning();
+      if (!created) throw new Error("检查点没能创建");
+      ctx.invalidateQueries();
+      return { checkpoint: toCheckpoint(created) };
+    },
+  }),
+
+  restoreCheckpointSummary: defineAction({
+    description: "把会话摘要回滚到检查点记录的版本（落 rollback 版本）；只回滚摘要，不撤销已发出的外部操作与费用。",
+    request: z.object({ checkpointId: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true), version: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [cp] = await db.select().from(schema.checkpoints).where(eq(schema.checkpoints.id, args.checkpointId)).limit(1);
+      if (!cp) throw new Error("找不到这个检查点");
+      if (!cp.summaryText || cp.summaryUpToMessageId === null) throw new Error("这个检查点没有记录摘要，无法回滚摘要");
+      const session = await loadSession(ctx, cp.sessionId);
+      const [latestV] = await db.select({ version: schema.summaryVersions.version }).from(schema.summaryVersions).where(eq(schema.summaryVersions.sessionId, session.id)).orderBy(desc(schema.summaryVersions.version)).limit(1);
+      const version = (latestV?.version ?? 0) + 1;
+      await db.batch([
+        db.insert(schema.summaryVersions).values({ sessionId: session.id, version, summary: cp.summaryText, upToMessageId: cp.summaryUpToMessageId, source: "rollback", sourceRevision: (session.summarySourceRevision ?? 0) + 1 }),
+        db.update(schema.sessions).set({ contextSummary: cp.summaryText, summaryUpToMessageId: cp.summaryUpToMessageId, summaryUpdatedAt: new Date(), summaryStatus: "ready", summaryRequestedUpToMessageId: null, summaryRequestedAt: null, summaryRequestId: null, summarySourceRevision: (session.summarySourceRevision ?? 0) + 1, updatedAt: new Date() }).where(eq(schema.sessions.id, session.id)),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true as const, version };
+    },
+  }),
+
   exportAllData: defineAction({
     description:
-      "全量备份导出 JSON：全部会话/消息（含编辑历史、思考、工具轨迹）/附件清单/成员配置（不含任何 Key、密文与 Hub 密码）/全局背景/技能/摘要版本。附件只含清单与 blob 键、不含字节，恢复附件本体需另行备份 blob 存储。",
+      "导出会话与配置清单 JSON（不是可恢复灾备）：全部会话/消息（含编辑历史、思考、工具轨迹）/附件清单/成员配置（不含任何 Key、密文与 Hub 密码）/全局背景/技能/摘要版本/审批/任务/派发/队列/计划/检查点/执行记录。附件只含清单与 blob 键、不含字节，无恢复入口；文件含正文与思考等敏感内容，请按敏感数据保存。",
     request: z.object({}),
     response: z.object({
       filename: z.string(),
@@ -23429,7 +24155,7 @@ export const Actions = {
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       await ensureSeed(ctx);
-      const [members, sessions, messages, attachments, skills, versions, global] =
+      const [members, sessions, messages, attachments, skills, versions, global, approvals, tasks, queued, chains, discussions, plans, planSteps, checkpoints, executions] =
         await Promise.all([
           db.select().from(schema.members),
           db.select().from(schema.sessions),
@@ -23438,15 +24164,24 @@ export const Actions = {
           db.select().from(schema.skills),
           db.select().from(schema.summaryVersions),
           loadGlobalContext(ctx),
+          db.select().from(schema.approvals),
+          db.select().from(schema.tasks),
+          db.select().from(schema.queuedSends),
+          db.select().from(schema.chainRuns),
+          db.select().from(schema.discussionRuns),
+          db.select().from(schema.planRuns),
+          db.select().from(schema.planSteps),
+          db.select().from(schema.checkpoints),
+          db.select().from(schema.messageExecutions),
         ]);
       const stamp = new Date().toISOString().slice(0, 10);
       return {
-        filename: `cy-ai-roundtable-backup-${stamp}.json`,
+        filename: `cy-ai-roundtable-export-${stamp}.json`,
         mimeType: "application/json",
         content: JSON.stringify(
           {
             exportedAt: new Date().toISOString(),
-            note: "不含 API Key、密文、Hub 密码；附件只含清单与 blobKey，不含字节。",
+            note: "这是会话与配置清单导出，不是可恢复灾备：不含 API Key、密文、Hub 密码；附件只含清单与 blobKey，不含字节；无恢复入口。含正文/思考/上下文快照等敏感内容，请妥善保存。",
             globalContext: global,
             members: members.map((member) => ({
               id: member.id,
@@ -23487,6 +24222,8 @@ export const Actions = {
             })),
             skills,
             summaryVersions: versions,
+            approvals, tasks, queuedSends: queued, chainRuns: chains, discussionRuns: discussions,
+            planRuns: plans, planSteps, checkpoints, messageExecutions: executions,
           },
           null,
           2,

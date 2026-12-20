@@ -63,7 +63,7 @@ WHERE user_message_id = 38 AND hub_reply_message_id = 591;
 --> statement-breakpoint
 -- 3) Meta Sentinel 机器推送误入总管 1v1（过滤上线前导入）：
 --    删该条；该单聊若除系统说明外再无消息，连会话一并删。
-DELETE FROM messages WHERE source_key = 'hub:2:617';
+DELETE FROM messages WHERE source_key = 'hub:2:617' AND session_id = 7;
 --> statement-breakpoint
 DELETE FROM messages
 WHERE session_id = 7 AND sender_type = 'system'
@@ -94,7 +94,18 @@ UPDATE direct_dispatches SET session_id = (SELECT keep_id FROM dup_sessions WHER
 --> statement-breakpoint
 UPDATE attachments SET session_id = (SELECT keep_id FROM dup_sessions WHERE dup_id = attachments.session_id) WHERE session_id IN (SELECT dup_id FROM dup_sessions);
 --> statement-breakpoint
-UPDATE summary_versions SET session_id = (SELECT keep_id FROM dup_sessions WHERE dup_id = summary_versions.session_id) WHERE session_id IN (SELECT dup_id FROM dup_sessions);
+CREATE TEMP TABLE summary_merge_map AS
+SELECT sv.id AS summary_id, ds.keep_id AS keep_id,
+       (SELECT COALESCE(MAX(existing.version), 0) FROM summary_versions existing WHERE existing.session_id = ds.keep_id)
+       + ROW_NUMBER() OVER (PARTITION BY ds.keep_id ORDER BY sv.session_id, sv.version, sv.id) AS new_version
+FROM summary_versions sv JOIN dup_sessions ds ON ds.dup_id = sv.session_id;
+--> statement-breakpoint
+UPDATE summary_versions
+SET session_id = (SELECT keep_id FROM summary_merge_map WHERE summary_id = summary_versions.id),
+    version = (SELECT new_version FROM summary_merge_map WHERE summary_id = summary_versions.id)
+WHERE id IN (SELECT summary_id FROM summary_merge_map);
+--> statement-breakpoint
+DROP TABLE summary_merge_map;
 --> statement-breakpoint
 UPDATE queued_sends SET session_id = (SELECT keep_id FROM dup_sessions WHERE dup_id = queued_sends.session_id) WHERE session_id IN (SELECT dup_id FROM dup_sessions);
 --> statement-breakpoint
