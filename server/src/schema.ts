@@ -627,6 +627,14 @@ export const attachments = sqliteTable("attachments", {
   // 之后所有端打开即见首帧缩略图（Muse 原生效果），不必等
   // 视频本体下载解码。为空表示还没生成过。
   posterBlobKey: text("poster_blob_key"),
+  // 音视频降级材料档案（JSON：时长/画幅/音轨/每秒波形）：
+  // 外部 API 座位收不到音视频本体，派发时以抽帧+本档案的
+  // 文字摘要发送；服务端解析容器或客户端解码回存，空=未生成。
+  mediaProfile: text("media_profile").notNull().default(""),
+  // 音轨片段 WAV blob 键（客户端解码抽出，16kHz 单声道前
+  // 60 秒）：Astra 派发以 input_audio 原生块发送真听配乐；
+  // 时长在 mediaProfile.audioClipSeconds。空=还没抽过。
+  audioClipBlobKey: text("audio_clip_blob_key"),
   // 计划材料独立持久引用（第三轮审查）：待确认/未结束计划引用
   // 的附件不被维护回收；重试时按此引用克隆同一组原始文件。
   planId: integer("plan_id"),
@@ -640,6 +648,23 @@ export const attachments = sqliteTable("attachments", {
     index("attachments_blob_key_idx").on(table.blobKey),
     index("attachments_claim_key_idx").on(table.claimKey),
     index("attachments_plan_idx").on(table.planId, table.planStepId, table.id),
+  ]);
+
+// 视频关键帧（JPEG blob）：客户端播放解码时按时间戳截取回存，
+// 派发给外部 API 座位时以图片内容块发送（抽帧降级材料）。
+// time_bucket=round(秒/2) 去重，同一位置只存一帧。
+export const attachmentKeyframes = sqliteTable("attachment_keyframes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  attachmentId: integer("attachment_id").notNull(),
+  timeSeconds: real("time_seconds").notNull(),
+  timeBucket: integer("time_bucket").notNull(),
+  blobKey: text("blob_key").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+}, (table) => [
+    uniqueIndex("attachment_keyframes_unique").on(table.attachmentId, table.timeBucket),
+    index("attachment_keyframes_attachment_idx").on(table.attachmentId, table.timeSeconds),
   ]);
 
 // 大附件分块上传的临时块（2026-12-21，单文件上限 64MB）：

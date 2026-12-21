@@ -247,3 +247,170 @@ function makeMp4({ moovFirst, sampleCount = 6, sampleSize = 100, mdatAt }) {
 }
 
 console.log("check-media ok: parallel/cancel/eviction/degradation/progressive-feeder pass");
+
+// ---- 4) ManagedMediaSource（iPhone）窗口喂流状态机 ----
+// 模拟 30 秒大视频（D1 量级）：托管路线播放前只喂窗口内段，
+// 绝不整段全喂（全喂撞托管缓冲 = 无限「准备播放」根源）；
+// 播放推进后补喂；经典路线（桌面）不限窗口行为不变。
+{
+  const {
+    shouldFeedManagedSegment,
+    segmentIndexAtTime,
+    withMediaTimeout,
+    MANAGED_FEED_WINDOW_SECONDS,
+  } = await import("../client/src/mediaCache.ts");
+  assert(MANAGED_FEED_WINDOW_SECONDS === 8, "managed window 8s");
+
+  // 30 段 × 1 秒，播放头在 0：托管只喂到窗口为止。
+  let fedEnd = 0;
+  let fed = 0;
+  while (
+    fed < 30 &&
+    shouldFeedManagedSegment({
+      managed: true,
+      fedEndSeconds: fedEnd,
+      currentTime: 0,
+      fedSegmentCount: fed,
+    })
+  ) {
+    fed += 1;
+    fedEnd += 1;
+  }
+  assert(fed === 8 && fedEnd === 8, `managed pre-play feeds window only: ${fed}`);
+  assert(fed < 30, "managed never feeds whole file before play");
+
+  // 播放推进到 5 秒：再补喂到 13 秒，保持前方窗口。
+  let currentTime = 5;
+  while (
+    fed < 30 &&
+    shouldFeedManagedSegment({
+      managed: true,
+      fedEndSeconds: fedEnd,
+      currentTime,
+      fedSegmentCount: fed,
+    })
+  ) {
+    fed += 1;
+    fedEnd += 1;
+  }
+  assert(fedEnd === 13, `managed refills ahead of playhead: ${fedEnd}`);
+
+  // 播到尾段：全部喂完且不越界。
+  currentTime = 29;
+  while (
+    fed < 30 &&
+    shouldFeedManagedSegment({
+      managed: true,
+      fedEndSeconds: fedEnd,
+      currentTime,
+      fedSegmentCount: fed,
+    })
+  ) {
+    fed += 1;
+    fedEnd += 1;
+  }
+  assert(fed === 30 && fedEnd === 30, "managed feeds all by the end");
+
+  // 第一段永远喂（否则永远播不起来）；经典路线永远喂。
+  assert(
+    shouldFeedManagedSegment({
+      managed: true,
+      fedEndSeconds: 100,
+      currentTime: 0,
+      fedSegmentCount: 0,
+    }),
+    "first managed segment always feeds",
+  );
+  assert(
+    shouldFeedManagedSegment({
+      managed: false,
+      fedEndSeconds: 100,
+      currentTime: 0,
+      fedSegmentCount: 99,
+    }),
+    "classic MSE feeding unlimited (desktop unchanged)",
+  );
+
+  // seek 补喂定位：包含目标时刻的段，边界夹紧。
+  const segs = Array.from({ length: 30 }, (_, i) => ({
+    startSeconds: i,
+    endSeconds: i + 1,
+  }));
+  assert(segmentIndexAtTime(segs, 0) === 0, "seek index at 0");
+  assert(segmentIndexAtTime(segs, 12.4) === 12, "seek index mid");
+  assert(segmentIndexAtTime(segs, 29.9) === 29, "seek index near end");
+  assert(segmentIndexAtTime(segs, 999) === 29, "seek index clamps to last");
+  assert(segmentIndexAtTime([], 5) === 0, "seek index empty safe");
+
+  // append 超时：永不 settle 的喂流必须超时拒绝（降级出口），
+  // 正常完成的原样通过。
+  let timeoutError = null;
+  try {
+    await withMediaTimeout(new Promise(() => {}), 20, "喂流超时");
+  } catch (e) {
+    timeoutError = e;
+  }
+  assert(timeoutError && timeoutError.message === "喂流超时", "append timeout rejects");
+  assert((await withMediaTimeout(Promise.resolve(7), 1000, "x")) === 7, "timeout wrapper passes value");
+}
+
+// ---- 4b) 转封装段带起止时间（窗口喂流/seek 补喂依据） ----
+{
+  const probe = makeMp4({ moovFirst: true, mdatAt: 0 });
+  const mdatAt = probe.ftyp.length + probe.moov.length;
+  const { data } = makeMp4({ moovFirst: true, mdatAt });
+  const plan = planFmp4Stream(data, data.length);
+  assert(plan && plan.segments.length >= 2, "plan for segment times");
+  assert(plan.segments[0].startSeconds === 0, "first segment starts at 0");
+  for (let i = 1; i < plan.segments.length; i += 1) {
+    assert(
+      Math.abs(plan.segments[i].startSeconds - plan.segments[i - 1].endSeconds) < 0.001,
+      "segment times contiguous",
+    );
+  }
+  const last = plan.segments[plan.segments.length - 1];
+  assert(
+    Math.abs(last.endSeconds - plan.durationSeconds) < 0.001,
+    `last segment ends at duration: ${last.endSeconds} vs ${plan.durationSeconds}`,
+  );
+}
+
+console.log("check-media managed-window ok: iPhone window feeding/seek/timeout pass");
+
+// ---- 4c) moov 在尾部（真机成片实证形态）：完整字节定计划 ----
+// 2026-12-21 iPhone「准备播放」根源：成片 moov 在尾部，下载
+// 中渐进计划为 null，旧代码 complete 后退整段全喂才播，托管
+// 缓冲卡死。新会话 complete 时用完整字节定计划、窗口喂流，
+// 首段到齐即可播。这里断言完整字节计划成立且窗口只喂一部分。
+{
+  const tailProbe = makeMp4({ moovFirst: false, mdatAt: 0, sampleCount: 40 });
+  const tail = makeMp4({
+    moovFirst: false,
+    mdatAt: tailProbe.ftyp.length,
+    sampleCount: 40,
+  });
+  assert(
+    planFmp4Stream(tail.data.subarray(0, tail.data.length - 10), tail.data.length) === null,
+    "moov-tail prefix still null during download",
+  );
+  const plan = planFmp4Stream(tail.data, tail.data.length);
+  assert(plan && plan.segments.length >= 10, `moov-tail complete plan: ${plan?.segments.length}`);
+  assert(plan.segments[0].startSeconds === 0, "moov-tail first segment at 0");
+  const { shouldFeedManagedSegment } = await import("../client/src/mediaCache.ts");
+  let fed = 0;
+  let fedEnd = 0;
+  while (
+    fed < plan.segments.length &&
+    shouldFeedManagedSegment({
+      managed: true,
+      fedEndSeconds: fedEnd,
+      currentTime: 0,
+      fedSegmentCount: fed,
+    })
+  ) {
+    fedEnd = plan.segments[fed].endSeconds;
+    fed += 1;
+  }
+  assert(fed >= 1 && fed < plan.segments.length, `moov-tail window feeds subset: ${fed}/${plan.segments.length}`);
+}
+console.log("check-media moov-tail ok: complete-bytes plan + window subset pass");

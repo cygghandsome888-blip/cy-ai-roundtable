@@ -209,3 +209,63 @@ export async function fetchChunksParallel(opts: {
   if (received < total) throw new Error("媒体字节没下完整");
   return bytes;
 }
+
+// ---- ManagedMediaSource（iPhone）窗口喂流 ----------------------
+// iPhone 只有 ManagedMediaSource：缓冲由系统托管，播放前把整段
+// 文件 append 完会撞托管缓冲上限/流控，appendBuffer 的 updateend
+// 可能一直不来（2026-12-21 Wang 真机：下载 100% 后一直「准备
+// 播放…」，桌面经典 MediaSource 缓冲宽松所以正常）。托管路线
+// 只喂播放头前方一个窗口，播放推进后再补喂；经典路线不限。
+export const MANAGED_FEED_WINDOW_SECONDS = 8;
+
+export function shouldFeedManagedSegment(opts: {
+  managed: boolean;
+  // 已喂到的时间线末端（秒）；还没喂过段时为 0。
+  fedEndSeconds: number;
+  currentTime: number;
+  // 本次会话已喂段数：第一段永远喂（否则永远播不起来）。
+  fedSegmentCount: number;
+  windowSeconds?: number;
+}): boolean {
+  if (!opts.managed) return true;
+  if (opts.fedSegmentCount === 0) return true;
+  const window = opts.windowSeconds ?? MANAGED_FEED_WINDOW_SECONDS;
+  return opts.fedEndSeconds - opts.currentTime < window;
+}
+
+// seek 到未缓冲位置时该从哪段补喂：包含该时刻的段；超出末尾
+// 取最后一段，负数取第一段。段表为空返回 0。
+export function segmentIndexAtTime(
+  segments: { startSeconds: number; endSeconds: number }[],
+  timeSeconds: number,
+): number {
+  if (segments.length === 0) return 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i];
+    if (segment && timeSeconds < segment.endSeconds) return i;
+  }
+  return segments.length - 1;
+}
+
+// 给可能永不 settle 的喂流 Promise 套超时：ManagedMediaSource
+// 的 appendBuffer 在流控/缓冲满时 updateend 可能一直不触发，
+// 没有超时界面就会无限「准备播放」。超时后由调用方降级路线。
+export function withMediaTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(message));
+      },
+    );
+  });
+}

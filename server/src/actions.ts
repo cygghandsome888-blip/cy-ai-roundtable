@@ -70,6 +70,19 @@ type HubMessage,
 import { privileged } from "@space/privileged";
 import { KNOWN_VIDEO_POSTERS } from "./posters";
 import {
+chooseAudioNativeSource,
+formatMediaProfile,
+keyframeBucket,
+mediaDegradeBlock,
+mediaKindLabel,
+mediaTokenEstimate,
+mergeMediaProfile,
+parseAudioMetadata,
+parseMediaProfile,
+parseMp4Metadata,
+type MediaProfile,
+} from "./mediaProfile";
+import {
 formatBraveResults,
 formatTavilyResults,
 htmlToText,
@@ -305,6 +318,22 @@ const attachmentSchema = z.object({
   createdAt: z.string().default(""),
   // 视频首帧海报图 URL（还没生成过为空）：打开即见缩略图。
   posterUrl: z.string().default(""),
+  // 音视频降级材料：媒体档案 JSON（时长/画幅/波形）+ 首帧
+  // 海报 blob 键 + 已截关键帧（时间戳+blob 键）。外部 API
+  // 座位派发时以抽帧图片块+档案文字发送，预览据此明示形式。
+  mediaProfile: z.string().default(""),
+  posterBlobKey: z.string().default(""),
+  // 音轨片段 WAV blob 键（Astra input_audio 用，空=还没抽过）。
+  audioClipBlobKey: z.string().default(""),
+  keyframes: z
+    .array(
+      z.object({
+        id: z.number(),
+        timeSeconds: z.number(),
+        blobKey: z.string(),
+      }),
+    )
+    .default([]),
 });
 
 const assembledContextSchema = z.object({
@@ -2346,6 +2375,25 @@ async function toAttachment(
       posterUrl = "";
     }
   }
+  // 音视频附件带降级材料清单（关键帧时间戳+blob 键），组装
+  // 文案与直连派发据此明示/发送抽帧；非音视频不查表。
+  let keyframes: { id: number; timeSeconds: number; blobKey: string }[] = [];
+  if (mediaKindLabel(row.mimeType, row.filename) === "视频") {
+    try {
+      keyframes = await ctx
+        .db<typeof schema>()
+        .select({
+          id: schema.attachmentKeyframes.id,
+          timeSeconds: schema.attachmentKeyframes.timeSeconds,
+          blobKey: schema.attachmentKeyframes.blobKey,
+        })
+        .from(schema.attachmentKeyframes)
+        .where(eq(schema.attachmentKeyframes.attachmentId, row.id))
+        .orderBy(asc(schema.attachmentKeyframes.timeSeconds));
+    } catch {
+      keyframes = [];
+    }
+  }
   return {
     id: row.id,
     filename: row.filename,
@@ -2355,6 +2403,10 @@ async function toAttachment(
     blobKey: row.blobKey,
     url,
     posterUrl,
+    mediaProfile: row.mediaProfile ?? "",
+    posterBlobKey: row.posterBlobKey ?? "",
+    audioClipBlobKey: row.audioClipBlobKey ?? "",
+    keyframes,
     textContent: includeText ? row.textContent : "",
     origin: row.origin,
     hasExtractedText: row.textContent.length > 0,
@@ -2395,6 +2447,8 @@ async function loadAttachmentsByMessage(
 function attachmentBlock(
   attachment: AttachmentInfo,
   vision: VisionSupport = "unknown",
+  mediaRoute: "api" | "hub" = "api",
+  modelName = "",
 ): string {
   if (attachment.kind === "text") {
     return attachment.textContent
@@ -2413,12 +2467,23 @@ function attachmentBlock(
   if (attachment.textContent) {
     return `【附件正文：${attachment.filename}（已提取进上下文）】\n${attachment.textContent}`;
   }
-  if (
-    attachment.mimeType.startsWith("video/") ||
-    attachment.mimeType.startsWith("audio/")
-  ) {
-    const mediaLabel = attachment.mimeType.startsWith("video/") ? "视频" : "音频";
-    return `【${mediaLabel}附件：${attachment.filename}（${attachment.mimeType}，${mediaLabel}本体没有发给你，你看不到/听不到内容；请明确说明，不要根据文件名猜测内容。可以请总管或能处理${mediaLabel}的成员转述要点）】`;
+  if (mediaKindLabel(attachment.mimeType, attachment.filename)) {
+    // 音视频降级材料：API 座位以抽帧+元数据/波形形式发送并
+    // 明示非原片；Hub 成员走原件交付说明。见 mediaProfile.ts。
+    return mediaDegradeBlock({
+      filename: attachment.filename,
+      mimeType: attachment.mimeType,
+      vision,
+      route: mediaRoute,
+      profile: parseMediaProfile(attachment.mediaProfile),
+      frameTimes: attachment.keyframes.map((frame) => frame.timeSeconds),
+      hasPoster: Boolean(attachment.posterBlobKey || attachment.posterUrl),
+      // Astra 有音轨片段（或 wav/mp3 原件）时派发带 input_audio
+      // 真听；与直连派发 chooseAudioNativeSource 同一判定。
+      audioNative:
+        mediaRoute === "api" &&
+        chooseAudioNativeSource([attachment], modelName) !== null,
+    });
   }
   return `【文件附件：${attachment.filename}（${attachment.mimeType}，正文未能提取进上下文，可能是扫描件或加密文件；若你无法读取该文件，请明确说明，不要假装读过）】`;
 }
@@ -3497,6 +3562,8 @@ currentQuotes?: QuoteRef[] | null;
 vision?: VisionSupport;
 visionModel?: string;
 visionNote?: string;
+// 音视频附件呈现路线：api=抽帧+元数据降级材料；hub=原件交付说明。
+mediaRoute?: "api" | "hub";
 // 全局圆桌背景（跨会话，调用方从 global_context 读入）。
 globalContext?: string;
 // 目标成员所选模型的登记窗口与估算校准系数。
@@ -3581,7 +3648,7 @@ Math.max(8000, session.contextWarnTokens),
 const rowText = (row: ContextRow): string => {
 const base = `${row.senderName}：${quoteLinesOfRow(row)}${row.content}`;
 const blocks = (row.attachments?? []).map((attachment) =>
-attachmentBlock(attachment, options.vision?? "unknown"),
+attachmentBlock(attachment, options.vision?? "unknown", options.mediaRoute?? "api", options.visionModel ?? ""),
 );
 return blocks.length > 0? `${base}\n${blocks.join("\n")}`: base;
 };
@@ -3738,7 +3805,7 @@ const currentQuote = currentQuotes[0] ?? null;
 let currentText = "";
 if (options.currentContent || currentAttachments.length > 0 || currentQuote) {
 const blocks = currentAttachments.map((attachment) =>
-attachmentBlock(attachment, options.vision?? "unknown"),
+attachmentBlock(attachment, options.vision?? "unknown", options.mediaRoute?? "api", options.visionModel ?? ""),
 );
 const quoteBlock = quoteBlocksText(currentQuotes);
 currentText = `${quoteBlock}${options.currentSenderName}：${options.currentContent}${
@@ -3758,14 +3825,29 @@ const allAttachments = [
 ];
 const assembledText = parts.join("\n\n");
 // 图片按约 1000 token/张、未提取文件按约 200 token/个粗估，
-// 文本附件正文已在组装文本里计入。
+// 文本附件正文已在组装文本里计入。音视频降级材料：抽帧按
+// 图片计（首帧+关键帧，上限 8 张/视频）、音频按约 25 token/秒
+// 估（input_audio/波形），预览预算据此明示。
 const estimatedTokens =
 estimateTokens(assembledText) +
-allAttachments.reduce(
-(sum, attachment) =>
-sum + (attachment.kind === "image"? 1000: attachment.kind === "file"? 200: 0),
-0,
-);
+allAttachments.reduce((sum, attachment) => {
+  if (attachment.kind === "image") return sum + 1000;
+  const media = mediaKindLabel(attachment.mimeType, attachment.filename);
+  if (media) {
+    const profile = parseMediaProfile(attachment.mediaProfile);
+    const audioNative =
+      chooseAudioNativeSource([attachment], options.visionModel ?? "") !== null;
+    return sum + mediaTokenEstimate({
+      label: media,
+      frameCount: attachment.keyframes.length + (attachment.posterBlobKey ? 1 : 0),
+      durationSeconds: profile.durationSeconds ?? 0,
+      audioNativeSeconds: audioNative
+        ? (profile.audioClipSeconds ?? profile.durationSeconds ?? 0)
+        : 0,
+    });
+  }
+  return sum + (attachment.kind === "file" ? 200 : 0);
+}, 0);
 const calibrationFactor = options.calibrationFactor?? 1;
 return {
 memberId: options.targetMemberId,
@@ -4737,7 +4819,7 @@ return `「附件文本：${attachment.filename}（正文较长，附前 1500 �
 if (attachment.kind === "image") {
 return `「图片附件：${attachment.filename}（Hub 附件可能只显示占位框、你未必能直接看到这张图，工作区里也没有原图文件；原图已随本条派发附到你所在的 Hub 频道，派发末尾「图片文件交付」给了 file_id 与 hubctl fetch 命令，需要看清或以图为参考时先取原图文件落 workspace/your_files/ 校验 sha256 再开工。没取到文件之前不要假装看过、不要按描述复刻冒充原图）」`;
 }
-return attachmentBlock(attachment, "yes");
+return attachmentBlock(attachment, "yes", "hub");
 }
 
 function assembleHubContext(
@@ -4827,6 +4909,7 @@ currentAttachments: options.currentAttachments,
 currentQuote: options.currentQuote,
 currentQuotes: options.currentQuotes,
 vision: "yes",
+mediaRoute: "hub",
 globalContext: options.globalContext,
 windowTokens: contextWindowOf(options.targetMember),
 calibrationFactor: options.targetMember.usageCalibration,
@@ -6251,6 +6334,9 @@ async function notifyManager(
     );
   }
   if (externalCalled.some((member) => !isImageSeat(member))) {
+    instructions.push(
+      "音视频附件纪律（外部模型）：API 接口收不到音视频本体（Astra 的原生视频理解只走 Responses+video_read 托管文件，中转 Files API 未启用走不通），组装文本里的【视频/音频附件】块已明示降级形式。中转调用时：视频附件在 attachments 里带 keyframes（抽帧 id+时间戳）与 posterBlobKey，先用 getAttachmentImage（keyframeId=0 取首帧、>0 取对应关键帧）取抽帧字节，只给 visionSupport=yes 的型号按时间戳顺序以图片内容块发送并标注每帧时间，明示是抽帧不是原片；vision=no/unknown 不发帧。Astra 系型号另取音轨片段真听：attachments 里 audioClipBlobKey 非空时用 getAttachmentAudioClip 取 WAV 字节，以 input_audio 内容块（format=wav）随请求发送并标注是前 60 秒片段；音频 wav/mp3 原件同理。其他型号只带 mediaProfile（时长/波形）文字材料，无转写就明说听不到歌词旋律。绝不要只发文件名让成员评价音视频，也不要假装成员看过/听过原片。",
+    );
     instructions.push(
       "身份与配置纪律（文本模型）：API 座位组装开头是他的 AGENTS 式配置五件套（IDENTITY→SOUL→USER 全局→AGENTS 全局→AGENTS 成员→MEMORY，带版本号，agentsConfigSummary 标明用了哪几版）；Muse 成员是身份文档。后面跟「本次派发」一行（会话/单聊或群聊/本次模型/当前名单）——原生多轮时在 systemContext 首段、整段回退时在 assembledText 开头。原样带上、不要删改或替他复述，也不要把配置写进他的回复正文；中转调用不要再把 soulText 作为 system 重复叠加（SOUL.md 已在组装里）。identityDocMode=omitted 的 Muse 组装是增量派发、文档已在该会话首次发送过，不要自行补写。",
     );
@@ -11293,6 +11379,92 @@ async function fetchAttachmentImage(
   }
 }
 
+// 音视频降级材料：读任意 blob 段（关键帧/海报 JPEG、容器头尾）。
+async function fetchBlobSegment(
+  ctx: Ctx,
+  blobKey: string,
+  options: {
+    expectedSize?: number;
+    expectedMtimeMs?: number;
+    offset?: number;
+    length?: number;
+    maxBytes: number;
+  },
+): Promise<Uint8Array | null> {
+  if (!blobKey) return null;
+  try {
+    const result = await ctx.executePrivileged(privileged.blobRead, {
+      spaceDir: ctx.spaceDir,
+      blobKey,
+      expectedSize: options.expectedSize ?? 0,
+      expectedMtimeMs: options.expectedMtimeMs ?? 0,
+      maxBytes: options.maxBytes,
+      offset: options.offset ?? 0,
+      length: options.length ?? 0,
+    });
+    if (result.ok && result.dataBase64) return base64ToBytes(result.dataBase64);
+  } catch {
+    // 读不到就如实降级，不挡派发。
+  }
+  return null;
+}
+
+// 派发前补齐媒体档案：已有时长就直接用；没有则读容器头/尾
+// 解析（mp4/mov 的 moov、wav/mp3 头），合并回存，下次组装与
+// 预览直接带上。解析不到返回已有档案，文案如实说未知。
+async function ensureMediaProfile(
+  ctx: Ctx,
+  attachment: AttachmentInfo,
+): Promise<MediaProfile> {
+  const existing = parseMediaProfile(attachment.mediaProfile);
+  if (existing.durationSeconds) return existing;
+  const media = mediaKindLabel(attachment.mimeType, attachment.filename);
+  if (!media || attachment.sizeBytes <= 0) return existing;
+  const mtime = attachment.createdAt
+    ? Date.parse(attachment.createdAt) || 0
+    : 0;
+  const headLength = Math.min(attachment.sizeBytes, 1024 * 1024);
+  const head = await fetchBlobSegment(ctx, attachment.blobKey, {
+    expectedSize: attachment.sizeBytes,
+    expectedMtimeMs: mtime,
+    offset: 0,
+    length: headLength,
+    maxBytes: headLength + 1024,
+  });
+  let parsed: MediaProfile | null = null;
+  if (head) {
+    parsed =
+      media === "视频"
+        ? parseMp4Metadata(head)
+        : (parseMp4Metadata(head) ??
+          parseAudioMetadata(head, attachment.sizeBytes));
+  }
+  if (!parsed && attachment.sizeBytes > headLength) {
+    // moov 在尾部（D1 成片实证）：读尾部 2MB 再试。
+    const tailLength = Math.min(attachment.sizeBytes, 2 * 1024 * 1024);
+    const tail = await fetchBlobSegment(ctx, attachment.blobKey, {
+      expectedSize: attachment.sizeBytes,
+      expectedMtimeMs: mtime,
+      offset: attachment.sizeBytes - tailLength,
+      length: tailLength,
+      maxBytes: tailLength + 1024,
+    });
+    if (tail) parsed = parseMp4Metadata(tail);
+  }
+  if (!parsed) return existing;
+  const merged = mergeMediaProfile(existing, parsed);
+  try {
+    await ctx
+      .db<typeof schema>()
+      .update(schema.attachments)
+      .set({ mediaProfile: JSON.stringify(merged) })
+      .where(eq(schema.attachments.id, attachment.id));
+  } catch {
+    // 回存失败不挡本次派发。
+  }
+  return merged;
+}
+
 function contentTextOf(value: unknown): string {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) {
@@ -11951,34 +12123,151 @@ async function directChatCall(
   const imageAttachments = assembly.attachments.filter(
     (attachment) => attachment.kind === "image",
   );
+  // 音视频降级材料（2026-12-21 Wang 实证 OpenAI 座位只收到
+  // 附件信息）：Chat 接口没有音视频本体通道，视频以抽帧图片
+  // 块（首帧+关键帧，带时间戳标签）+元数据/波形文字发送；
+  // Astra 系型号音频另以 input_audio 原生块发送（中转透传未
+  // 经付费验证，被拒时降级梯子去掉媒体块并如实标注）。
+  // Responses+video_read 托管路径因中转 Files API 未启用走
+  // 不通（零付费探针实证），这里是等价的客户端模式执行。
+  const mediaAttachments = assembly.attachments.filter((attachment) =>
+    mediaKindLabel(attachment.mimeType, attachment.filename),
+  );
   const imageParts: { type: string; image_url: { url: string } }[] = [];
+  const imageLabels: string[] = [];
+  const audioParts: {
+    type: string;
+    input_audio: { data: string; format: string };
+  }[] = [];
+  const mediaNotes: string[] = [];
+  let mediaBytes = 0;
+  const pushImagePart = (dataBase64: string, mimeType: string, label: string) => {
+    if (imageParts.length >= 10) return false;
+    if (mediaBytes + dataBase64.length > 12 * 1024 * 1024) return false;
+    mediaBytes += dataBase64.length;
+    imageParts.push({
+      type: "image_url",
+      image_url: { url: `data:${mimeType};base64,${dataBase64}` },
+    });
+    imageLabels.push(label);
+    return true;
+  };
   if (vision === "yes") {
-    let imageBytes = 0;
+    let regularImages = 0;
     for (const attachment of [...imageAttachments].reverse()) {
-      if (imageParts.length >= 4) break;
+      if (regularImages >= 4) break;
       const image = await fetchAttachmentImage(ctx, attachment);
-      if (image) {
-        // 总字节预算：base64 合计超 10MB 的图不送达并如实标注，
-        // 不让请求体撑爆特权通道上限整轮失败。
-        if (imageBytes + image.dataBase64.length > 10 * 1024 * 1024) {
-          continue;
-        }
-        imageBytes += image.dataBase64.length;
-        imageParts.unshift({
-          type: "image_url",
-          image_url: {
-            url: `data:${image.mimeType};base64,${image.dataBase64}`,
-          },
+      if (image && pushImagePart(image.dataBase64, image.mimeType, `图片附件 ${attachment.filename}`)) {
+        regularImages += 1;
+      }
+    }
+    // 抽帧：最近的视频优先，每视频首帧+关键帧共至多 8 张。
+    for (const attachment of [...mediaAttachments].reverse()) {
+      if (mediaKindLabel(attachment.mimeType, attachment.filename) !== "视频") continue;
+      const frames: { blobKey: string; label: string }[] = [
+        ...(attachment.posterBlobKey
+          ? [{ blobKey: attachment.posterBlobKey, label: `视频 ${attachment.filename} 首帧约0秒` }]
+          : []),
+        ...attachment.keyframes.map((frame) => ({
+          blobKey: frame.blobKey,
+          label: `视频 ${attachment.filename} 在${Math.round(frame.timeSeconds)}秒的抽帧`,
+        })),
+      ].slice(0, 8);
+      let sent = 0;
+      for (const frame of frames) {
+        const bytes = await fetchBlobSegment(ctx, frame.blobKey, {
+          maxBytes: 2 * 1024 * 1024,
         });
+        if (bytes && pushImagePart(bytesToBase64(bytes), "image/jpeg", frame.label)) {
+          sent += 1;
+        }
+      }
+      if (frames.length > 0) {
+        mediaNotes.push(
+          `视频 ${attachment.filename} 以抽帧形式发送 ${sent}/${frames.length} 张（非原片）`,
+        );
       }
     }
   }
+  // Astra 原生音频块（input_audio）：最近一个音视频——视频用
+  // 客户端抽出的音轨片段 WAV（真听配乐），音频优先 wav/mp3
+  // 原件、否则片段。官方 video_read 托管路径因中转 Files API
+  // 未启用走不通（2026-12-21 零付费探针实证），这是客户端
+  // 模式的等价执行：抽帧看画面 + input_audio 听音轨。
+  const audioChoice = chooseAudioNativeSource(mediaAttachments, member.modelName);
+  if (audioChoice) {
+    const attachment = mediaAttachments[audioChoice.index];
+    if (attachment) {
+      const blobKey =
+        audioChoice.source === "audio-original"
+          ? attachment.blobKey
+          : attachment.audioClipBlobKey;
+      const maxBytes =
+        audioChoice.source === "audio-original"
+          ? 8 * 1024 * 1024 + 1024
+          : 3 * 1024 * 1024;
+      const bytes = await fetchBlobSegment(ctx, blobKey, {
+        expectedSize:
+          audioChoice.source === "audio-original" ? attachment.sizeBytes : 0,
+        expectedMtimeMs:
+          audioChoice.source === "audio-original" && attachment.createdAt
+            ? Date.parse(attachment.createdAt) || 0
+            : 0,
+        maxBytes,
+      });
+      if (bytes && mediaBytes + bytes.length * 1.4 <= 14 * 1024 * 1024) {
+        audioParts.push({
+          type: "input_audio",
+          input_audio: {
+            data: bytesToBase64(bytes),
+            format: audioChoice.format,
+          },
+        });
+        const clipSeconds = Math.round(
+          parseMediaProfile(attachment.mediaProfile).audioClipSeconds ?? 0,
+        );
+        mediaNotes.push(
+          audioChoice.source === "video-clip"
+            ? `视频 ${attachment.filename} 的音轨片段（前${clipSeconds > 0 ? clipSeconds : 60}秒）以 input_audio 原生音频块发送，你能真听这段音乐/人声`
+            : audioChoice.source === "audio-clip"
+              ? `音频 ${attachment.filename} 的片段（前${clipSeconds > 0 ? clipSeconds : 60}秒）以 input_audio 原生音频块发送，你能真听这段音频`
+              : `音频 ${attachment.filename} 以 input_audio 原生音频块发送，你能真听这段音频`,
+        );
+      } else {
+        mediaNotes.push(
+          `${attachment.filename} 的原生音频没能读出/超限，这次没有音频块，你听不到声音，请明确说明`,
+        );
+      }
+    }
+  }
+  // 媒体档案补齐（时长/画幅/波形）：组装文本可能还没带上，
+  // 送达说明里补一行实际材料清单，模型与预览口径一致。
+  for (const attachment of mediaAttachments.slice(-3)) {
+    const profile = await ensureMediaProfile(ctx, attachment);
+    const profileText = formatMediaProfile(profile);
+    if (profileText) {
+      mediaNotes.push(`${attachment.filename}：${profileText}`);
+    }
+  }
   const undeliveredImages =
-    vision === "yes" ? imageAttachments.length - imageParts.length : 0;
+    vision === "yes"
+      ? imageAttachments.length -
+        imageLabels.filter((label) => label.startsWith("图片附件")).length
+      : 0;
   const deliveryNote =
-    undeliveredImages > 0
-      ? `【图片送达说明】本次上下文里有 ${imageAttachments.length} 张图片附件，其中 ${imageParts.length} 张已随请求以图片内容块发送，另 ${undeliveredImages} 张没能送达（取图失败或超过单次上限）；没送达的图你看不到，请不要假装看过，评价时只依据已收到的图片。\n\n`
-      : "";
+    [
+      undeliveredImages > 0
+        ? `【图片送达说明】本次上下文里有 ${imageAttachments.length} 张图片附件，其中 ${imageAttachments.length - undeliveredImages} 张已随请求以图片内容块发送，另 ${undeliveredImages} 张没能送达（取图失败或超过单次上限）；没送达的图你看不到，请不要假装看过，评价时只依据已收到的图片。`
+        : "",
+      imageLabels.length > 0
+        ? `【图片块顺序】随请求的图片内容块依次是：${imageLabels.map((label, index) => `第${index + 1}张=${label}`).join("；")}。`
+        : "",
+      mediaNotes.length > 0
+        ? `【音视频材料说明】${mediaNotes.join("；")}。画面是抽帧不是原片；音频以材料说明为准（带 input_audio 块的部分可真听，没带音频块时只有波形文字、无转写、听不到旋律歌词），评价时请按实际收到的材料说明依据与不确定处，不要假装看过/听过原片。`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n") + (imageLabels.length > 0 || mediaNotes.length > 0 || undeliveredImages > 0 ? "\n\n" : "");
   // 原生多轮：system = 灵魂 + 全局背景/置顶/摘要/回读/索引，
   // 历史按 role 发（自己之前的回复是 assistant，用户与别的成员
   // 发言是带署名的 user），当前问题独立最后一条 user（图片多模
@@ -12014,8 +12303,8 @@ async function directChatCall(
       {
         role: "user",
         content:
-          withImages && imageParts.length > 0
-            ? [{ type: "text", text: currentText }, ...imageParts]
+          withImages && imageParts.length + audioParts.length > 0
+            ? [{ type: "text", text: currentText }, ...imageParts, ...audioParts]
             : currentText,
       },
     ];
@@ -12039,21 +12328,32 @@ async function directChatCall(
             {
               role: "user",
               content:
-                withImages && imageParts.length > 0
+                withImages && imageParts.length + audioParts.length > 0
                   ? [
                       {
                         type: "text",
                         text: textOverride ?? deliveryNote + assembly.assembledText,
                       },
                       ...imageParts,
+                      ...audioParts,
                     ]
                   : (textOverride ?? deliveryNote + assembly.assembledText),
             },
           ],
   });
+  // 媒体块被接口拒绝而剥掉时，回复开头显式标注（不静默
+  // 降级成只剩附件信息让用户猜为什么成员说看不到）。
+  let mediaRejected = false;
+  const withMediaRejectedNote = (result: ChatResult): ChatResult =>
+    mediaRejected && imageParts.length + audioParts.length > 0
+      ? {
+          ...result,
+          content: `（媒体材料被接口拒绝：${imageParts.length} 张图片/抽帧${audioParts.length > 0 ? "与音频块" : ""}没能送达，以下回复没有看/听原片材料。）\n\n${result.content}`,
+        }
+      : result;
   const imagesRejectedText =
-    imageParts.length > 0
-      ? `【图片送达说明】图片内容块被接口拒绝，${imageParts.length} 张图片本体没有送达，你看不到这些图；请明确说明看不到，不要假装看过，也不要根据文件名猜测画面。\n\n${assembly.assembledText}`
+    imageParts.length + audioParts.length > 0
+      ? `【媒体送达说明】图片/音频内容块被接口拒绝，${imageParts.length} 张图片（含视频抽帧）${audioParts.length > 0 ? "与音频块" : ""}没有送达，你看不到/听不到这些材料；请明确说明，不要假装看过，也不要根据文件名猜测画面。\n\n${assembly.assembledText}`
       : undefined;
   const url = chatCompletionsUrl(member);
   const endpointHost = (() => {
@@ -12194,7 +12494,7 @@ async function directChatCall(
         }
         if (
           !imagesStripped &&
-          imageParts.length > 0 &&
+          imageParts.length + audioParts.length > 0 &&
           !messages.some((entry) => entry.role === "tool")
         ) {
           imagesStripped = true;
@@ -12203,7 +12503,7 @@ async function directChatCall(
               const textPart = (entry.content as Record<string, unknown>[]).find(
                 (part) => part.type === "text",
               );
-              entry.content = `${typeof textPart?.text === "string" ? textPart.text : ""}\n\n【图片送达说明】图片内容块被接口拒绝，图片本体没有送达，你看不到这些图，请明确说明不要假装看过。`;
+              entry.content = `${typeof textPart?.text === "string" ? textPart.text : ""}\n\n【媒体送达说明】图片/音频内容块被接口拒绝，图片（含视频抽帧）与音频没有送达，你看不到/听不到这些材料，请明确说明不要假装看过。`;
             }
           }
           return await callModel(messages, withTools);
@@ -12245,7 +12545,8 @@ async function directChatCall(
         "模型调用工具后没有返回正文，可能是思考占满了输出或通道异常",
       );
     }
-    return {
+    mediaRejected = imagesStripped;
+    return withMediaRejectedNote({
       content: loop.degradedNote
         ? `（${loop.degradedNote}）\n\n${loop.content.trim()}`
         : loop.content.trim(),
@@ -12253,7 +12554,7 @@ async function directChatCall(
       usage: loop.usage,
       toolTrace: loop.trace,
       degradedNote: loop.degradedNote,
-    };
+    });
   }
 
   let streamedContent = false;
@@ -12363,6 +12664,7 @@ async function directChatCall(
           if (legacyStatus !== 400 && legacyStatus !== 422) throw legacyError;
           const legacyMessage =
             legacyError instanceof Error ? legacyError.message : "";
+          if (!isContextLengthError(legacyMessage)) mediaRejected = true;
           result = await streamOnce(
             isContextLengthError(legacyMessage)
               ? buildPayload(false, true, true, trimmedAssemblyText(), false)
@@ -12374,7 +12676,7 @@ async function directChatCall(
     if (!result.content) {
       throw new DirectError("模型没有返回正文，可能是思考占满了输出或通道异常");
     }
-    return result;
+    return withMediaRejectedNote(result);
   } catch (error) {
     if (error instanceof DirectError) throw error;
     if (streamedContent) {
@@ -12433,6 +12735,7 @@ async function directChatCall(
       });
     }
     if (result.status === 400 || result.status === 422) {
+      if (!isContextLengthError(result.bodyText)) mediaRejected = true;
       result = await apiHttpCall(ctx, {
         url,
         method: "POST",
@@ -12463,7 +12766,7 @@ async function directChatCall(
     if (!parsed.content) {
       throw new DirectError("模型没有返回正文，可能是思考占满了输出或通道异常");
     }
-    return parsed;
+    return withMediaRejectedNote(parsed);
   }
 }
 
@@ -12697,6 +13000,10 @@ async function paidImageCall(
         origin: "generated",
         hasExtractedText: false,
         createdAt: meta.storedAt ?? "",
+        mediaProfile: "",
+        posterBlobKey: "",
+        audioClipBlobKey: "",
+        keyframes: [],
         posterUrl: "",
       });
       if (image) {
@@ -23194,9 +23501,12 @@ export const Actions = {
 
   getAttachmentImage: defineAction({
     description:
-      "供总管 agent 取一张图片附件的字节（base64）：中转调用支持视觉的外部模型、给生图座位传参考图、或经 Hub 转交图片给执行号时，先用 listPendingMessages 的 imageAttachments 拿到 attachmentId，再用这个 action 取图存到本地后按多模态方式发送。图片本体不在队列文本里，attachments 里的 url 是空间相对路径、外部取不到，不要只发文件名就让成员评价图片。",
+      "供总管 agent 取一张图片附件的字节（base64）：中转调用支持视觉的外部模型、给生图座位传参考图、或经 Hub 转交图片给执行号时，先用 listPendingMessages 的 imageAttachments 拿到 attachmentId，再用这个 action 取图存到本地后按多模态方式发送。图片本体不在队列文本里，attachments 里的 url 是空间相对路径、外部取不到，不要只发文件名就让成员评价图片。视频附件传 keyframeId 取抽帧（0=首帧海报，>0=attachments.keyframes 里的帧 id，filename 返回带时间戳标签），API 座位收不到视频本体，中转时把抽帧按时间戳顺序以图片块发送并明示非原片。",
     request: z.object({
       attachmentId: z.number().int().positive(),
+      // 视频抽帧：keyframeId>0 取该关键帧，=0 取首帧海报；
+      // 不传且附件是视频时默认取首帧海报。
+      keyframeId: z.number().int().min(0).optional(),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -23214,6 +23524,51 @@ export const Actions = {
         .from(schema.attachments)
         .where(eq(schema.attachments.id, args.attachmentId))
         .limit(1);
+      if (
+        row &&
+        mediaKindLabel(row.mimeType, row.filename) === "视频" &&
+        (args.keyframeId !== undefined || row.kind !== "image")
+      ) {
+        let blobKey = row.posterBlobKey ?? "";
+        let label = `${row.filename} 首帧约0秒`;
+        if (args.keyframeId && args.keyframeId > 0) {
+          const [frame] = await db
+            .select()
+            .from(schema.attachmentKeyframes)
+            .where(
+              and(
+                eq(schema.attachmentKeyframes.id, args.keyframeId),
+                eq(schema.attachmentKeyframes.attachmentId, row.id),
+              ),
+            )
+            .limit(1);
+          blobKey = frame?.blobKey ?? "";
+          label = frame
+            ? `${row.filename} 在${Math.round(frame.timeSeconds)}秒的抽帧`
+            : label;
+        }
+        const bytes = blobKey
+          ? await fetchBlobSegment(ctx, blobKey, { maxBytes: 2 * 1024 * 1024 })
+          : null;
+        if (!bytes) {
+          return {
+            ok: false,
+            filename: row.filename,
+            mimeType: "image/jpeg",
+            sizeBytes: 0,
+            dataBase64: "",
+            error: "这个视频还没有抽帧材料（在空间里播放一次会自动截取关键帧）",
+          };
+        }
+        return {
+          ok: true,
+          filename: label,
+          mimeType: "image/jpeg",
+          sizeBytes: bytes.length,
+          dataBase64: bytesToBase64(bytes),
+          error: null,
+        };
+      }
       if (!row || row.kind !== "image") {
         return {
           ok: false,
@@ -24414,6 +24769,224 @@ export const Actions = {
         };
       }
       return { posterUrl: await ctx.blobs.getUrl(posterBlobKey) };
+    },
+  }),
+
+  saveAttachmentKeyframe: defineAction({
+    description:
+      "保存视频附件的关键帧抽帧（客户端播放解码时按时间戳截取的 JPEG）：作为派发给外部 API 座位的降级材料随请求以图片块发送（API 收不到视频本体）。2 秒一桶去重、每视频至多 12 帧，已有同桶帧幂等跳过。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+      timeSeconds: z.number().min(0).max(86400),
+      dataBase64: z.string().min(1).max(2_800_000),
+    }),
+    response: z.object({ saved: z.boolean(), frameCount: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, args.attachmentId))
+        .limit(1);
+      if (!row) throw new Error("找不到这个附件");
+      if (mediaKindLabel(row.mimeType, row.filename) !== "视频") {
+        throw new Error("只有视频附件需要关键帧");
+      }
+      const existing = await db
+        .select({ id: schema.attachmentKeyframes.id, timeBucket: schema.attachmentKeyframes.timeBucket })
+        .from(schema.attachmentKeyframes)
+        .where(eq(schema.attachmentKeyframes.attachmentId, row.id));
+      const bucket = keyframeBucket(args.timeSeconds);
+      if (existing.some((frame) => frame.timeBucket === bucket)) {
+        return { saved: false, frameCount: existing.length };
+      }
+      if (existing.length >= 12) {
+        return { saved: false, frameCount: existing.length };
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = base64ToBytes(args.dataBase64);
+      } catch {
+        throw new Error("关键帧没能读进来");
+      }
+      if (
+        bytes.length < 1024 ||
+        bytes.length > 2 * 1024 * 1024 ||
+        bytes[0] !== 0xff ||
+        bytes[1] !== 0xd8 ||
+        bytes[bytes.length - 2] !== 0xff ||
+        bytes[bytes.length - 1] !== 0xd9
+      ) {
+        throw new Error("关键帧格式不对，已拒绝保存");
+      }
+      const blobKey = `attachments/${row.sessionId ?? 0}/keyframe-${row.id}-${bucket}-${Math.random().toString(36).slice(2, 10)}.jpg`;
+      await ctx.blobs.put(blobKey, bytes, { contentType: "image/jpeg" });
+      const inserted = await db
+        .insert(schema.attachmentKeyframes)
+        .values({
+          attachmentId: row.id,
+          timeSeconds: args.timeSeconds,
+          timeBucket: bucket,
+          blobKey,
+        })
+        .onConflictDoNothing()
+        .returning({ id: schema.attachmentKeyframes.id });
+      if (inserted.length === 0) {
+        await ctx.blobs.delete(blobKey).catch(() => undefined);
+        return { saved: false, frameCount: existing.length };
+      }
+      return { saved: true, frameCount: existing.length + 1 };
+    },
+  }),
+
+  saveAttachmentMediaProfile: defineAction({
+    description:
+      "回存音视频附件的媒体档案（客户端解码得到的时长/画幅/每秒波形响度）：派发给外部 API 座位时作为降级材料文字发送（API 收不到音视频本体、无转写）。与已有档案合并，波形至多 600 秒。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+      durationSeconds: z.number().positive().max(86400).optional(),
+      width: z.number().int().positive().max(16384).optional(),
+      height: z.number().int().positive().max(16384).optional(),
+      hasAudio: z.boolean().optional(),
+      waveform: z.array(z.number().min(0).max(100)).max(600).optional(),
+    }),
+    response: z.object({ saved: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, args.attachmentId))
+        .limit(1);
+      if (!row) throw new Error("找不到这个附件");
+      if (!mediaKindLabel(row.mimeType, row.filename)) {
+        throw new Error("只有音视频附件需要媒体档案");
+      }
+      const merged = mergeMediaProfile(parseMediaProfile(row.mediaProfile), {
+        durationSeconds: args.durationSeconds,
+        width: args.width,
+        height: args.height,
+        hasAudio: args.hasAudio,
+        waveform:
+          args.waveform && args.waveform.length > 0
+            ? args.waveform.map((v) => Math.round(v))
+            : undefined,
+        source: "client-decode",
+      });
+      await db
+        .update(schema.attachments)
+        .set({ mediaProfile: JSON.stringify(merged) })
+        .where(eq(schema.attachments.id, row.id));
+      return { saved: true };
+    },
+  }),
+
+  saveAttachmentAudioClip: defineAction({
+    description:
+      "保存音视频附件的音轨片段（客户端解码抽出的 16kHz 单声道 WAV，前 60 秒）：Astra 派发时以 input_audio 原生块发送真听配乐/人声（中转 Files API 未启用，官方 video_read 托管路径走不通）。已有片段幂等跳过，不覆盖。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+      seconds: z.number().positive().max(61),
+      dataBase64: z.string().min(1).max(3_600_000),
+    }),
+    response: z.object({ saved: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, args.attachmentId))
+        .limit(1);
+      if (!row) throw new Error("找不到这个附件");
+      if (!mediaKindLabel(row.mimeType, row.filename)) {
+        throw new Error("只有音视频附件需要音轨片段");
+      }
+      if (row.audioClipBlobKey) return { saved: false };
+      let bytes: Uint8Array;
+      try {
+        bytes = base64ToBytes(args.dataBase64);
+      } catch {
+        throw new Error("音轨片段没能读进来");
+      }
+      const riff = String.fromCharCode(...bytes.subarray(0, 4));
+      const wave = String.fromCharCode(...bytes.subarray(8, 12));
+      if (
+        bytes.length < 4096 ||
+        bytes.length > 2_600_000 ||
+        riff !== "RIFF" ||
+        wave !== "WAVE"
+      ) {
+        throw new Error("音轨片段格式不对，已拒绝保存");
+      }
+      const blobKey = `attachments/${row.sessionId ?? 0}/audioclip-${row.id}-${Math.random().toString(36).slice(2, 10)}.wav`;
+      await ctx.blobs.put(blobKey, bytes, { contentType: "audio/wav" });
+      const merged = mergeMediaProfile(parseMediaProfile(row.mediaProfile), {
+        audioClipSeconds: args.seconds,
+        hasAudio: true,
+      });
+      const claimed = await db
+        .update(schema.attachments)
+        .set({ audioClipBlobKey: blobKey, mediaProfile: JSON.stringify(merged) })
+        .where(
+          and(
+            eq(schema.attachments.id, row.id),
+            isNull(schema.attachments.audioClipBlobKey),
+          ),
+        )
+        .returning({ id: schema.attachments.id });
+      if (claimed.length === 0) {
+        await ctx.blobs.delete(blobKey).catch(() => undefined);
+        return { saved: false };
+      }
+      return { saved: true };
+    },
+  }),
+
+  getAttachmentAudioClip: defineAction({
+    description:
+      "供总管 agent 取音视频附件的音轨片段字节（base64 WAV，16kHz 单声道前 60 秒）：总管中转调用 Astra 时以 input_audio 内容块发送真听配乐；直连派发空间后端已自动带上，不要重复。没有片段时返回空并说明需先在空间播放一次抽取。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+    }),
+    response: z.object({
+      dataBase64: z.string(),
+      seconds: z.number(),
+      filename: z.string(),
+      error: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, args.attachmentId))
+        .limit(1);
+      if (!row) throw new Error("找不到这个附件");
+      if (!row.audioClipBlobKey) {
+        return {
+          dataBase64: "",
+          seconds: 0,
+          filename: row.filename,
+          error: "这个音视频还没有音轨片段（在空间里播放一次会自动抽取，之后中转可取）",
+        };
+      }
+      const bytes = await fetchBlobSegment(ctx, row.audioClipBlobKey, {
+        maxBytes: 3 * 1024 * 1024,
+      });
+      if (!bytes) {
+        return {
+          dataBase64: "",
+          seconds: 0,
+          filename: row.filename,
+          error: "音轨片段没能读出，请如实说明听不到，不要假装听过",
+        };
+      }
+      return {
+        dataBase64: bytesToBase64(bytes),
+        seconds: parseMediaProfile(row.mediaProfile).audioClipSeconds ?? 0,
+        filename: row.filename,
+        error: "",
+      };
     },
   }),
 

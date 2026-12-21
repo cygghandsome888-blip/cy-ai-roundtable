@@ -719,6 +719,10 @@ function buildSegment(
 // requiredBytes 把关。
 export type Fmp4SegmentPlan = {
   requiredBytes: number;
+  // 段在时间线上的起止秒（ManagedMediaSource 窗口喂流靠它算
+  // 已缓冲到哪、seek 后从哪段补喂；经典 MSE 不用）。
+  startSeconds: number;
+  endSeconds: number;
   build: (data: Uint8Array) => Uint8Array;
 };
 export type Fmp4Plan = {
@@ -848,6 +852,11 @@ export function planFmp4Stream(
       const sequence = seg + 1;
       segments.push({
         requiredBytes,
+        startSeconds: startTime,
+        endSeconds:
+          endTime === Number.POSITIVE_INFINITY
+            ? movieDuration / movieTimescale
+            : endTime,
         build: (bytes) => buildSegment(bytes, sequence, slices),
       });
     }

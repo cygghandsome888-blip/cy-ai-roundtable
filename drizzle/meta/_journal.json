@@ -309,6 +309,20 @@
       "when": 1797856069214,
       "tag": "0044_attachment_upload_chunks",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "6",
+      "when": 1797867269056,
+      "tag": "0045_media_degrade_keyframes_and_profile",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "6",
+      "when": 1797868400300,
+      "tag": "0046_attachment_audio_clip_for_astra_input_audio",
+      "breakpoints": true
     }
   ]
 }
