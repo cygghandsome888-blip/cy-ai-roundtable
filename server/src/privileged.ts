@@ -69,6 +69,10 @@ export const privileged = definePrivilegedContracts({
       // 重新做 https + DNS 私网校验。只在无 Key 时放行——带 Key
       // 的请求永远不跨域，防 Key 外泄的原纪律不变。
       allowCrossHostRedirect: z.boolean().default(false),
+      // OpenAI 生图 images/edits 的 multipart 表单：fields 为文本
+      // 字段，files 以 blob 引用传（handler 直读空间文件，不走
+      // base64 传输层上限）。与 bodyJson 二选一；域名钉住不变。
+      formJson: z.string().max(20000).nullable().default(null),
     }),
     response: z.object({
       status: z.number(),
@@ -76,7 +80,7 @@ export const privileged = definePrivilegedContracts({
       bodyText: z.string(),
       bodyBase64: z.string().nullable(),
     }),
-    capabilities: ["network.https"],
+    capabilities: ["network.https", "storage.blobs"],
     timeoutMs: 300_000,
   },
   secretCrypto: {
@@ -844,19 +848,93 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
         // 坏的 headersJson 直接忽略，不放大请求面。
       }
     }
+    // multipart（images/edits 参考图）：手动拼 body 并带
+    // Content-Length，与 hubUpload 同一纪律（chunked 大 body
+    // 在本运行时易被重置）。文件只从空间自己的 blob 读，上限
+    // 4 个、每个 6MB；字段名/文件名清洗防注入。
+    let formBody: Uint8Array | null = null;
+    let formContentType = "";
+    if (args.formJson) {
+      const parsed = JSON.parse(args.formJson) as {
+        fields?: Record<string, string>;
+        files?: {
+          field: string;
+          filename: string;
+          mimeType: string;
+          spaceDir: string;
+          blobKey: string;
+          expectedSize: number;
+          expectedMtimeMs: number;
+        }[];
+      };
+      const files = (parsed.files ?? []).slice(0, 4);
+      if (files.length === 0) throw new Error("multipart 请求没有文件，已拒绝发送");
+      const boundary = `----roundtable-${crypto.randomUUID()}`;
+      const chunks: Uint8Array[] = [];
+      const encoder = new TextEncoder();
+      for (const [name, value] of Object.entries(parsed.fields ?? {})) {
+        const safeName = name.replace(/[^a-zA-Z0-9_\[\]-]/g, "_");
+        chunks.push(
+          encoder.encode(
+            `--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(value)}\r\n`,
+          ),
+        );
+      }
+      for (const file of files) {
+        const read = await readSpaceBlobBytes({
+          spaceDir: file.spaceDir,
+          blobKey: file.blobKey,
+          expectedSize: file.expectedSize,
+          expectedMtimeMs: file.expectedMtimeMs,
+          maxBytes: 6 * 1024 * 1024,
+          offset: 0,
+          length: 0,
+        });
+        if (!read.ok || read.bytes.length === 0) {
+          throw new Error(read.error ?? "没能读到参考图字节，已拒绝发送");
+        }
+        const safeField = file.field.replace(/[^a-zA-Z0-9_\[\]-]/g, "_");
+        const safeFilename = (file.filename || "reference.png").replace(
+          /["\r\n]/g,
+          "_",
+        );
+        chunks.push(
+          encoder.encode(
+            `--${boundary}\r\nContent-Disposition: form-data; name="${safeField}"; filename="${safeFilename}"\r\nContent-Type: ${file.mimeType || "image/png"}\r\n\r\n`,
+          ),
+          read.bytes,
+          encoder.encode("\r\n"),
+        );
+      }
+      chunks.push(encoder.encode(`--${boundary}--\r\n`));
+      formBody = new Uint8Array(
+        chunks.reduce((sum, chunk) => sum + chunk.length, 0),
+      );
+      let offset = 0;
+      for (const chunk of chunks) {
+        formBody.set(chunk, offset);
+        offset += chunk.length;
+      }
+      formContentType = `multipart/form-data; boundary=${boundary}`;
+    }
     let response: Response | null = null;
     for (let hop = 0; hop <= 5; hop += 1) {
       response = await fetch(url, {
         method: args.method,
         headers: {
-          ...(args.bodyJson
-            ? { "content-type": "application/json" }
-            : {}),
+          ...(formBody
+            ? {
+                "content-type": formContentType,
+                "content-length": String(formBody.length),
+              }
+            : args.bodyJson
+              ? { "content-type": "application/json" }
+              : {}),
           accept: "application/json, text/html;q=0.9, text/plain;q=0.8, */*;q=0.5",
           ...extraHeaders,
           ...(args.apiKey ? { authorization: `Bearer ${args.apiKey}` } : {}),
         },
-        body: args.bodyJson ?? undefined,
+        body: formBody ?? args.bodyJson ?? undefined,
         redirect: "manual",
         signal: AbortSignal.timeout(args.timeoutMs),
       });

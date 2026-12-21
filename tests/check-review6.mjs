@@ -133,10 +133,10 @@ const sync = () => Actions.syncDirect.handler(ctx, {}).catch(() => undefined);
     "A Muse 成员拒绝走 AGENTS 配置",
   );
   const globalAgents = globalCfg.docs.find((d) => d.kind === "agents");
-  assert(globalAgents.version === 0 && globalAgents.content.includes("结论先行"), "A 全局 AGENTS 种子含草稿规矩");
-  assert(globalAgents.content.includes("全桌可见") || globalAgents.content.includes("不要说"), "A 全局 AGENTS 种子保留圆桌协作规矩");
+  assert(globalAgents.version === 0 && globalAgents.content.includes("先给答案或成品"), "A 全局 AGENTS 种子为精简版四条规矩");
+  assert(!globalAgents.content.includes("hubctl"), "A 精简全局规矩不含 API 座位无法执行的操作");
   const userDoc = globalCfg.docs.find((d) => d.kind === "user");
-  assert(userDoc.injectedTokens === 0, "A USER.md 种子只有注释模板，Wang 写之前不注入");
+  assert(userDoc.content.includes("称呼我 Wang") && userDoc.injectedTokens > 0, "A USER.md 种子为精简版并注入");
   const memoryDoc = memberCfg.docs.find((d) => d.kind === "memory");
   assert(memoryDoc.injectedTokens === 0 && memoryDoc.version === 0, "A MEMORY 初始为空不注入");
 

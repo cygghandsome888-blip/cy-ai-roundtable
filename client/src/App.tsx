@@ -558,7 +558,26 @@ function parseChainPreview(
 // 列表里截断展示；模型名同样不进副标题。
 function memberSubtitle(member: Member): string {
   const base = member.role || "成员";
-  return member.visionSupport === "no" ? `${base} · 不支持看图` : base;
+  const modelLabel = currentModelOption(member)?.label;
+  if (member.visionSupport === "no") {
+    return `${base} · 当前型号${modelLabel ? ` ${modelLabel}` : ""} 不支持看图`;
+  }
+  if (member.visionSupport === "unknown" && member.providerType !== "muse") {
+    return `${base} · 当前型号视觉未登记（不发图）`;
+  }
+  return base;
+}
+function visionOptionLabel(option: ModelOption): string {
+  return option.visionSupport === "yes"
+    ? "可看图"
+    : option.visionSupport === "no"
+      ? "不支持看图"
+      : "视觉未登记（保守不发图）";
+}
+function qualityOptionLabel(option: ModelOption): string {
+  return option.imageQuality
+    ? `默认 quality ${option.imageQuality}${option.imageQuality === "high" ? "（精细，成本更高）" : ""}`
+    : "";
 }
 
 // Avatars are one quiet family: muted, low-saturation tones told apart by
@@ -2698,7 +2717,7 @@ function ModelOptionList({
               type="button"
               role="radio"
               aria-checked={active}
-              aria-label={`用 ${option.label}（${option.modelName}）${option.note ? `，${option.note}` : ""}${active ? "，当前模型" : ""}`}
+              aria-label={`用 ${option.label}（${option.modelName}）${option.note ? `，${option.note}` : ""}，${visionOptionLabel(option)}${qualityOptionLabel(option) ? `，${qualityOptionLabel(option)}` : ""}${active ? "，当前模型" : ""}`}
               disabled={select.isPending}
               onClick={() => {
                 if (!active) select.mutate(option.modelName);
@@ -2722,6 +2741,10 @@ function ModelOptionList({
                 <span className="block text-[15px] font-semibold">{option.label}</span>
                 <span className="block truncate text-[13px] text-[var(--dim)]">
                   {option.modelName}
+                  {` · ${visionOptionLabel(option)}`}
+                  {qualityOptionLabel(option)
+                    ? ` · ${qualityOptionLabel(option)}`
+                    : ""}
                   {option.note ? ` · ${option.note}` : ""}
                 </span>
               </span>
@@ -2872,6 +2895,8 @@ function ModelManageSection({ member }: { member: Member }) {
         note: newNote.trim(),
         enabled: true,
         contextWindowTokens: null,
+        visionSupport: "unknown",
+        imageQuality: null,
       },
     ]);
   };
@@ -2896,7 +2921,7 @@ function ModelManageSection({ member }: { member: Member }) {
           return (
             <div
               key={option.modelName}
-              className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-3 ${
+              className={`flex flex-wrap items-center gap-2.5 rounded-2xl border px-3.5 py-3 ${
                 active
                   ? "border-[var(--text)] bg-[var(--surface)]"
                   : "border-[var(--border)] bg-[var(--surface)]"
@@ -2936,6 +2961,10 @@ function ModelManageSection({ member }: { member: Member }) {
                   </span>
                   <span className="block truncate text-[13px] text-[var(--dim)]">
                     {option.modelName}
+                    {` · ${visionOptionLabel(option)}`}
+                    {qualityOptionLabel(option)
+                      ? ` · ${qualityOptionLabel(option)}`
+                      : ""}
                     {option.note ? ` · ${option.note}` : ""}
                     {option.enabled ? "" : " · 已停用"}
                   </span>
@@ -2973,6 +3002,66 @@ function ModelManageSection({ member }: { member: Member }) {
               >
                 <TrashIcon size={15} />
               </button>
+              <div className="flex w-full flex-wrap items-center gap-2 pt-0.5">
+                <label className="flex items-center gap-1.5 text-[13px] text-[var(--dim)]">
+                  看图
+                  <select
+                    aria-label={`${option.label} 是否支持看图`}
+                    value={option.visionSupport}
+                    disabled={saveOptions.isPending}
+                    onChange={(event) =>
+                      applyOptions(
+                        options.map((item) =>
+                          item.modelName === option.modelName
+                            ? {
+                                ...item,
+                                visionSupport: event.target
+                                  .value as ModelOption["visionSupport"],
+                              }
+                            : item,
+                        ),
+                      )
+                    }
+                    className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[13px] text-[var(--text)]"
+                  >
+                    <option value="yes">支持</option>
+                    <option value="no">不支持</option>
+                    <option value="unknown">未登记（不发图）</option>
+                  </select>
+                </label>
+                {isImageMember(member) && (
+                  <label className="flex items-center gap-1.5 text-[13px] text-[var(--dim)]">
+                    默认质量
+                    <select
+                      aria-label={`${option.label} 默认生图质量`}
+                      value={option.imageQuality ?? ""}
+                      disabled={saveOptions.isPending}
+                      onChange={(event) =>
+                        applyOptions(
+                          options.map((item) =>
+                            item.modelName === option.modelName
+                              ? {
+                                  ...item,
+                                  imageQuality:
+                                    event.target.value === ""
+                                      ? null
+                                      : (event.target
+                                          .value as ModelOption["imageQuality"]),
+                                }
+                              : item,
+                          ),
+                        )
+                      }
+                      className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[13px] text-[var(--text)]"
+                    >
+                      <option value="">按型号默认</option>
+                      <option value="low">low（快速）</option>
+                      <option value="medium">medium（标准）</option>
+                      <option value="high">high（精细，成本更高）</option>
+                    </select>
+                  </label>
+                )}
+              </div>
             </div>
           );
         })}
@@ -5482,7 +5571,14 @@ function agentsInjectedEstimate(
   imageSeat: boolean,
 ): { tokens: number; truncated: boolean } {
   const stripped = stripConfigCommentsClient(draft);
-  if (!stripped) return { tokens: 0, truncated: false };
+  if (
+    !stripped ||
+    !stripped
+      .split("\n")
+      .some((line) => line.trim() && !/^#{1,6}\s/.test(line.trim()))
+  ) {
+    return { tokens: 0, truncated: false };
+  }
   if (imageSeat) {
     if (doc.scope !== "member" || doc.kind !== "agents") return { tokens: 0, truncated: false };
     if (doc.version === 0 && draft === doc.content) return { tokens: 0, truncated: false };
@@ -5503,6 +5599,7 @@ function agentsSourceLabel(source: string): string {
     : source === "rollback" ? "回滚生成"
     : source === "restore_seed" ? "恢复种子"
     : source === "detailed_seed" ? "专属详细版"
+    : source === "lite_seed" ? "精简版"
     : "保存";
 }
 // 行级 diff（LCS）：历史版本与当前草稿对照，新增/删除行着色。
@@ -9131,9 +9228,35 @@ function AssemblyView({ assembly }: { assembly: Assembly }) {
           className="ml-auto"
         />
       </div>
+      {assembly.visionModel && (
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+          视觉判定（按本次型号 {assembly.visionModel}）：
+          {assembly.visionSupport === "yes"
+            ? "支持看图，图片本体随请求发送"
+            : assembly.visionSupport === "no"
+              ? "不支持看图，图片本体不发送并已诚实标注"
+              : "未登记，保守不发送图片本体并已明示"}
+          {assembly.visionNote ? `。${assembly.visionNote}` : ""}
+        </p>
+      )}
+      {assembly.imageEndpoint && (
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+          生图参数：
+          {assembly.imageQuality
+            ? `quality ${assembly.imageQuality}${assembly.imageQuality === "high" ? "（精细档，成本高于 low）" : ""} · `
+            : ""}
+          {assembly.imageSize ? `尺寸 ${assembly.imageSize} · ` : ""}
+          参考图 {assembly.imageReferenceCount} 张 ·{" "}
+          {assembly.imageEndpoint === "edits"
+            ? "走 images/edits 传给接口（付费前检查可送达，缺图拦截不生成）"
+            : assembly.imageEndpoint === "native"
+              ? "随请求发送（付费前检查可送达，缺图拦截不生成）"
+              : "images/generations"}
+        </p>
+      )}
       {assembly.trimNote && (
         <p className="mt-2 text-xs leading-relaxed text-[var(--warn)]">
-          裁剪说明：{assembly.trimNote}
+          {assembly.imageEndpoint ? "发送说明" : "裁剪说明"}：{assembly.trimNote}
         </p>
       )}
       {(assembly.quotes.length > 0
@@ -9156,7 +9279,7 @@ function AssemblyView({ assembly }: { assembly: Assembly }) {
           {assembly.attachments
             .map(
               (attachment) =>
-                `${attachment.filename}（${formatBytes(attachment.sizeBytes)}${attachment.kind === "image" ? (assembly.route === "hub" ? "，原图随派发附到成员所在 Hub 频道，成员用 hubctl fetch 端到端取文件落工作区校验 sha256（不经第三方）" : "，图片多模态内容块随请求发送") : attachment.kind === "text" || attachment.hasExtractedText ? "，正文已提取" : "，正文未提取"}）`,
+                `${attachment.filename}（${formatBytes(attachment.sizeBytes)}${attachment.kind === "image" ? (assembly.route === "hub" ? "，原图随派发附到成员所在 Hub 频道，成员用 hubctl fetch 端到端取文件落工作区校验 sha256（不经第三方）" : assembly.imageEndpoint ? (assembly.imageEndpoint === "generations" ? "，生图参考图（已明确纯文字时不发送）" : "，生图参考图随请求发送") : assembly.visionSupport === "yes" ? "，图片多模态内容块随请求发送" : assembly.visionSupport === "no" ? "，当前型号不支持看图、图片本体不发送" : "，视觉未登记、保守不发送图片本体") : attachment.kind === "text" || attachment.hasExtractedText ? "，正文已提取" : "，正文未提取"}）`,
             )
             .join("、")}
         </p>

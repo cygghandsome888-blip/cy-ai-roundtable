@@ -1335,7 +1335,7 @@ export const agentsConfigVersions = sqliteTable("agents_config_versions", {
   kind: text("kind", { enum: ["identity", "soul", "user", "agents", "memory"] }).notNull(),
   version: integer("version").notNull(),
   content: text("content").notNull().default(""),
-  source: text("source", { enum: ["save", "rollback", "restore_seed", "append", "detailed_seed"] }).notNull().default("save"),
+  source: text("source", { enum: ["save", "rollback", "restore_seed", "append", "detailed_seed", "lite_seed"] }).notNull().default("save"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
   uniqueIndex("agents_config_versions_unique").on(table.scope, table.memberId, table.kind, table.version),

@@ -7,6 +7,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { Actions } from "../server/src/actions.ts";
 import { DETAILED_AGENTS_DOCS } from "../server/src/agentsDetailed.ts";
+import { LITE_AGENTS_DOCS, LITE_SOUL_PLACEHOLDER, LITE_MEMORY_PLACEHOLDER } from "../server/src/agentsLite.ts";
 
 let passed = 0;
 const assert = (cond, msg) => {
@@ -150,11 +151,22 @@ assert(imgAssembly.agentsConfigSummary.includes("v1"), `生图预览标注提示
 assert((imgAssembly.assembledText ?? "").includes("以参考图为唯一人物依据"), "Gemini 生图提示词规矩进 prompt");
 assert(!(imgAssembly.assembledText ?? "").includes("参考图与一致性担当"), "生图座位 IDENTITY 不进 prompt");
 
-// 文档文件与源码逐字一致（docs/agents-config/<成员>/）。
-for (const detailed of Object.values(DETAILED_AGENTS_DOCS)) {
-  for (const [file, field] of [["IDENTITY.md", "identity"], ["SOUL.md", "soul"], ["AGENTS.md", "agents"], ["MEMORY.md", "memory"]]) {
+// 文档文件与当前采用的精简版逐字一致（docs/agents-config/<成员>/）：
+// 文本席位 IDENTITY/AGENTS 精简稿、SOUL/MEMORY 占位；生图席位只
+// AGENTS 精简稿，其余三份保留详细版作人读说明。详细版机制本身
+// （写入/回滚）仍由上面断言覆盖。
+for (const [key, detailed] of Object.entries(DETAILED_AGENTS_DOCS)) {
+  const lite = LITE_AGENTS_DOCS[key];
+  const image = key.endsWith("-image");
+  const expected = {
+    "IDENTITY.md": image ? detailed.identity : lite.identity,
+    "SOUL.md": image ? detailed.soul : LITE_SOUL_PLACEHOLDER,
+    "AGENTS.md": lite.agents,
+    "MEMORY.md": image ? detailed.memory : LITE_MEMORY_PLACEHOLDER,
+  };
+  for (const [file, content] of Object.entries(expected)) {
     const onDisk = readFileSync(new URL(`../docs/agents-config/${detailed.dir}/${file}`, import.meta.url), "utf8");
-    assert(onDisk === `${detailed[field]}\n`, `docs/agents-config/${detailed.dir}/${file} 与空间写入内容一致`);
+    assert(onDisk === `${content}\n`, `docs/agents-config/${detailed.dir}/${file} 与精简版一致`);
   }
 }
 assert(spawnCount === 0, "全程零派发、零付费");
