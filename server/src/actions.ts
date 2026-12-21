@@ -610,7 +610,7 @@ const planStepSchema = z.object({
   contextScope: z.string().default(""), attachmentIds: z.array(z.number()).default([]),
   quotes: z.array(z.object({ messageId: z.number(), senderName: z.string(), excerpt: z.string() })).default([]),
   replyMessageIds: z.array(z.number()).default([]), failedMemberIds: z.array(z.number()).default([]),
-  attempt: z.number().default(0),
+  attempt: z.number().default(0), outputMode: z.string().default(""),
 });
 const planSchema = z.object({
   id: z.number(), sessionId: z.number(), title: z.string(), goal: z.string(),
@@ -624,7 +624,7 @@ const planSchema = z.object({
   contextScope: z.string().default(""), skillId: z.number().nullable().default(null),
   skillAuto: z.boolean().default(true),
   actualEstimated: z.boolean().default(false), checkpointError: z.string().default(""),
-  saving: z.boolean().default(false), archivedStepCount: z.number().default(0),
+  saving: z.boolean().default(false), savingStale: z.boolean().default(false), archivedStepCount: z.number().default(0),
   sessionBudgetTokens: z.number().nullable().default(null),
   sessionUsedTokens: z.number().default(0), sessionReservedTokens: z.number().default(0),
   steps: z.array(planStepSchema), createdAt: z.string(), updatedAt: z.string(),
@@ -5673,9 +5673,7 @@ async function createExecutions(ctx: Ctx, args: {
 }
 async function settleExecution(ctx: Ctx, executionId: number, status: "replied" | "failed" | "cancelled" | "superseded", patch: Partial<ExecutionRow> = {}): Promise<boolean> {
   const db = ctx.db<typeof schema>();
-  const [before] = status === "replied"
-    ? await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.id, executionId)).limit(1)
-    : [];
+  const [before] = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.id, executionId)).limit(1);
   const rows = await db.update(schema.messageExecutions).set({
     status, error: patch.error ?? null, replyMessageId: patch.replyMessageId ?? null,
     actualInputTokens: patch.actualInputTokens ?? null, actualOutputTokens: patch.actualOutputTokens ?? null,
@@ -5683,21 +5681,14 @@ async function settleExecution(ctx: Ctx, executionId: number, status: "replied" 
     usageEstimated: status === "replied" && (patch.actualTotalTokens ?? null) === null,
     settledAt: new Date(), updatedAt: new Date(),
   }).where(and(eq(schema.messageExecutions.id, executionId), inArray(schema.messageExecutions.status, ["pending", "processing"]))).returning({ id: schema.messageExecutions.id });
-  // 计划记账（第四轮审查 P1-6）：步骤 running 时由 advancePlans
-  // 结算整步用量；已完成计划/已结束步骤的重生成不在推进器里，
-  // 在这里按执行记一次到原计划，不重复、不消失。
+  // 计划记账只入一次（第五轮审查）：不再看步骤状态决定谁记账，
+  // settle 与 advancePlans 并发时靠 plan_counted_at CAS 认领，
+  // 同一执行只累加一次；已完成计划的重生成也照常记回原计划。
   if (rows.length > 0 && before?.planId) {
-    const [step] = before.planStepId
-      ? await db.select({ status: schema.planSteps.status }).from(schema.planSteps).where(eq(schema.planSteps.id, before.planStepId)).limit(1)
-      : [];
-    if (!step || step.status !== "running") {
-      const counted = patch.actualTotalTokens ?? before.reservedTokens;
-      await db.update(schema.planRuns).set({
-        actualTokens: sql`${schema.planRuns.actualTokens} + ${counted}`,
-        ...((patch.actualTotalTokens ?? null) === null ? { actualEstimated: true } : {}),
-        updatedAt: new Date(),
-      }).where(eq(schema.planRuns.id, before.planId));
-    }
+    await countPlanExecutions(ctx, [{
+      ...before, status,
+      actualTotalTokens: patch.actualTotalTokens ?? null,
+    }]);
   }
   return rows.length > 0;
 }
@@ -5723,12 +5714,49 @@ async function sessionUsedTokens(ctx: Ctx, sessionId: number): Promise<{ used: n
     imageCostUnknown: execRow?.imageUnknown ?? 0,
   };
 }
-async function sessionReservedTokens(ctx: Ctx, sessionId: number, excludeUserMessageId?: number): Promise<number> {
+// 在途预留（第五轮审查统一口径）：只排除本次已纳入计算的执行
+// ID，同消息其他成员的在途预留照常计入，不再按整条消息排除。
+async function sessionReservedTokens(ctx: Ctx, sessionId: number, excludeExecutionIds: number[] = []): Promise<number> {
   const [row] = await ctx.db<typeof schema>().all<{ total: number }>(sql`
     SELECT COALESCE(SUM(reserved_tokens), 0) AS total FROM message_executions
     WHERE session_id = ${sessionId} AND status IN ('pending', 'processing')
-      ${excludeUserMessageId !== undefined ? sql`AND user_message_id <> ${excludeUserMessageId}` : sql``}`);
+      ${excludeExecutionIds.length > 0 ? sql`AND id NOT IN (${sql.join(excludeExecutionIds.map((id) => sql`${id}`), sql`, `)})` : sql``}`);
   return row?.total ?? 0;
+}
+async function planReservedTokens(ctx: Ctx, planId: number, excludeExecutionIds: number[] = []): Promise<number> {
+  const [row] = await ctx.db<typeof schema>().all<{ total: number }>(sql`
+    SELECT COALESCE(SUM(reserved_tokens), 0) AS total FROM message_executions
+    WHERE plan_id = ${planId} AND status IN ('pending', 'processing')
+      ${excludeExecutionIds.length > 0 ? sql`AND id NOT IN (${sql.join(excludeExecutionIds.map((id) => sql`${id}`), sql`, `)})` : sql``}`);
+  return row?.total ?? 0;
+}
+// 计划记账只入一次（第五轮审查）：以执行 ID CAS 认领
+// plan_counted_at，settle/推进/生图谁先认领谁累加，另一条路径
+// 读到已认领就不再加，不依赖随后读到的步骤状态。
+async function countPlanExecutions(ctx: Ctx, executions: ExecutionRow[]): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const byPlan = new Map<number, { total: number; estimated: boolean }>();
+  for (const execution of executions) {
+    if (!execution.planId) continue;
+    if (!["replied", "failed", "cancelled", "superseded"].includes(execution.status)) continue;
+    const [claimed] = await db.update(schema.messageExecutions)
+      .set({ planCountedAt: new Date() })
+      .where(and(eq(schema.messageExecutions.id, execution.id), isNull(schema.messageExecutions.planCountedAt)))
+      .returning({ id: schema.messageExecutions.id });
+    if (!claimed) continue;
+    const counted = execution.actualTotalTokens ?? (execution.status === "replied" ? execution.reservedTokens : 0);
+    const entry = byPlan.get(execution.planId) ?? { total: 0, estimated: false };
+    entry.total += counted;
+    if (execution.status === "replied" && execution.actualTotalTokens === null) entry.estimated = true;
+    byPlan.set(execution.planId, entry);
+  }
+  for (const [planId, entry] of byPlan) {
+    await db.update(schema.planRuns).set({
+      actualTokens: sql`${schema.planRuns.actualTokens} + ${entry.total}`,
+      ...(entry.estimated ? { actualEstimated: true } : {}),
+      updatedAt: new Date(),
+    }).where(eq(schema.planRuns.id, planId));
+  }
 }
 async function cancelExecutions(ctx: Ctx, message: MessageRow, memberId: number | null, status: "cancelled" | "superseded", reason: string): Promise<void> {
   const db = ctx.db<typeof schema>();
@@ -6296,7 +6324,7 @@ async function postSeatReply(
   // 下一次同步会重试。
   await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
   if (args.replyToMessageId !== null) {
-    await recordPlanFollowUpReply(ctx, args.replyToMessageId, inserted.id).catch(backgroundError("计划后续成果补录", undefined));
+    await recordPlanFollowUpReply(ctx, args.replyToMessageId, inserted.id, execution?.id ?? args.executionId ?? null).catch(backgroundError("计划后续成果补录", undefined));
   }
   await advancePlans(ctx).catch(backgroundError("计划推进", 0));
   await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
@@ -9296,10 +9324,12 @@ async function syncHubReplies(
       }
     }
   }));
-  if (settledFailures > 0) {
-    // 失败结算立刻推进流水线/讨论（停链、表态计票），不等下一轮。
+  if (settledFailures > 0 || landed > 0 || changedAny) {
+    // 同批后续材料写完统一推进（第五轮审查）：首条进度入库时推
+    // 进被暂缓，派发行标 done、跟随结论/附件补入或关门后在这里
+    // 再推进一次，结论可用后只派一次；失败结算也立刻推进。
     await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
-  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+    await advancePlans(ctx).catch(backgroundError("计划推进", 0));
     await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
   }
   if (landed > 0 || settledFailures > 0 || changedAny) {
@@ -12920,10 +12950,22 @@ if (outstanding.length === 0) {
     .where(eq(schema.messages.id, messageId));
   return { hostStatus: settled };
 }
-// 重生成保留原计划/步骤关联（第四轮审查 P1-6）：已完成计划的
-// 回复再生成也归原计划记账，在途预留计入计划余额判断。
-const [originStep] = await db.select({ id: schema.planSteps.id, planId: schema.planSteps.planId }).from(schema.planSteps)
-  .where(and(eq(schema.planSteps.userMessageId, message.id), isNull(schema.planSteps.archivedAt))).limit(1);
+// 重生成保留原计划/步骤关联：优先从原执行记录定位计划/步骤
+// （第五轮审查：步骤部分重试后 userMessageId 已换新消息，按当前
+// 消息号反查会漏掉早一次尝试的成功回复归属），查不到才按步骤
+// 当前消息号兜底。已完成计划的回复再生成也归原计划记账。
+const [originExecution] = await db.select({ planId: schema.messageExecutions.planId, planStepId: schema.messageExecutions.planStepId })
+  .from(schema.messageExecutions)
+  .where(and(eq(schema.messageExecutions.userMessageId, message.id), isNotNull(schema.messageExecutions.planId)))
+  .orderBy(desc(schema.messageExecutions.id)).limit(1);
+const [originStepRow] = originExecution?.planStepId
+  ? await db.select({ id: schema.planSteps.id, planId: schema.planSteps.planId }).from(schema.planSteps)
+      .where(and(eq(schema.planSteps.id, originExecution.planStepId), isNull(schema.planSteps.archivedAt))).limit(1)
+  : await db.select({ id: schema.planSteps.id, planId: schema.planSteps.planId }).from(schema.planSteps)
+      .where(and(eq(schema.planSteps.userMessageId, message.id), isNull(schema.planSteps.archivedAt))).limit(1);
+const originStep = originStepRow ?? (originExecution?.planId
+  ? { id: originExecution.planStepId ?? 0, planId: originExecution.planId }
+  : undefined);
 const executions = await createExecutions(ctx, {
   message, members: outstanding, assemblies: parseContextSnapshot(message.contextSnapshot),
   planId: originStep?.planId ?? null, planStepId: originStep?.id ?? null,
@@ -12933,11 +12975,13 @@ const executions = await createExecutions(ctx, {
 // 仅 null 表示未设置，0 是明确限额（第四轮审查）。
 if (session) {
   const retryReserve = [...executions.values()].reduce((sum, row) => sum + row.reservedTokens, 0);
+  const ownExecutionIds = [...executions.values()].map((row) => row.id);
   let budgetError = "";
   if (session.costBudgetTokens !== null && session.costBudgetTokens !== undefined) {
     const used = (await sessionUsedTokens(ctx, session.id)).used;
-    const reserved = await sessionReservedTokens(ctx, session.id, message.id);
-    if (used + reserved + retryReserve > session.costBudgetTokens) {
+    const reserved = await sessionReservedTokens(ctx, session.id, ownExecutionIds);
+    if (used + reserved + retryReserve > session.costBudgetTokens
+      || session.costBudgetTokens - used - reserved <= 0) {
       budgetError = `会话预算不足：已用约 ${Math.round(used / 100) / 10}k + 在途预留约 ${Math.round(reserved / 100) / 10}k + 本次重试预留约 ${Math.round(retryReserve / 100) / 10}k，超过预算 ${Math.round(session.costBudgetTokens / 100) / 10}k；已发生的用量不会因重新生成消失。提高会话预算后再重试。`;
     }
   }
@@ -12946,12 +12990,9 @@ if (session) {
     if (planId !== null) {
       const [planRow] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, planId)).limit(1);
       if (planRow && planRow.budgetTokens !== null) {
-        const [planReservedRow] = await db.all<{ total: number }>(sql`
-          SELECT COALESCE(SUM(reserved_tokens), 0) AS total FROM message_executions
-          WHERE plan_id = ${planId} AND status IN ('pending', 'processing') AND user_message_id <> ${message.id}`);
-        const planReserved = planReservedRow?.total ?? 0;
+        const planReserved = await planReservedTokens(ctx, planId, ownExecutionIds);
         const remaining = planRow.budgetTokens - planRow.actualTokens - planReserved;
-        if (retryReserve > remaining) {
+        if (retryReserve > remaining || remaining <= 0) {
           budgetError = `计划预算不足：计划已用约 ${Math.round(planRow.actualTokens / 100) / 10}k，剩余约 ${Math.round(Math.max(0, remaining) / 100) / 10}k，本次重试需预留约 ${Math.round(retryReserve / 100) / 10}k。在计划卡追加预算后再重试。`;
         }
       }
@@ -13880,17 +13921,29 @@ async function performSend(
         chainStepId: args.chainStepId ?? null,
       });
       const reservedThisSend = [...executions.values()].reduce((sum, row) => sum + row.reservedTokens, 0);
-      // 双约束（审查 05）：计划剩余额度（args.budgetTokens）与
-      // 会话总预算同时满足才派发，计划额度不能覆盖会话剩余。
-      const planBudgetLimit = args.budgetTokens ?? null;
+      const ownExecutionIds = [...executions.values()].map((row) => row.id);
+      // 双约束统一口径（第五轮审查）：计划余额按累计已用+全部
+      // 在途预留（只排除本次执行）现算，不信调用方传入的剩余额
+      // 度——推进与重生成并发时两种余额并存会超限。执行行先落库
+      // 再检查：并发两路谁后检查谁看得见对方的预留，不会双双
+      // 放行超限。0 是明确限额，剩余 <=0 一律拦截。
+      let planBudgetLimit = args.budgetTokens ?? null;
+      if (args.planId) {
+        const [planRow] = await db.select({ budgetTokens: schema.planRuns.budgetTokens, actualTokens: schema.planRuns.actualTokens })
+          .from(schema.planRuns).where(eq(schema.planRuns.id, args.planId)).limit(1);
+        planBudgetLimit = planRow && planRow.budgetTokens !== null
+          ? planRow.budgetTokens - planRow.actualTokens - await planReservedTokens(ctx, args.planId, ownExecutionIds)
+          : null;
+      }
       const sessionBudgetLimit = session.costBudgetTokens ?? null;
       let budgetBlocked = false;
       let budgetBlockReason = "";
-      if (!args.costConfirmed && reservedThisSend > 0 && (planBudgetLimit !== null || sessionBudgetLimit !== null)) {
+      if (!args.costConfirmed && (planBudgetLimit !== null || sessionBudgetLimit !== null)) {
         const already = (await sessionUsedTokens(ctx, session.id)).used
-          + await sessionReservedTokens(ctx, session.id, inserted.id);
-        const planBlocked = planBudgetLimit !== null && reservedThisSend > planBudgetLimit;
-        const sessionBlocked = sessionBudgetLimit !== null && already + reservedThisSend > sessionBudgetLimit;
+          + await sessionReservedTokens(ctx, session.id, ownExecutionIds);
+        const planBlocked = planBudgetLimit !== null && (reservedThisSend > planBudgetLimit || planBudgetLimit <= 0);
+        const sessionBlocked = sessionBudgetLimit !== null
+          && (already + reservedThisSend > sessionBudgetLimit || sessionBudgetLimit - already <= 0);
         budgetBlocked = planBlocked || sessionBlocked;
         budgetBlockReason = [
           planBlocked ? `计划剩余额度约 ${(planBudgetLimit ?? 0).toLocaleString()} token` : "",
@@ -15543,7 +15596,14 @@ async function hubTurnLooksUnfinished(
     )
     .orderBy(desc(schema.hubDispatches.id))
     .limit(1);
-  if (!dispatch || dispatch.status !== "done") return false;
+  // 真实入库顺序（第五轮审查）：首条回复入库时派发行刚被认领为
+  // processing，postSeatReply 随即触发链/计划/讨论推进，done 是
+  // 入库返回后外层同步才标的。只认 done 会让过程话在首条入库时
+  // 被当最终成果移交下游。processing（已认领首条、仍在入库/同批
+  // 后续未写完）与 done（跟随未关门）都算本轮可能未完；failed/
+  // cancelled 不再有后续，照常结算。普通完整答复在上面的内容
+  // 判断已返回 false，直连/完整回复推进速度不变。
+  if (!dispatch || (dispatch.status !== "done" && dispatch.status !== "processing")) return false;
   if (dispatch.followUpClosedAt !== null) return false;
   const lastAt = dispatch.lastReplyAt?.getTime() ?? latestReply.createdAt.getTime();
   return Date.now() - lastAt < 150_000;
@@ -16928,6 +16988,47 @@ function stripImageRegenNotes(content: string): string {
     .trim();
 }
 
+// 原地生图调用前预算规则（第五轮审查）：0 是明确限额。受限会
+// 话/计划剩余额度 <=0 时入队与真正调用前都拦截，绝不进入付费
+// 路径；额度还有剩余时允许生成，但生图费用独立计费、用量未知
+// 时不计入 token 余额（只记次数与估算标记），点击处明示。
+async function imageRegenBudgetBlock(ctx: Ctx, reply: MessageRow): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  if (reply.sessionId !== null) {
+    const [session] = await db.select({ costBudgetTokens: schema.sessions.costBudgetTokens })
+      .from(schema.sessions).where(eq(schema.sessions.id, reply.sessionId)).limit(1);
+    if (session && session.costBudgetTokens !== null && session.costBudgetTokens !== undefined) {
+      const used = (await sessionUsedTokens(ctx, reply.sessionId)).used;
+      const reserved = await sessionReservedTokens(ctx, reply.sessionId);
+      if (session.costBudgetTokens - used - reserved <= 0) {
+        return `会话预算已用尽（上限约 ${Math.round(session.costBudgetTokens / 100) / 10}k、已用约 ${Math.round(used / 100) / 10}k、在途预留约 ${Math.round(reserved / 100) / 10}k），原地重新生图已在调用前拦截、没有付费生成。提高会话预算后再点重新生成`;
+      }
+    }
+  }
+  if (reply.replyToId !== null) {
+    const [originExecution] = await db.select({ planId: schema.messageExecutions.planId })
+      .from(schema.messageExecutions)
+      .where(and(eq(schema.messageExecutions.userMessageId, reply.replyToId), isNotNull(schema.messageExecutions.planId)))
+      .orderBy(desc(schema.messageExecutions.id)).limit(1);
+    const [originStep] = originExecution?.planId
+      ? []
+      : await db.select({ planId: schema.planSteps.planId }).from(schema.planSteps)
+          .where(and(eq(schema.planSteps.userMessageId, reply.replyToId), isNull(schema.planSteps.archivedAt))).limit(1);
+    const planId = originExecution?.planId ?? originStep?.planId ?? null;
+    if (planId !== null) {
+      const [plan] = await db.select({ budgetTokens: schema.planRuns.budgetTokens, actualTokens: schema.planRuns.actualTokens })
+        .from(schema.planRuns).where(eq(schema.planRuns.id, planId)).limit(1);
+      if (plan && plan.budgetTokens !== null) {
+        const reserved = await planReservedTokens(ctx, planId);
+        if (plan.budgetTokens - plan.actualTokens - reserved <= 0) {
+          return `计划预算已用尽（上限约 ${Math.round(plan.budgetTokens / 100) / 10}k、已用约 ${Math.round(plan.actualTokens / 100) / 10}k、在途预留约 ${Math.round(reserved / 100) / 10}k），原地重新生图已在调用前拦截、没有付费生成。在计划卡追加预算后再点重新生成`;
+        }
+      }
+    }
+  }
+  return "";
+}
+
 async function runImageRegenInPlace(
   ctx: Ctx,
   args: {
@@ -17064,6 +17165,10 @@ async function runImageRegenInPlace(
             aspectLabel: plan.aspectLabel,
           },
         };
+      }
+      const budgetBlock = await imageRegenBudgetBlock(ctx, reply);
+      if (budgetBlock) {
+        return { kind: "failed", messageId, reply, seat, detail: budgetBlock };
       }
       try {
         const apiKey = await decryptSecretSmart(
@@ -17230,9 +17335,18 @@ async function runImageRegenInPlace(
     // 无 usage 时单列图片次数+估算标记，不把成本报成零。原消息
     // usage 覆盖不再让旧消耗消失（执行记录累计）。
     if (!generated.reused && reply.replyToId !== null && reply.sessionId !== null) {
-      const [originStep] = await db.select({ id: schema.planSteps.id, planId: schema.planSteps.planId, status: schema.planSteps.status })
-        .from(schema.planSteps)
-        .where(and(eq(schema.planSteps.userMessageId, reply.replyToId), isNull(schema.planSteps.archivedAt))).limit(1);
+      const [originExecution] = await db.select({ planId: schema.messageExecutions.planId, planStepId: schema.messageExecutions.planStepId })
+        .from(schema.messageExecutions)
+        .where(and(eq(schema.messageExecutions.userMessageId, reply.replyToId), isNotNull(schema.messageExecutions.planId)))
+        .orderBy(desc(schema.messageExecutions.id)).limit(1);
+      const [originStepRow] = originExecution?.planStepId
+        ? await db.select({ id: schema.planSteps.id, planId: schema.planSteps.planId }).from(schema.planSteps)
+            .where(and(eq(schema.planSteps.id, originExecution.planStepId), isNull(schema.planSteps.archivedAt))).limit(1)
+        : await db.select({ id: schema.planSteps.id, planId: schema.planSteps.planId }).from(schema.planSteps)
+            .where(and(eq(schema.planSteps.userMessageId, reply.replyToId), isNull(schema.planSteps.archivedAt))).limit(1);
+      const originStep = originStepRow ?? (originExecution?.planId
+        ? { id: originExecution.planStepId ?? 0, planId: originExecution.planId }
+        : undefined);
       const latest = await latestExecution(ctx, reply.replyToId, seat.id);
       const [userMsg] = await db.select({ revision: schema.messages.revision }).from(schema.messages)
         .where(eq(schema.messages.id, reply.replyToId)).limit(1);
@@ -17253,12 +17367,12 @@ async function runImageRegenInPlace(
         planId: originStep?.planId ?? null, planStepId: originStep?.id ?? null,
         settledAt: new Date(),
       }).onConflictDoNothing().returning({ id: schema.messageExecutions.id });
-      if (recorded && originStep && originStep.status !== "running") {
-        await db.update(schema.planRuns).set({
-          actualTokens: sql`${schema.planRuns.actualTokens} + ${generated.usage?.totalTokens ?? 0}`,
-          ...((generated.usage?.totalTokens ?? null) === null ? { actualEstimated: true } : {}),
-          updatedAt: new Date(),
-        }).where(eq(schema.planRuns.id, originStep.planId));
+      if (recorded && originStep) {
+        // 与推进/settle 共用只入一次认领，步骤 running 时也不等
+        // 结算再记、更不会双记。
+        const [recordedRow] = await db.select().from(schema.messageExecutions)
+          .where(eq(schema.messageExecutions.id, recorded.id)).limit(1);
+        if (recordedRow) await countPlanExecutions(ctx, [recordedRow]);
       }
     }
     const [freshSeat] = await db
@@ -17509,7 +17623,8 @@ function toPlan(row: PlanRow, steps: PlanStepRow[], members: MemberRow[]): z.inf
     chainMode: row.chainMode ?? "auto", contextScope: row.contextScope ?? "",
     skillId: row.skillId ?? null, skillAuto: row.skillAuto ?? true,
     actualEstimated: row.actualEstimated ?? false, checkpointError: row.checkpointError ?? "",
-    saving: row.savingToken !== null && row.savingToken !== undefined,
+    saving: Boolean(row.savingToken) && row.savingLeaseExpiresAt !== null && row.savingLeaseExpiresAt !== undefined && row.savingLeaseExpiresAt.getTime() > Date.now(),
+    savingStale: Boolean(row.savingToken) && !(row.savingLeaseExpiresAt && row.savingLeaseExpiresAt.getTime() > Date.now()),
     archivedStepCount: steps.filter((st) => st.planId === row.id && (st.archivedAt !== null && st.archivedAt !== undefined || (st.stepIndex < 0 && st.status === "cancelled"))).length,
     sessionBudgetTokens: null, sessionUsedTokens: 0, sessionReservedTokens: 0,
     steps: steps.filter((st) => st.planId === row.id && isEffectivePlanStep(st)).sort((a,b)=>a.stepIndex-b.stepIndex || a.id-b.id).map((st) => {
@@ -17522,7 +17637,7 @@ function toPlan(row: PlanRow, steps: PlanStepRow[], members: MemberRow[]): z.inf
         skillAuto: st.skillAuto ?? true, contextScope: st.contextScope ?? "",
         attachmentIds: parseTargetIds(st.attachmentIds ?? "[]"), quotes: parseQuotesJson(st.quotesJson ?? ""),
         replyMessageIds: parseTargetIds(st.replyMessageIds ?? "[]"),
-        failedMemberIds: parseTargetIds(st.failedMemberIds ?? "[]"), attempt: st.attempt ?? 0 };
+        failedMemberIds: parseTargetIds(st.failedMemberIds ?? "[]"), attempt: st.attempt ?? 0, outputMode: st.outputMode ?? "" };
     }), createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
 }
 // 确认卡双余额（审查 05）：计划余额之外同时给出会话预算/已用/
@@ -17585,48 +17700,89 @@ function planStepInputFingerprint(input: {
 // 计划暂停原因。区分派发认领中/本地已建消息/已提交上游等待/
 // 已回复待结算/结果不明，决定查询文案与能否重发。
 type PlanDispatchState = {
-  kind: "none" | "dispatching" | "local_message" | "submitted" | "replied" | "failed" | "unknown";
+  kind: "none" | "dispatching" | "local_message" | "registered" | "submitted" | "replied" | "failed" | "unknown";
   detail: string; userMessageId: number | null; needsConfirmNotSent: boolean;
 };
+// 手动恢复与自动推进统一证据规则（第五轮审查）：原认领未过期时
+// 禁止重发，无论本地消息是否已建（消息先落库、执行记录后建的
+// 窗口里原请求可能仍在组装）；认领过期后按请求键找消息、再按
+// 执行记录与实际派发行核对。pending 执行但无派发记录只算已登
+// 记、不误报已提交上游。
 async function planStepDispatchState(ctx: Ctx, step: PlanStepRow): Promise<PlanDispatchState> {
   const db = ctx.db<typeof schema>();
   if (step.status !== "running") return { kind: "none", detail: "", userMessageId: step.userMessageId, needsConfirmNotSent: false };
+  const leaseAlive = step.leaseExpiresAt !== null && step.leaseExpiresAt !== undefined && step.leaseExpiresAt.getTime() > Date.now();
   let userMessageId = step.userMessageId;
   if (userMessageId === null && step.requestKey) {
     const [sent] = await db.select({ id: schema.messages.id }).from(schema.messages)
       .where(eq(schema.messages.sourceKey, step.requestKey)).limit(1);
     if (sent) userMessageId = sent.id;
   }
-  if (userMessageId === null) {
-    const leaseAlive = step.leaseExpiresAt !== null && step.leaseExpiresAt.getTime() > Date.now();
-    return leaseAlive
-      ? { kind: "dispatching", detail: "查询状态：这一步派发认领未过期、本地还没找到已发出的消息，可能仍在发出中；等认领过期后再查询，不要重试以免重复计费", userMessageId: null, needsConfirmNotSent: false }
-      : { kind: "unknown", detail: "查询状态：认领已过期且本地没有这一步的消息记录，按派发顺序上游应尚未提交，但仍需你确认未发出后才会重发，避免重复计费", userMessageId: null, needsConfirmNotSent: true };
-  }
-  const execs = await db.select().from(schema.messageExecutions)
-    .where(eq(schema.messageExecutions.userMessageId, userMessageId));
-  if (execs.length === 0) {
-    return { kind: "local_message", detail: `查询状态：本地已建消息 #${userMessageId}，但没有执行记录，无法确认是否已提交上游；确认未发出后重试才会重发，避免重复计费`, userMessageId, needsConfirmNotSent: true };
-  }
-  if (execs.some((e) => ["pending", "processing"].includes(e.status))) {
-    return { kind: "submitted", detail: `查询状态：消息 #${userMessageId} 已提交，成员执行中/等待回复，不用重发；点「继续」恢复等待即可`, userMessageId, needsConfirmNotSent: false };
-  }
-  if (execs.some((e) => e.status === "replied")) {
+  const execs = userMessageId !== null
+    ? await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.userMessageId, userMessageId))
+    : [];
+  const activeExecs = execs.filter((e) => ["pending", "processing"].includes(e.status));
+  if (execs.some((e) => e.status === "replied") && activeExecs.length === 0) {
     return { kind: "replied", detail: `查询状态：消息 #${userMessageId} 已有成员回复，成果待结算；点「继续」会结算并推进，不会重发`, userMessageId, needsConfirmNotSent: false };
+  }
+  if (userMessageId !== null && activeExecs.length > 0) {
+    const [directRow] = await db.select({ id: schema.directDispatches.id }).from(schema.directDispatches)
+      .where(eq(schema.directDispatches.userMessageId, userMessageId)).limit(1);
+    const [hubRow] = await db.select({ id: schema.hubDispatches.id }).from(schema.hubDispatches)
+      .where(eq(schema.hubDispatches.userMessageId, userMessageId)).limit(1);
+    const dispatched = Boolean(directRow || hubRow) || activeExecs.some((e) => e.route !== "pending");
+    if (dispatched) {
+      return { kind: "submitted", detail: `查询状态：消息 #${userMessageId} 已提交上游，成员执行中/等待回复，不用重发；点「继续」恢复等待即可`, userMessageId, needsConfirmNotSent: false };
+    }
+    if (leaseAlive) {
+      return { kind: "registered", detail: `查询状态：本地已建消息 #${userMessageId} 并登记执行，但还没见到派发记录，原请求可能仍在准备派发（认领未过期）；等认领过期后再查询，不要重试以免重复计费`, userMessageId, needsConfirmNotSent: false };
+    }
+    return { kind: "registered", detail: `查询状态：本地已建消息 #${userMessageId} 并登记执行，但没有派发记录、认领已过期，原请求可能中断在派发前；确认未发出后重试才会重发，避免重复计费`, userMessageId, needsConfirmNotSent: true };
+  }
+  if (leaseAlive) {
+    return { kind: "dispatching", detail: userMessageId !== null
+      ? `查询状态：这一步派发认领未过期，本地已建消息 #${userMessageId} 但执行记录尚未建立，原请求可能仍在组装/发出中；等认领过期后再查询，不要重试以免重复计费`
+      : "查询状态：这一步派发认领未过期、本地还没找到已发出的消息，可能仍在发出中；等认领过期后再查询，不要重试以免重复计费", userMessageId, needsConfirmNotSent: false };
+  }
+  if (userMessageId === null) {
+    return { kind: "unknown", detail: "查询状态：认领已过期且本地没有这一步的消息记录，按派发顺序上游应尚未提交，但仍需你确认未发出后才会重发，避免重复计费", userMessageId: null, needsConfirmNotSent: true };
+  }
+  if (execs.length === 0) {
+    return { kind: "local_message", detail: `查询状态：本地已建消息 #${userMessageId}，但没有执行记录、认领已过期，无法确认是否已提交上游；确认未发出后重试才会重发，避免重复计费`, userMessageId, needsConfirmNotSent: true };
   }
   return { kind: "failed", detail: `查询状态：消息 #${userMessageId} 的执行已失败/取消；点「继续」会结算失败状态，不会盲目重发`, userMessageId, needsConfirmNotSent: false };
 }
 // 同轮后续成果补录（第四轮审查 P0-3）：成员一轮多条（过程话、
 // 结论、附件）持续补进步骤成果清单；步骤已完成且下一步已发出
 // （或计划已结束）时，新材料不静默混入，提示由用户决定重跑。
-async function recordPlanFollowUpReply(ctx: Ctx, userMessageId: number, replyMessageId: number): Promise<void> {
+async function recordPlanFollowUpReply(ctx: Ctx, userMessageId: number, replyMessageId: number, executionId?: number | null): Promise<void> {
   const db = ctx.db<typeof schema>();
-  const [step] = await db.select().from(schema.planSteps)
-    .where(eq(schema.planSteps.userMessageId, userMessageId)).limit(1);
+  // 来源识别（第五轮审查）：优先按执行记录的计划/步骤/尝试号归
+  // 属——步骤部分重试后 userMessageId 已换新消息，早先尝试成功
+  // 成员迟到的附件按当前消息号反查会找不到步骤。查不到执行关
+  // 联才按步骤当前消息号兜底。
+  let step: PlanStepRow | undefined;
+  if (executionId) {
+    const [execution] = await db.select({ planStepId: schema.messageExecutions.planStepId })
+      .from(schema.messageExecutions).where(eq(schema.messageExecutions.id, executionId)).limit(1);
+    if (execution?.planStepId) {
+      [step] = await db.select().from(schema.planSteps).where(eq(schema.planSteps.id, execution.planStepId)).limit(1);
+    }
+  }
+  if (!step) {
+    [step] = await db.select().from(schema.planSteps)
+      .where(eq(schema.planSteps.userMessageId, userMessageId)).limit(1);
+  }
   if (!step || !isEffectivePlanStep(step)) return;
   const existing = parseTargetIds(step.replyMessageIds ?? "[]");
   if (existing.includes(replyMessageId)) return;
-  const merged = [...existing, replyMessageId].sort((a, b) => a - b);
+  // 同执行追加说明两条都有效、都移交；重新生成替代的旧答案已
+  // superseded，补录新版时把旧版从成果清单剔除，下游与检查点
+  // 只拿到有效版本，不收到互相矛盾的新旧两份。
+  const candidateIds = [...new Set([...existing, replyMessageId])].sort((a, b) => a - b);
+  const candidateRows = await db.select({ id: schema.messages.id, supersededAt: schema.messages.supersededAt })
+    .from(schema.messages).where(inArray(schema.messages.id, candidateIds));
+  const merged = candidateRows.filter((row) => row.supersededAt === null).map((row) => row.id).sort((a, b) => a - b);
   await db.update(schema.planSteps)
     .set({ replyMessageIds: JSON.stringify(merged), replyMessageId: merged[merged.length - 1] ?? null, updatedAt: new Date() })
     .where(eq(schema.planSteps.id, step.id));
@@ -17634,11 +17790,20 @@ async function recordPlanFollowUpReply(ctx: Ctx, userMessageId: number, replyMes
   const [plan] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, step.planId)).limit(1);
   if (!plan) return;
   const siblings = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
-  const nextDispatched = siblings.some((st) => st.stepIndex > step.stepIndex && (st.userMessageId !== null || st.status === "done"));
+  const nextSteps = siblings.filter((st) => st.stepIndex > step.stepIndex);
+  const nextDispatched = nextSteps.some((st) => st.userMessageId !== null || st.status === "done");
+  const isLastStep = nextSteps.length === 0;
   if (!nextDispatched && plan.status !== "done") return;
+  // 迟到材料提示按下一步真实状态（第五轮审查）：末步补件不说
+  // 「下一步已经发出」；计划已完成说成果清单已更新、可引用补充。
+  const content = isLastStep
+    ? `计划第 ${step.stepIndex} 步「${step.title}」有后续成果（消息 #${replyMessageId}）刚补录进成果清单，这是最后一步、没有下一步要移交。需要的话把这条引用给成员补充；系统不会自动重跑计费。`
+    : plan.status === "done"
+      ? `计划第 ${step.stepIndex} 步「${step.title}」有后续成果（消息 #${replyMessageId}）刚补录进成果清单，但计划已经完成、后续步骤没带上这份新材料。需要的话把这条引用给成员补充，或新建计划处理；系统不会自动重跑计费。`
+      : `计划第 ${step.stepIndex} 步「${step.title}」有后续成果（消息 #${replyMessageId}）刚补录进成果清单，但下一步已经发出、没带上这份新材料。需要的话在计划卡整步重跑下一步，或把这条引用给成员补充；系统不会自动重跑计费。`;
   await db.insert(schema.messages).values({
     sessionId: plan.sessionId, senderType: "system", memberId: null, senderName: "系统",
-    content: `计划第 ${step.stepIndex} 步「${step.title}」有后续成果（消息 #${replyMessageId}）刚补录进成果清单，但下一步已经发出、没带上这份新材料。需要的话在计划卡整步重跑下一步，或把这条引用给成员补充；系统不会自动重跑计费。`,
+    content,
     targetMemberIds: "[]", hostStatus: null, replyToId: userMessageId,
     sourceKey: `plan-late-material:${step.id}:${replyMessageId}`,
   }).onConflictDoNothing();
@@ -17681,8 +17846,16 @@ async function advancePlans(ctx: Ctx): Promise<number> {
       const execs = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.userMessageId, running.userMessageId));
       const replies = await db.select().from(schema.messages).where(and(eq(schema.messages.replyToId, running.userMessageId), eq(schema.messages.senderType, "member"), isNull(schema.messages.supersededAt))).orderBy(asc(schema.messages.id));
       const memberIds = parseTargetIds(running.memberIds);
-      // 同轮后续持续补录：过程话/结论/附件都进成果清单。
-      const mergedReplyIds = [...new Set([...parseTargetIds(running.replyMessageIds ?? "[]"), ...replies.map((r) => r.id)])].sort((a, b) => a - b);
+      // 同轮后续持续补录：过程话/结论/附件都进成果清单；已被重
+      // 生成替代的旧版剔除，清单只留有效版本。
+      const priorIdsForMerge = parseTargetIds(running.replyMessageIds ?? "[]");
+      const priorRowsForMerge = priorIdsForMerge.length > 0
+        ? await db.select({ id: schema.messages.id, supersededAt: schema.messages.supersededAt }).from(schema.messages).where(inArray(schema.messages.id, priorIdsForMerge))
+        : [];
+      const mergedReplyIds = [...new Set([
+        ...priorRowsForMerge.filter((r) => r.supersededAt === null).map((r) => r.id),
+        ...replies.map((r) => r.id),
+      ])].sort((a, b) => a - b);
       if (JSON.stringify(mergedReplyIds) !== JSON.stringify(parseTargetIds(running.replyMessageIds ?? "[]"))) {
         await db.update(schema.planSteps).set({ replyMessageIds: JSON.stringify(mergedReplyIds), replyMessageId: mergedReplyIds[mergedReplyIds.length - 1] ?? null, updatedAt: new Date() }).where(eq(schema.planSteps.id, running.id));
       }
@@ -17719,14 +17892,12 @@ async function advancePlans(ctx: Ctx): Promise<number> {
       const allReplyIds = [...new Set([...reusablePrior.map((r) => r.id), ...currentReplies.map((r) => r.id)])].sort((a, b) => a - b);
       const repliedMembers = new Set([...reusablePrior.map((r) => r.memberId), ...currentReplies.map((r) => r.memberId)]);
       const allReplied = memberIds.length > 0 && memberIds.every((id) => repliedMembers.has(id));
-      // 按执行结算（审查 05）：成功与部分成功都记本轮实际用量
-      // （无 usage 按预留），失败成员重试时只补他们、不重复记账。
-      const actual = execs.reduce((sum, e) => sum + (e.actualTotalTokens ?? (e.status === "replied" ? e.reservedTokens : 0)), 0);
-      const actualEstimated = execs.some((e) => e.status === "replied" && e.actualTotalTokens === null);
+      // 按执行记账只入一次（第五轮审查）：settle 已认领的执行不
+      // 再累加，与单次回复结算并发也不双记。
       if (allReplied) {
         const [claimedDone] = await db.update(schema.planSteps).set({ status: "done", replyMessageId: allReplyIds[allReplyIds.length - 1] ?? null, replyMessageIds: JSON.stringify(allReplyIds), failedMemberIds: "[]", error: null, leaseExpiresAt: null, updatedAt: new Date() }).where(and(eq(schema.planSteps.id, running.id), eq(schema.planSteps.status, "running"))).returning({ id: schema.planSteps.id });
         if (claimedDone) {
-          await db.update(schema.planRuns).set({ actualTokens: sql`${schema.planRuns.actualTokens} + ${actual}`, ...(actualEstimated ? { actualEstimated: true } : {}), updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id));
+          await countPlanExecutions(ctx, execs);
           advanced += 1;
         }
       } else {
@@ -17734,7 +17905,7 @@ async function advancePlans(ctx: Ctx): Promise<number> {
         const err = execs.find((e) => e.error)?.error ?? "这一步没有完成";
         const [claimedFailed] = await db.update(schema.planSteps).set({ status: "failed", error: err, replyMessageIds: JSON.stringify(allReplyIds), replyMessageId: allReplyIds[allReplyIds.length - 1] ?? null, failedMemberIds: JSON.stringify(failedMemberIds), leaseExpiresAt: null, updatedAt: new Date() }).where(and(eq(schema.planSteps.id, running.id), eq(schema.planSteps.status, "running"))).returning({ id: schema.planSteps.id });
         if (claimedFailed) {
-          await db.update(schema.planRuns).set({ actualTokens: sql`${schema.planRuns.actualTokens} + ${actual}`, ...(actualEstimated ? { actualEstimated: true } : {}), updatedAt: new Date() }).where(eq(schema.planRuns.id, plan.id));
+          await countPlanExecutions(ctx, execs);
           await pausePlan(ctx, plan.id, err.includes("预算") ? "budget" : "step_failed");
           advanced += 1;
         }
@@ -17745,7 +17916,11 @@ async function advancePlans(ctx: Ctx): Promise<number> {
     if (freshSteps.length > 0 && freshSteps.every((st) => ["done","skipped"].includes(st.status))) {
       const [claimedPlan] = await db.update(schema.planRuns).set({ status: "done", pauseReason: "", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), eq(schema.planRuns.status, "running"))).returning({ id: schema.planRuns.id });
       if (!claimedPlan) continue;
-      const evidence = [...new Set(freshSteps.flatMap((st) => parseTargetIds(st.replyMessageIds ?? "[]")))].sort((a, b) => a - b);
+      const evidenceCandidateIds = [...new Set(freshSteps.flatMap((st) => parseTargetIds(st.replyMessageIds ?? "[]")))].sort((a, b) => a - b);
+      const evidenceRows = evidenceCandidateIds.length > 0
+        ? await db.select({ id: schema.messages.id, supersededAt: schema.messages.supersededAt }).from(schema.messages).where(inArray(schema.messages.id, evidenceCandidateIds))
+        : [];
+      const evidence = evidenceRows.filter((row) => row.supersededAt === null).map((row) => row.id).sort((a, b) => a - b);
       const [existingCheckpoint] = await db.select({ id: schema.checkpoints.id }).from(schema.checkpoints).where(eq(schema.checkpoints.planId, plan.id)).limit(1);
       if (!existingCheckpoint) {
         // 自动检查点带摘要快照（审查 10）：有有效摘要记可恢复
@@ -17864,7 +18039,10 @@ async function advancePlans(ctx: Ctx): Promise<number> {
     let prevAttachmentRows: { id: number; filename: string }[] = [];
     if (materialReplyIds.length > 0) {
       const prevRepliesAll = await db.select().from(schema.messages).where(inArray(schema.messages.id, materialReplyIds)).orderBy(asc(schema.messages.id));
-      const prevReplies = prevRepliesAll.filter((r) => !partialReplyIds.includes(r.id) || (r.memberId !== null && confirmedMemberIds.includes(r.memberId)));
+      // 只移交有效版本（第五轮审查）：重生成替代的旧答案不与新
+      // 答案一起交给下一步，避免互相矛盾的结论同桌出现。
+      const prevReplies = prevRepliesAll.filter((r) => r.supersededAt === null
+        && (!partialReplyIds.includes(r.id) || (r.memberId !== null && confirmedMemberIds.includes(r.memberId))));
       prevText = prevReplies.map((r) => `「${partialReplyIds.includes(r.id) ? "本步已成功产出" : "前序成果"}（${r.senderName}，消息 #${r.id}）」\n${r.content}`).join("\n\n");
       prevAttachmentRows = await db.select({ id: schema.attachments.id, filename: schema.attachments.filename }).from(schema.attachments).where(inArray(schema.attachments.messageId, prevReplies.map((r) => r.id))).orderBy(asc(schema.attachments.id));
     }
@@ -17895,7 +18073,9 @@ async function advancePlans(ctx: Ctx): Promise<number> {
       const [freshPlan] = await db.select({ budgetTokens: schema.planRuns.budgetTokens, actualTokens: schema.planRuns.actualTokens }).from(schema.planRuns).where(eq(schema.planRuns.id, plan.id)).limit(1);
       const budgetTokens = freshPlan?.budgetTokens ?? plan.budgetTokens;
       const actualTokens = freshPlan?.actualTokens ?? plan.actualTokens;
-      const remainingBudget = budgetTokens !== null ? Math.max(0, budgetTokens - actualTokens) : null;
+      const remainingBudget = budgetTokens !== null
+        ? budgetTokens - actualTokens - await planReservedTokens(ctx, plan.id)
+        : null;
       const originalAttachmentIds: number[] = [];
       for (const row of keptStepAttachmentRows) {
         if (row.messageId === null) {
@@ -19760,6 +19940,11 @@ export const Actions = {
           });
           continue;
         }
+        const budgetBlock = await imageRegenBudgetBlock(ctx, reply);
+        if (budgetBlock) {
+          results.push({ messageId, ok: false, skipped: false, detail: budgetBlock, promptChars: 0, aspectLabel: "" });
+          continue;
+        }
         const intent = intentFor(messageId);
         const [job] = await db
           .insert(schema.imageRegenJobs)
@@ -19789,7 +19974,7 @@ export const Actions = {
           ok: true,
           skipped: false,
           detail: job
-            ? "已加入后台队列重新生成，完成后原地替换这张图（不新增消息）；生成约需半分钟，失败原因会写回这条消息"
+            ? "已加入后台队列重新生成，完成后原地替换这张图（不新增消息）；生成约需半分钟，失败原因会写回这条消息。生图费用独立计费，用量未知时不计入 token 余额、只记生成次数"
             : "同一次重新生成已在后台队列中，不重复排队、不会重复计费",
           promptChars: 0,
           aspectLabel: "",
@@ -27128,7 +27313,7 @@ export const Actions = {
   }),
 
   updatePlan: defineAction({
-    description: "编辑计划标题/目标/预算/步骤（手动拆步、排序、成员、模型、工具、技能、上下文范围、预计产物、材料）；expectedConfigVersion 必填且必须等于打开编辑器时的配置版本，另一端改过时旧稿保存会被拒绝并提示差异，绝不带新版本号覆盖。保存先进入 saving 状态（期间确认被拦截），步骤与材料写完才发布新版本并回到 awaiting_confirmation。已完成/已跳过/在途步骤锁定保留；部分成功步骤按最新成员名单重算待执行（换人只派新人、移除失败成员且成果齐全直接结算），改指令/模型/材料时明示旧产出仍复用及整步重跑入口。",
+    description: "编辑计划标题/目标/预算/步骤（手动拆步、排序、成员、模型、工具、技能、上下文范围、预计产物、材料）；expectedConfigVersion 必填且必须等于打开编辑器时的配置版本，另一端改过时旧稿保存会被拒绝并提示差异，绝不带新版本号覆盖。保存先进入 saving 状态（期间确认被拦截），步骤与材料写完才发布新版本并回到 awaiting_confirmation。已完成/已跳过/在途步骤锁定保留；部分成功步骤按最新成员名单重算待执行（换人只派新人、移除失败成员且成果齐全直接结算），改指令/模型/材料且有历史成功产出时必须二选一（保留旧成果只补未完成/按新指令重跑全部），选择随版本保存。",
     request: z.object({
       planId: z.number().int().positive(),
       expectedConfigVersion: z.number().int().positive(),
@@ -27146,6 +27331,10 @@ export const Actions = {
         contextScope: z.enum(["full", "member", "question"]).optional(),
         attachmentIds: z.array(z.number().int().positive()).max(20).default([]),
         quotes: z.array(quoteRefSchema).max(MAX_QUOTES).default([]),
+        // 改输入且有历史成功产出时的处置（第五轮审查）：reuse 保
+        // 留旧成果只补未完成 / rerun 按新指令重跑全部成员。输入
+        // 变化时必填，保存随配置版本一起落库，确认卡明示。
+        outputMode: z.enum(["reuse", "rerun"]).nullable().default(null),
       })).min(1).max(12).optional(),
     }),
     response: z.object({ plan: planSchema }),
@@ -27259,14 +27448,32 @@ export const Actions = {
               contextScope: values.contextScope, attachmentIds: step.attachmentIds,
               quotes: step.quotes, expectedOutput: step.expectedOutput,
             });
+            // 改输入二选一（第五轮审查）：输入变化（或上一版已改
+            // 输入但还没选处置）且有历史成功产出时，必须明确选
+            // 保留旧成果只补未完成、或按新指令重跑全部；不选不
+            // 保存，确认前不会出现想重跑却找不到入口。只换失败
+            // 成员（输入未变）沿用免重复调用逻辑，不要求选择。
+            const legacyUndecided = !existing.outputMode && (existing.error ?? "").includes("旧产出仍复用");
+            const needsOutputChoice = keptReplyIds.length > 0 && (inputChanged || legacyUndecided);
+            if (needsOutputChoice && !step.outputMode) {
+              throw new Error(`第 ${index + 1} 步「${step.title}」指令/模型/材料已改且已有成功产出：请先选「保留旧成果，只补未完成成员」或「按新指令重新执行全部成员」，再保存确认`);
+            }
+            const outputMode = needsOutputChoice ? (step.outputMode as string)
+              : inputChanged ? "" : (existing.outputMode ?? "");
+            const rerunAllMembers = outputMode === "rerun" && needsOutputChoice;
+            const effectiveKeptReplyIds = rerunAllMembers ? [] : keptReplyIds;
+            const effectiveFailedMemberIds = rerunAllMembers ? [...step.memberIds] : failedMemberIds;
+            const memberNamesOf = (ids: Iterable<number>) => [...ids].map((id) => { const m = resolveMember(members, id); return m ? vendorName(m) : `#${id}`; }).join("、");
             const reuseNote = keptReplyIds.length === 0 ? null
-              : inputChanged
-                ? `指令/模型/材料已改：${[...replied].map((id) => { const m = resolveMember(members, id); return m ? vendorName(m) : `#${id}`; }).join("、")} 的旧产出仍复用（基于旧输入，不重新调用）；不认可请在计划卡整步重跑`
-                : failedMemberIds.length === 0
-                  ? "确认成员的成果已齐全，确认后本步直接结算，不重新调用任何成员"
-                  : null;
+              : rerunAllMembers
+                ? `已选择按新指令重新执行全部成员（${memberNamesOf(step.memberIds)}）：旧产出不移交、不算本步成果，确认后整步重跑`
+                : needsOutputChoice
+                  ? `已选择保留旧成果：${memberNamesOf(replied)} 的旧产出基于旧输入仍算本步成果，只补未完成成员，不重新调用已成功成员`
+                  : failedMemberIds.length === 0
+                    ? "确认成员的成果已齐全，确认后本步直接结算，不重新调用任何成员"
+                    : null;
             statements.push(db.update(schema.planSteps)
-              .set({ ...values, error: reuseNote, replyMessageIds: JSON.stringify(keptReplyIds), replyMessageId: keptReplyIds[keptReplyIds.length - 1] ?? null, failedMemberIds: JSON.stringify(failedMemberIds) })
+              .set({ ...values, error: reuseNote, outputMode, replyMessageIds: JSON.stringify(effectiveKeptReplyIds), replyMessageId: effectiveKeptReplyIds[effectiveKeptReplyIds.length - 1] ?? null, failedMemberIds: JSON.stringify(effectiveFailedMemberIds) })
               .where(and(
                 eq(schema.planSteps.id, existing.id),
                 eq(schema.planSteps.planId, plan.id),
@@ -27297,7 +27504,8 @@ export const Actions = {
       const nextVersion = currentVersion + 1;
       const savingToken = `save:${plan.id}:${currentVersion}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
       const [claimedSaving] = await db.update(schema.planRuns).set({
-        savingToken, savingLeaseExpiresAt: new Date(Date.now() + 60_000), updatedAt: new Date(),
+        savingToken, savingLeaseExpiresAt: new Date(Date.now() + 60_000),
+        savingFromStatus: plan.status, updatedAt: new Date(),
       }).where(and(
         eq(schema.planRuns.id, plan.id),
         eq(schema.planRuns.configVersion, currentVersion),
@@ -27340,15 +27548,17 @@ export const Actions = {
             quotesJson: JSON.stringify(args.steps.flatMap((st) => st.quotes)),
           } : {}),
           status: "awaiting_confirmation", pauseReason: "", configVersion: nextVersion,
-          savingToken: null, savingLeaseExpiresAt: null, updatedAt: new Date(),
+          savingToken: null, savingLeaseExpiresAt: null, savingFromStatus: "", updatedAt: new Date(),
         }).where(and(
           eq(schema.planRuns.id, plan.id),
           eq(schema.planRuns.configVersion, currentVersion),
           eq(schema.planRuns.savingToken, savingToken),
+          eq(schema.planRuns.savingFromStatus, plan.status),
+          eq(schema.planRuns.status, plan.status),
         )).returning({ id: schema.planRuns.id });
-        if (!published) throw new Error("计划保存发布时配置已被另一端改变，这次保存没有生效，请刷新后重新编辑");
+        if (!published) throw new Error("计划保存未发布：保存期间计划已被另一端取消或改变状态，取消决定不被这次保存覆盖。本地编辑稿已保留，请刷新查看当前已发布版本后重新编辑保存");
       } catch (error) {
-        await db.update(schema.planRuns).set({ savingToken: null, savingLeaseExpiresAt: null, updatedAt: new Date() })
+        await db.update(schema.planRuns).set({ savingToken: null, savingLeaseExpiresAt: null, savingFromStatus: "", updatedAt: new Date() })
           .where(and(eq(schema.planRuns.id, plan.id), eq(schema.planRuns.savingToken, savingToken)))
           .catch(() => undefined);
         throw error;
@@ -27386,7 +27596,9 @@ export const Actions = {
         if (args.expectedConfigVersion !== currentVersion) {
           throw new Error(`计划配置已变化：这张确认卡是 v${args.expectedConfigVersion}，当前已是 v${currentVersion}（另一端可能改了成员/模型/工具/材料/预算）。旧卡不能批准新配置，请刷新看清新配置后重新确认。`);
         }
-        if (plan.savingToken) throw new Error("计划正在另一端编辑保存中，请稍后刷新看清新配置再确认");
+        if (plan.savingToken) throw new Error(plan.savingLeaseExpiresAt && plan.savingLeaseExpiresAt.getTime() > Date.now()
+          ? "计划正在另一端编辑保存中，请稍后刷新看清新配置再确认"
+          : "上次计划保存中断未发布（步骤可能已暂存）：请打开编辑计划核对后重新保存发布，不要直接确认；当前已发布版本仍是旧配置");
         // 编辑临时负序号（未归档）= 保存未发布完；0040 历史归档
         // 行（负序号 cancelled/已归档）不挡确认（第四轮审查）。
         const midEditRows = await db.select().from(schema.planSteps)
@@ -27418,23 +27630,50 @@ export const Actions = {
         }).where(eq(schema.planSteps.id, unknown.id));
       } else if (args.action === "resume") {
         if (plan.status !== "paused" && plan.status !== "failed") throw new Error("只有已暂停的计划可以继续");
-        if (plan.savingToken) throw new Error("计划正在另一端编辑保存中，请稍后刷新再继续");
+        if (plan.savingToken) throw new Error(plan.savingLeaseExpiresAt && plan.savingLeaseExpiresAt.getTime() > Date.now()
+          ? "计划正在另一端编辑保存中，请稍后刷新再继续"
+          : "上次计划保存中断未发布：请打开编辑计划核对后重新保存发布，再继续执行");
         const steps = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
         const runningStep = steps.find((st) => st.status === "running");
         if (runningStep) {
           // 未定尝试决定可否重发，不用暂停原因代替证据：手动
           // 暂停时在途步骤同样要核对。
           const state = await planStepDispatchState(ctx, runningStep);
-          if (state.kind === "dispatching") {
+          if (state.kind === "dispatching" || (state.kind === "registered" && !state.needsConfirmNotSent)) {
             throw new Error("这一步派发认领未过期，可能仍在发出中；先点「查询状态」并等认领过期，不要重试以免重复计费");
           }
           if (state.needsConfirmNotSent && !args.confirmNotSent) {
             throw new Error(`${state.detail}。先点「查询状态」核对，确认未发出后再点「确认未发出后重试」`);
           }
+          // 重置同时匹配原尝试号+请求键+运行状态（第五轮审查）：
+          // 两台设备同时继续时只有一个能重置，另一个看到状态已
+          // 变化被拒，不覆盖新尝试、不重复派发。
+          const stepCasWhere = and(
+            eq(schema.planSteps.id, runningStep.id),
+            eq(schema.planSteps.status, "running"),
+            eq(schema.planSteps.attempt, runningStep.attempt ?? 0),
+            runningStep.requestKey
+              ? eq(schema.planSteps.requestKey, runningStep.requestKey)
+              : isNull(schema.planSteps.requestKey),
+          );
           if (state.needsConfirmNotSent && args.confirmNotSent) {
-            await db.update(schema.planSteps).set({ status: "pending", error: null, userMessageId: null, leaseExpiresAt: null, updatedAt: new Date() }).where(eq(schema.planSteps.id, runningStep.id));
+            const [reset] = await db.update(schema.planSteps)
+              .set({ status: "pending", error: null, userMessageId: null, leaseExpiresAt: null, updatedAt: new Date() })
+              .where(stepCasWhere).returning({ id: schema.planSteps.id });
+            if (!reset) throw new Error("这一步状态已在另一端变化（可能已继续或已重发），这次恢复没有生效，请刷新看清状态");
+            // 原尝试登记但未派发的执行一并作废，预留释放、不再等它。
+            if (state.userMessageId !== null) {
+              const staleExecs = await db.select().from(schema.messageExecutions)
+                .where(and(eq(schema.messageExecutions.userMessageId, state.userMessageId), inArray(schema.messageExecutions.status, ["pending", "processing"])));
+              for (const stale of staleExecs) {
+                await settleExecution(ctx, stale.id, "cancelled", { error: "计划恢复时确认原尝试未发出，已作废原登记" });
+              }
+            }
           } else if (state.userMessageId !== null) {
-            await db.update(schema.planSteps).set({ userMessageId: state.userMessageId, error: null, updatedAt: new Date() }).where(eq(schema.planSteps.id, runningStep.id));
+            const [bound] = await db.update(schema.planSteps)
+              .set({ userMessageId: state.userMessageId, error: null, updatedAt: new Date() })
+              .where(stepCasWhere).returning({ id: schema.planSteps.id });
+            if (!bound) throw new Error("这一步状态已在另一端变化，这次恢复没有生效，请刷新看清状态");
           }
         } else {
           const head = steps.find((st) => st.status !== "done" && st.status !== "skipped");
@@ -27453,10 +27692,21 @@ export const Actions = {
             if (msg) await cancelExecutions(ctx, msg, null, "cancelled", "计划已取消");
           }
         }
-        await db.batch([
-          db.update(schema.planSteps).set({ status: "cancelled", updatedAt: new Date() }).where(and(eq(schema.planSteps.planId, plan.id), isNull(schema.planSteps.archivedAt), gt(schema.planSteps.stepIndex, 0), inArray(schema.planSteps.status, ["draft","pending","running","failed"]))),
-          db.update(schema.planRuns).set({ status: "cancelled", pauseReason: "", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), inArray(schema.planRuns.status, ["draft", "awaiting_confirmation", "running", "paused", "failed"]))),
-        ]);
+        // 取消使旧保存失效（第五轮审查）：清 saving 标记并递增
+        // 版本，另一端保存的最终发布因标记/版本/状态不符被拒，
+        // 不会把已取消计划带回待确认。编辑暂存的负序号步骤一并
+        // 取消，归档历史行不动。
+        const [cancelledPlan] = await db.update(schema.planRuns).set({
+          status: "cancelled", pauseReason: "",
+          savingToken: null, savingLeaseExpiresAt: null, savingFromStatus: "",
+          configVersion: (plan.configVersion ?? 1) + 1, updatedAt: new Date(),
+        }).where(and(
+          eq(schema.planRuns.id, plan.id),
+          inArray(schema.planRuns.status, ["draft", "awaiting_confirmation", "running", "paused", "failed"]),
+        )).returning({ id: schema.planRuns.id });
+        if (!cancelledPlan) throw new Error("计划状态已在另一端变化，这次取消没有生效，请刷新看清状态");
+        await db.update(schema.planSteps).set({ status: "cancelled", updatedAt: new Date() })
+          .where(and(eq(schema.planSteps.planId, plan.id), isNull(schema.planSteps.archivedAt), inArray(schema.planSteps.status, ["draft","pending","running","failed"])));
       } else if (args.action === "retryStep") {
         if (!["paused", "running", "failed", "draft"].includes(plan.status)) throw new Error("这个计划当前状态不能重试步骤");
         const steps = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
@@ -27481,7 +27731,9 @@ export const Actions = {
         if (args.expectedConfigVersion !== currentVersion) {
           throw new Error(`计划配置已变化：你看到的是 v${args.expectedConfigVersion}，当前已是 v${currentVersion}，这次追加没有生效，请刷新看清新配置后再追加。`);
         }
-        if (plan.savingToken) throw new Error("计划正在另一端编辑保存中，请稍后刷新再追加预算");
+        if (plan.savingToken) throw new Error(plan.savingLeaseExpiresAt && plan.savingLeaseExpiresAt.getTime() > Date.now()
+          ? "计划正在另一端编辑保存中，请稍后刷新再追加预算"
+          : "上次计划保存中断未发布：请打开编辑计划核对后重新保存发布，再追加预算");
         // 追加预算参与版本比较并递增版本（第四轮审查）：另一端
         // 打开的旧编辑稿保存时会因版本变化被拒绝，不覆盖新额度。
         const [budgetClaimed] = await db.update(schema.planRuns).set({
@@ -27526,7 +27778,11 @@ export const Actions = {
         if (existing) throw new Error("这个计划已有检查点，不用补建");
         if (evidenceIds.length === 0) {
           const steps = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, planRow.id)));
-          evidenceIds = [...new Set(steps.flatMap((st) => parseTargetIds(st.replyMessageIds ?? "[]")))].sort((a, b) => a - b);
+          const candidateIds = [...new Set(steps.flatMap((st) => parseTargetIds(st.replyMessageIds ?? "[]")))].sort((a, b) => a - b);
+          const candidateRows = candidateIds.length > 0
+            ? await db.select({ id: schema.messages.id, supersededAt: schema.messages.supersededAt }).from(schema.messages).where(inArray(schema.messages.id, candidateIds))
+            : [];
+          evidenceIds = candidateRows.filter((row) => row.supersededAt === null).map((row) => row.id).sort((a, b) => a - b);
         }
         if (messageId === null) messageId = evidenceIds[evidenceIds.length - 1] ?? null;
       }

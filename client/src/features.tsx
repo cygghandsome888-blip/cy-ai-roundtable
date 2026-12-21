@@ -1568,6 +1568,9 @@ type PlanStepDraft = {
   locked: boolean;
   partial: boolean;
   status: string;
+  outputMode: "reuse" | "rerun" | null;
+  baseInput: string;
+  legacyUndecided: boolean;
 };
 export function PlanEditor({
   plan,
@@ -1613,8 +1616,17 @@ export function PlanEditor({
       quotes: st.quotes ?? [],
       done: st.status === "done" || st.status === "skipped",
       locked: ["done", "skipped", "running"].includes(st.status),
-      partial: st.status === "failed" && st.replyMessageIds.length > 0,
+      partial: st.replyMessageIds.length > 0 && !["done", "skipped", "running"].includes(st.status),
       status: st.status,
+      outputMode: null,
+      baseInput: JSON.stringify({
+        instruction: st.instruction, modelSelections: st.modelSelections ?? {},
+        toolsEnabled: st.toolsEnabled, skillId: st.skillId ?? null,
+        contextScope: (["full", "member", "question"].includes(st.contextScope) ? st.contextScope : "full"),
+        attachmentIds: st.attachmentIds ?? [],
+        quoteIds: (st.quotes ?? []).map((q) => q.messageId), expectedOutput: st.expectedOutput,
+      }),
+      legacyUndecided: !(st.outputMode ?? "") && (st.error ?? "").includes("旧产出仍复用"),
     }));
   const [title, setTitle] = useState(plan.title);
   const [budget, setBudget] = useState(
@@ -1672,7 +1684,7 @@ export function PlanEditor({
         expectedConfigVersion: baseVersion,
         title: title.trim() || plan.title,
         budgetTokens: budget.trim() === "" ? null : Math.max(0, Math.round(Number(budget) * 1000)),
-        steps: steps.map(({ done: _done, locked: _locked, partial: _partial, status: _status, ...rest }) => rest),
+        steps: steps.map(({ done: _done, locked: _locked, partial: _partial, status: _status, baseInput: _baseInput, legacyUndecided: _legacy, ...rest }) => rest),
       }),
     onSuccess: () => {
       onSaved();
@@ -1700,7 +1712,7 @@ export function PlanEditor({
     <Sheet label="编辑计划" onClose={onClose}>
       <h2 className="font-display text-xl font-semibold">编辑计划</h2>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-        保存后回到待确认（配置 v{baseVersion} → v{baseVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份。已完成与正在执行的步骤锁定保留、不会重复执行；部分成功步骤按最新成员名单重算待执行：换人只派新人，移除失败成员且成果齐全直接结算，改指令/模型/材料时旧产出仍复用并会明示（不认可在计划卡整步重跑）。
+        保存后回到待确认（配置 v{baseVersion} → v{baseVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份。已完成与正在执行的步骤锁定保留、不会重复执行；部分成功步骤按最新成员名单重算待执行：换人只派新人，移除失败成员且成果齐全直接结算；改指令/模型/材料且已有成功产出时，要先选保留旧成果只补未完成、或按新指令重跑全部成员。
       </p>
       {remoteChanged && (
         <div role="alert" className="mt-3 rounded-2xl bg-[var(--warn-bg)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[var(--warn)]">
@@ -1713,6 +1725,11 @@ export function PlanEditor({
       {plan.saving && !remoteChanged && (
         <p role="status" className="mt-3 rounded-2xl bg-[var(--surface-alt)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
           计划正在另一端保存中，保存完成前确认与再次保存都会被拦截，稍后刷新看清新配置。
+        </p>
+      )}
+      {plan.savingStale && !remoteChanged && (
+        <p role="alert" className="mt-3 rounded-2xl bg-[var(--warn-bg)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[var(--warn)]">
+          上次保存中断未发布（步骤可能已暂存、已发布版本仍是旧配置）。请在这里核对步骤后重新保存发布，不要直接确认旧卡。
         </p>
       )}
       <label className="mt-4 block">
@@ -1729,7 +1746,7 @@ export function PlanEditor({
         {steps.map((step, index) => (
           <div key={index} className="rounded-2xl border border-[var(--border)] px-3.5 py-3">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.status === "running" ? "（正在执行，锁定）" : step.done ? "（已完成，保留）" : step.partial ? "（部分成功：按最新名单只补未成功成员；改指令/模型/材料旧产出仍复用并明示）" : ""}</span>
+              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.status === "running" ? "（正在执行，锁定）" : step.done ? "（已完成，保留）" : step.partial ? "（已有成功产出：按最新名单只补未成功成员；改输入需选旧成果处置）" : ""}</span>
               <span className="flex-1" />
               {!step.locked && (
                 <>
@@ -1801,6 +1818,26 @@ export function PlanEditor({
               <p className="mt-2 text-[12.5px] text-[var(--dim)]">绑定材料：附件 {step.attachmentIds.length} 个 · 引用 {step.quotes.length} 条（确认后本步携带）</p>
             )}
             <input {...FIELDS.updatePlan.steps.expectedOutput} aria-label={`第 ${index + 1} 步预计产物`} disabled={step.locked} value={step.expectedOutput} onChange={(e) => patch(index, { expectedOutput: e.target.value })} placeholder="预计产物（交付物）" className={`${inputClass} mt-2 disabled:opacity-60`} />
+            {step.partial && !step.locked && (step.legacyUndecided || step.baseInput !== JSON.stringify({
+              instruction: step.instruction, modelSelections: step.modelSelections,
+              toolsEnabled: step.toolsEnabled, skillId: step.skillId,
+              contextScope: step.contextScope, attachmentIds: step.attachmentIds,
+              quoteIds: step.quotes.map((q) => q.messageId), expectedOutput: step.expectedOutput,
+            })) && (
+              <div role="group" aria-label={`第 ${index + 1} 步旧成果处置`} className="mt-2 rounded-xl bg-[var(--warn-bg)] px-3 py-2">
+                <p className="text-[12.5px] leading-relaxed text-[var(--warn)]">指令/模型/材料已改且已有成功产出，保存前选一种处置（随新版本保存，确认卡会明示）：</p>
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  <button type="button" aria-label={`第 ${index + 1} 步保留旧成果，只补未完成成员`} aria-pressed={step.outputMode === "reuse"}
+                    onClick={() => patch(index, { outputMode: "reuse" })} className={chip(step.outputMode === "reuse")}>
+                    保留旧成果，只补未完成
+                  </button>
+                  <button type="button" aria-label={`第 ${index + 1} 步按新指令重新执行全部成员`} aria-pressed={step.outputMode === "rerun"}
+                    onClick={() => patch(index, { outputMode: "rerun" })} className={chip(step.outputMode === "rerun")}>
+                    按新指令重跑全部成员
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -1808,7 +1845,7 @@ export function PlanEditor({
         onClick={() => setSteps((prev) => {
           const last = prev[prev.length - 1];
           const inheritedScope = (["full", "member", "question"].includes(plan.contextScope) ? plan.contextScope : last?.contextScope ?? "full") as PlanStepDraft["contextScope"];
-          return [...prev, { id: null, title: `第 ${prev.length + 1} 步`, instruction: "", memberIds: last?.memberIds ?? [], toolsEnabled: last?.toolsEnabled ?? false, expectedOutput: "结论先行，交付物单独成块可直接取用", modelSelections: last?.modelSelections ?? {}, skillId: null, skillAuto: true, contextScope: inheritedScope, attachmentIds: [], quotes: [], done: false, locked: false, partial: false, status: "draft" }];
+          return [...prev, { id: null, title: `第 ${prev.length + 1} 步`, instruction: "", memberIds: last?.memberIds ?? [], toolsEnabled: last?.toolsEnabled ?? false, expectedOutput: "结论先行，交付物单独成块可直接取用", modelSelections: last?.modelSelections ?? {}, skillId: null, skillAuto: true, contextScope: inheritedScope, attachmentIds: [], quotes: [], done: false, locked: false, partial: false, status: "draft", outputMode: null, baseInput: "", legacyUndecided: false }];
         })}
         className="mt-3 rounded-full border border-[var(--border)] px-4 py-2 text-[13.5px] font-medium hover:bg-[var(--surface-alt)] disabled:opacity-50">
         + 手动加一步
@@ -1819,6 +1856,16 @@ export function PlanEditor({
           onClick={() => {
             if (steps.some((st) => !st.title.trim() || !st.instruction.trim() || st.memberIds.length === 0)) {
               setError("每步都要有标题、指令和至少一位成员");
+              return;
+            }
+            const undecided = steps.findIndex((st) => st.partial && !st.locked && !st.outputMode && (st.legacyUndecided || st.baseInput !== JSON.stringify({
+              instruction: st.instruction, modelSelections: st.modelSelections,
+              toolsEnabled: st.toolsEnabled, skillId: st.skillId,
+              contextScope: st.contextScope, attachmentIds: st.attachmentIds,
+              quoteIds: st.quotes.map((q) => q.messageId), expectedOutput: st.expectedOutput,
+            })));
+            if (undecided >= 0) {
+              setError(`第 ${undecided + 1} 步改了输入且已有成功产出：请先选「保留旧成果，只补未完成」或「按新指令重跑全部成员」再保存`);
               return;
             }
             setError("");

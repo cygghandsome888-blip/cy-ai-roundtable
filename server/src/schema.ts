@@ -1145,6 +1145,9 @@ export const messageExecutions = sqliteTable("message_executions", {
   // 一条执行记录，imageCount 单列次数；无可比 usage 时
   // actualTotalTokens 为空并标估算，不报零成本。
   imageCount: integer("image_count").notNull().default(0),
+  // 计划记账只入一次（第五轮审查）：settle/推进/生图三条路径都
+  // 先 CAS 认领 plan_counted_at，认领到的才累加 plan actualTokens。
+  planCountedAt: integer("plan_counted_at", { mode: "timestamp_ms" }),
   planId: integer("plan_id"),
   planStepId: integer("plan_step_id"),
   chainStepId: integer("chain_step_id"),
@@ -1232,6 +1235,9 @@ export const planRuns = sqliteTable("plan_runs", {
   // 不会确认到主表新、步骤旧的混合版本。
   savingToken: text("saving_token"),
   savingLeaseExpiresAt: integer("saving_lease_expires_at", { mode: "timestamp_ms" }),
+  // 保存认领时的原状态（第五轮审查）：发布必须同时匹配原状态+
+  // 版本+保存标记；取消会清标记，旧保存发布不覆盖取消决定。
+  savingFromStatus: text("saving_from_status").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
@@ -1264,6 +1270,9 @@ export const planSteps = sqliteTable("plan_steps", {
   // 全部移交；failedMemberIds 记录未回复成员，重试只补他们。
   replyMessageIds: text("reply_message_ids").notNull().default("[]"),
   failedMemberIds: text("failed_member_ids").notNull().default("[]"),
+  // 改输入后旧成果处置（第五轮审查）：'' 未选 / reuse 保留旧成果
+  // 只补未完成 / rerun 按新指令重跑全部，随配置版本一起保存。
+  outputMode: text("output_mode").notNull().default(""),
   // 中断恢复（审查 09）：尝试编号+稳定请求键+认领有效期。
   attempt: integer("attempt").notNull().default(0),
   // 历史归档行（第四轮审查）：0040 把重复步骤改负序号 cancelled

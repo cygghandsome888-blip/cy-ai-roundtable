@@ -160,10 +160,10 @@ const userMessagesWith = (text) => rows("SELECT * FROM messages WHERE session_id
   });
   await Actions.updatePlan.handler(ctx, {
     planId, expectedConfigVersion: 1, title: "改指令复用",
-    steps: [stepDraft({ id: stepId, instruction: "新指令", memberIds: [hostId, otherId] })],
+    steps: [stepDraft({ id: stepId, instruction: "新指令", memberIds: [hostId, otherId], outputMode: "reuse" })],
   });
   assert(JSON.parse(stepRow(stepId).reply_message_ids).includes(replyId), "P0-1 改指令保留可复用旧产出");
-  assert(String(stepRow(stepId).error).includes("旧产出仍复用") && String(stepRow(stepId).error).includes("整步重跑"), "P0-1 改指令明示旧产出基于旧输入及整步重跑入口");
+  assert(String(stepRow(stepId).error).includes("已选择保留旧成果") && String(stepRow(stepId).error).includes("只补未完成"), "P0-1 改指令选保留后明示旧产出基于旧输入只补未完成");
   assert(JSON.parse(stepRow(stepId).failed_member_ids).join() === String(otherId), "P0-1 改指令后只补未成功成员");
 }
 

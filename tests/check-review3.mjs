@@ -154,7 +154,7 @@ sqlite.exec(`INSERT INTO plan_steps (plan_id, step_index, title, instruction, me
 const partialStepId = row("SELECT id FROM plan_steps WHERE plan_id=?", partialPlanId).id;
 const { plan: partialEdited } = await Actions.updatePlan.handler(ctx, {
   planId: partialPlanId, expectedConfigVersion: 1,
-  steps: [stepDraft({ id: partialStepId, title: "双人步", instruction: "双人指令改", memberIds: [hostId, otherId] })],
+  steps: [stepDraft({ id: partialStepId, title: "双人步", instruction: "双人指令改", memberIds: [hostId, otherId], outputMode: "reuse" })],
 });
 const partialAfter = row("SELECT * FROM plan_steps WHERE id=?", partialStepId);
 assert(JSON.parse(partialAfter.reply_message_ids).includes(partialReplyId), "编辑后部分成功产出保留");

@@ -15172,7 +15172,7 @@ return true;
                         {plan.budgetTokens !== null ? ` · 计划预算 ${Math.round(plan.budgetTokens / 1000)}k（已用约 ${Math.round(plan.actualTokens / 1000)}k、剩约 ${Math.max(0, Math.round((plan.budgetTokens - plan.actualTokens) / 1000))}k）` : " · 计划未设上限"}
                         {plan.sessionBudgetTokens !== null ? ` · 会话预算 ${Math.round(plan.sessionBudgetTokens / 1000)}k（已用约 ${Math.round(plan.sessionUsedTokens / 1000)}k${plan.sessionReservedTokens > 0 ? `、预留约 ${Math.round(plan.sessionReservedTokens / 1000)}k` : ""}、剩约 ${Math.max(0, Math.round((plan.sessionBudgetTokens - plan.sessionUsedTokens - plan.sessionReservedTokens) / 1000))}k）` : " · 会话未设预算"}
                         {(plan.attachmentIds.length > 0 || plan.quotes.length > 0) ? ` · 绑定附件 ${plan.attachmentIds.length} 个/引用 ${plan.quotes.length} 条` : ""}
-                        {plan.saving ? " · 另一端保存中，确认暂不可用" : ""}
+                        {plan.saving ? " · 另一端保存中，确认暂不可用" : plan.savingStale ? " · 上次保存中断未发布：打开编辑计划核对后重新保存，不要直接确认" : ""}
                         {plan.archivedStepCount > 0 ? ` · 另有 ${plan.archivedStepCount} 条历史归档步骤（不执行）` : ""}
                       </span></p>
                       {plan.steps.map((step) => (
@@ -15183,6 +15183,7 @@ return true;
                           {step.skillId !== null ? ` · 技能 ${(state.data?.skills ?? []).find((sk) => sk.id === step.skillId)?.name ?? `#${step.skillId}`}` : ""}
                           {step.contextScope ? ` · ${step.contextScope === "full" ? "完整会话" : step.contextScope === "member" ? "仅相关" : "仅问题"}` : ""}
                           {" · "}{step.status === "done" ? `已完成（${step.replyMessageIds.length} 条产出）` : step.status === "failed" ? `失败（待补 ${step.failedMemberIds.length} 位成员）` : step.status}
+                          {step.outputMode === "rerun" ? " · 已选按新指令重跑全部成员（旧产出不移交）" : step.outputMode === "reuse" ? " · 已选保留旧成果，只补未完成成员" : ""}
                           {" · "}预计产物：{step.expectedOutput}
                           {step.error ? ` · ${step.error}` : ""}
                           <details className="mt-0.5">
@@ -15192,7 +15193,7 @@ return true;
                         </p>
                       ))}
                       <div className="mt-2 flex flex-wrap gap-2">
-                        {plan.status === "awaiting_confirmation" && <button type="button" aria-label="确认执行计划" disabled={controlPlan.isPending || plan.saving} onClick={() => controlPlan.mutate({ planId: plan.id, action: "confirm", expectedConfigVersion: plan.configVersion })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">{plan.saving ? "保存中…" : "确认执行"}</button>}
+                        {plan.status === "awaiting_confirmation" && <button type="button" aria-label="确认执行计划" disabled={controlPlan.isPending || plan.saving || plan.savingStale} onClick={() => controlPlan.mutate({ planId: plan.id, action: "confirm", expectedConfigVersion: plan.configVersion })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">{plan.saving ? "保存中…" : plan.savingStale ? "保存中断，先重新保存" : "确认执行"}</button>}
                         {plan.status === "running" && <button type="button" aria-label="暂停计划后续步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "pause" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">暂停后续</button>}
                         {(plan.status === "paused" || plan.status === "failed") && (plan.pauseReason === "unknown_result" || plan.steps.some((st) => st.status === "running")) && (
                           <>
@@ -15230,7 +15231,7 @@ return true;
                           </>
                           );
                         })()}
-                        {plan.budgetTokens !== null && <button type="button" aria-label="追加计划预算" disabled={controlPlan.isPending || plan.saving} onClick={() => controlPlan.mutate({ planId: plan.id, action: "addBudget", expectedConfigVersion: plan.configVersion })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">追加 100k 预算</button>}
+                        {plan.budgetTokens !== null && <button type="button" aria-label="追加计划预算" disabled={controlPlan.isPending || plan.saving || plan.savingStale} onClick={() => controlPlan.mutate({ planId: plan.id, action: "addBudget", expectedConfigVersion: plan.configVersion })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">追加 100k 预算</button>}
                         {plan.status !== "done" && <button type="button" aria-label="取消计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "cancel" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] text-[var(--danger)] disabled:opacity-50">取消计划</button>}
                       </div>
                     </div>
