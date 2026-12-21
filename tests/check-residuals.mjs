@@ -157,7 +157,7 @@ const waitFor = async (fn, msg) => {
 };
 const simulateReply = async (stepId) => {
   // 后台推进可能与 controlPlan 的推进并发认领步骤，等派发写回。
-  await waitFor(() => stepRow(stepId).user_message_id, `步骤 ${stepId} 派发写回`);
+  await waitFor(() => stepRow(stepId).user_message_id && row("SELECT id FROM message_executions WHERE user_message_id=?", stepRow(stepId).user_message_id), `步骤 ${stepId} 派发写回`);
   const step = stepRow(stepId);
   assert(step.user_message_id, `步骤 ${stepId} 已派发有 userMessageId`);
   sqlite.exec(
@@ -198,6 +198,7 @@ const plan2 = mkPlan("计划二", "running");
 const p2s1 = mkStep(plan2, 1, "failed", "门指令一");
 const p2s2 = mkStep(plan2, 2, "pending", "门指令二");
 await Actions.controlPlan.handler(ctx, { planId: plan2, action: "addBudget", stepId: null, addTokens: 1000 });
+await Actions.syncDirect.handler(ctx, {}).catch(() => undefined);
 assert(planRow(plan2).status === "paused", "中间步 failed 时计划落回 paused");
 assert(stepRow(p2s2).status === "pending" && userMsgsWith("门指令二").length === 0, "后面的 pending 没被跳步先发");
 await Actions.controlPlan.handler(ctx, { planId: plan2, action: "addBudget", stepId: null, addTokens: 100000 });

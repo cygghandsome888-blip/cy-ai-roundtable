@@ -146,7 +146,8 @@ await Actions.syncDirect.handler(ctx, {}).catch(() => undefined);
 const stuck = row("SELECT * FROM plan_runs WHERE id=?", stuckPlan);
 assert(stuck.status === "paused" && stuck.pause_reason === "unknown_result", "09 派发中断过期暂停为结果未知，不自动重发");
 assert(rows("SELECT id FROM messages WHERE content LIKE '%中断指令%'").length === 0, "09 未知结果没有自动重发消息");
-await Actions.controlPlan.handler(ctx, { planId: stuckPlan, action: "resume", stepId: null, addTokens: 1000, rerunAll: false });
+await Actions.controlPlan.handler(ctx, { planId: stuckPlan, action: "checkUnknown", stepId: null, addTokens: 1000, rerunAll: false });
+await Actions.controlPlan.handler(ctx, { planId: stuckPlan, action: "resume", stepId: null, addTokens: 1000, rerunAll: false, confirmNotSent: true });
 await waitFor(() => rows("SELECT id FROM messages WHERE content LIKE '%中断指令%'").length === 1, "核对后重发一次");
 assert(rows("SELECT id FROM messages WHERE content LIKE '%中断指令%'").length === 1, "09 用户核对继续后只重发一次（新尝试）");
 

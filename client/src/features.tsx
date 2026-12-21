@@ -1552,6 +1552,7 @@ export function DiscussionSheet({
 // 版本并回到待确认，执行按确认版本快照派发。不做 AI 自动拆解。
 export type Plan = State["plans"][number];
 type PlanStepDraft = {
+  id: number | null;
   title: string;
   instruction: string;
   memberIds: number[];
@@ -1564,6 +1565,9 @@ type PlanStepDraft = {
   attachmentIds: number[];
   quotes: { messageId: number; senderName: string; excerpt: string }[];
   done: boolean;
+  locked: boolean;
+  partial: boolean;
+  status: string;
 };
 export function PlanEditor({
   plan,
@@ -1585,6 +1589,7 @@ export function PlanEditor({
   );
   const [steps, setSteps] = useState<PlanStepDraft[]>(() =>
     plan.steps.map((st) => ({
+      id: st.id,
       title: st.title,
       instruction: st.instruction,
       memberIds: st.memberIds,
@@ -1599,6 +1604,9 @@ export function PlanEditor({
       attachmentIds: st.attachmentIds ?? [],
       quotes: st.quotes ?? [],
       done: st.status === "done" || st.status === "skipped",
+      locked: ["done", "skipped", "running"].includes(st.status),
+      partial: st.status === "failed" && st.replyMessageIds.length > 0,
+      status: st.status,
     })),
   );
   const [error, setError] = useState("");
@@ -1606,9 +1614,10 @@ export function PlanEditor({
     mutationFn: () =>
       api.updatePlan({
         planId: plan.id,
+        expectedConfigVersion: plan.configVersion,
         title: title.trim() || plan.title,
         budgetTokens: budget.trim() === "" ? null : Math.max(0, Math.round(Number(budget) * 1000)),
-        steps: steps.map(({ done: _done, ...rest }) => rest),
+        steps: steps.map(({ done: _done, locked: _locked, partial: _partial, status: _status, ...rest }) => rest),
       }),
     onSuccess: () => {
       onSaved();
@@ -1623,7 +1632,7 @@ export function PlanEditor({
       const next = [...prev];
       const target = index + delta;
       if (target < 0 || target >= next.length) return prev;
-      if (next[index]?.done || next[target]?.done) return prev;
+      if (next[index]?.locked || next[target]?.locked) return prev;
       const [item] = next.splice(index, 1);
       if (item) next.splice(target, 0, item);
       return next;
@@ -1636,7 +1645,7 @@ export function PlanEditor({
     <Sheet label="编辑计划" onClose={onClose}>
       <h2 className="font-display text-xl font-semibold">编辑计划</h2>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-        保存后回到待确认（配置 v{plan.configVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份；执行前配置变化会停下等你重新确认。已完成步骤保留不重跑。
+        保存后回到待确认（配置 v{plan.configVersion} → v{plan.configVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份；另一端改过配置时旧版本保存会被拒绝。已完成与正在执行的步骤锁定保留、不会重复执行；部分成功步骤保留已成功产出，只补失败成员（整步重跑在计划卡单独确认）。
       </p>
       <label className="mt-4 block">
         <span className="text-[13px] font-medium text-[var(--dim)]">计划标题</span>
@@ -1652,9 +1661,9 @@ export function PlanEditor({
         {steps.map((step, index) => (
           <div key={index} className="rounded-2xl border border-[var(--border)] px-3.5 py-3">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.done ? "（已完成，保留）" : ""}</span>
+              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.status === "running" ? "（正在执行，锁定）" : step.done ? "（已完成，保留）" : step.partial ? "（部分成功，产出保留，只补失败成员）" : ""}</span>
               <span className="flex-1" />
-              {!step.done && (
+              {!step.locked && (
                 <>
                   <button type="button" aria-label={`第 ${index + 1} 步上移`} onClick={() => move(index, -1)} className={chip(false)}>上移</button>
                   <button type="button" aria-label={`第 ${index + 1} 步下移`} onClick={() => move(index, 1)} className={chip(false)}>下移</button>
@@ -1662,14 +1671,14 @@ export function PlanEditor({
                 </>
               )}
             </div>
-            <input {...FIELDS.updatePlan.steps.title} aria-label={`第 ${index + 1} 步标题`} disabled={step.done} value={step.title} onChange={(e) => patch(index, { title: e.target.value })} className={`${inputClass} mt-2 disabled:opacity-60`} />
-            <textarea {...FIELDS.updatePlan.steps.instruction} aria-label={`第 ${index + 1} 步指令`} disabled={step.done} rows={3} value={step.instruction} onChange={(e) => patch(index, { instruction: e.target.value })} className={`${inputClass} mt-2 resize-y disabled:opacity-60`} />
+            <input {...FIELDS.updatePlan.steps.title} aria-label={`第 ${index + 1} 步标题`} disabled={step.locked} value={step.title} onChange={(e) => patch(index, { title: e.target.value })} className={`${inputClass} mt-2 disabled:opacity-60`} />
+            <textarea {...FIELDS.updatePlan.steps.instruction} aria-label={`第 ${index + 1} 步指令`} disabled={step.locked} rows={3} value={step.instruction} onChange={(e) => patch(index, { instruction: e.target.value })} className={`${inputClass} mt-2 resize-y disabled:opacity-60`} />
             <p className="mt-2 text-[12.5px] font-medium text-[var(--dim)]">成员（只派确认成员，不自动改派）</p>
             <div className="mt-1 flex flex-wrap gap-1.5">
               {eligible.map((member) => {
                 const active = step.memberIds.includes(member.id);
                 return (
-                  <button key={member.id} type="button" disabled={step.done} aria-label={`${active ? "取消" : "选择"} ${member.name} 执行第 ${index + 1} 步`} aria-pressed={active}
+                  <button key={member.id} type="button" disabled={step.locked} aria-label={`${active ? "取消" : "选择"} ${member.name} 执行第 ${index + 1} 步`} aria-pressed={active}
                     onClick={() => patch(index, { memberIds: active ? step.memberIds.filter((id) => id !== member.id) : [...step.memberIds, member.id] })}
                     className={`${chip(active)} disabled:opacity-60`}>
                     {member.name}{member.enabled ? "" : "（停用）"}
@@ -1684,7 +1693,7 @@ export function PlanEditor({
               return (
                 <label key={id} className="mt-2 flex items-center gap-2 text-[13px] text-[var(--dim)]">
                   {member.name} 模型
-                  <select aria-label={`${member.name} 第 ${index + 1} 步模型`} disabled={step.done}
+                  <select aria-label={`${member.name} 第 ${index + 1} 步模型`} disabled={step.locked}
                     value={step.modelSelections[String(id)] ?? member.selectedModel}
                     onChange={(e) => patch(index, { modelSelections: { ...step.modelSelections, [String(id)]: e.target.value } })}
                     className="min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[13px] text-[var(--text)]">
@@ -1696,15 +1705,22 @@ export function PlanEditor({
               );
             })}
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              <button type="button" disabled={step.done} aria-label={`第 ${index + 1} 步工具${step.toolsEnabled ? "关" : "开"}`} aria-pressed={step.toolsEnabled} onClick={() => patch(index, { toolsEnabled: !step.toolsEnabled })} className={`${chip(step.toolsEnabled)} disabled:opacity-60`}>
+              <button type="button" disabled={step.locked} aria-label={`第 ${index + 1} 步工具${step.toolsEnabled ? "关" : "开"}`} aria-pressed={step.toolsEnabled} onClick={() => patch(index, { toolsEnabled: !step.toolsEnabled })} className={`${chip(step.toolsEnabled)} disabled:opacity-60`}>
                 工具{step.toolsEnabled ? "开" : "关"}
               </button>
               {(["full", "member", "question"] as const).map((scope) => (
-                <button key={scope} type="button" disabled={step.done} aria-label={`第 ${index + 1} 步上下文 ${scope === "full" ? "完整会话" : scope === "member" ? "仅相关" : "仅问题"}`} aria-pressed={step.contextScope === scope} onClick={() => patch(index, { contextScope: scope })} className={`${chip(step.contextScope === scope)} disabled:opacity-60`}>
+                <button key={scope} type="button" disabled={step.locked} aria-label={`第 ${index + 1} 步上下文 ${scope === "full" ? "完整会话" : scope === "member" ? "仅相关" : "仅问题"}`} aria-pressed={step.contextScope === scope} onClick={() => patch(index, { contextScope: scope })} className={`${chip(step.contextScope === scope)} disabled:opacity-60`}>
                   {scope === "full" ? "完整会话" : scope === "member" ? "仅相关" : "仅问题"}
                 </button>
               ))}
-              <select aria-label={`第 ${index + 1} 步技能`} disabled={step.done} value={step.skillId ?? ""}
+              {(() => {
+                const rank = { question: 0, member: 1, full: 2 } as const;
+                const planScope = (["full", "member", "question"].includes(plan.contextScope) ? plan.contextScope : "full") as keyof typeof rank;
+                return rank[step.contextScope] > rank[planScope] ? (
+                  <span role="alert" className="rounded-full bg-[var(--warn-bg)] px-2.5 py-1 text-[12.5px] font-medium text-[var(--warn)]">范围比计划原定（{planScope === "full" ? "完整会话" : planScope === "member" ? "仅相关" : "仅问题"}）更宽，会带更多历史</span>
+                ) : null;
+              })()}
+              <select aria-label={`第 ${index + 1} 步技能`} disabled={step.locked} value={step.skillId ?? ""}
                 onChange={(e) => patch(index, { skillId: e.target.value ? Number(e.target.value) : null, skillAuto: e.target.value ? false : true })}
                 className="rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[13px] text-[var(--text)]">
                 <option value="">技能自动匹配</option>
@@ -1716,12 +1732,16 @@ export function PlanEditor({
             {(step.attachmentIds.length > 0 || step.quotes.length > 0) && (
               <p className="mt-2 text-[12.5px] text-[var(--dim)]">绑定材料：附件 {step.attachmentIds.length} 个 · 引用 {step.quotes.length} 条（确认后本步携带）</p>
             )}
-            <input {...FIELDS.updatePlan.steps.expectedOutput} aria-label={`第 ${index + 1} 步预计产物`} disabled={step.done} value={step.expectedOutput} onChange={(e) => patch(index, { expectedOutput: e.target.value })} placeholder="预计产物（交付物）" className={`${inputClass} mt-2 disabled:opacity-60`} />
+            <input {...FIELDS.updatePlan.steps.expectedOutput} aria-label={`第 ${index + 1} 步预计产物`} disabled={step.locked} value={step.expectedOutput} onChange={(e) => patch(index, { expectedOutput: e.target.value })} placeholder="预计产物（交付物）" className={`${inputClass} mt-2 disabled:opacity-60`} />
           </div>
         ))}
       </div>
       <button type="button" aria-label="手动加一步" disabled={steps.length >= 12}
-        onClick={() => setSteps((prev) => [...prev, { title: `第 ${prev.length + 1} 步`, instruction: "", memberIds: prev[prev.length - 1]?.memberIds ?? [], toolsEnabled: false, expectedOutput: "结论先行，交付物单独成块可直接取用", modelSelections: {}, skillId: null, skillAuto: true, contextScope: "full", attachmentIds: [], quotes: [], done: false }])}
+        onClick={() => setSteps((prev) => {
+          const last = prev[prev.length - 1];
+          const inheritedScope = (["full", "member", "question"].includes(plan.contextScope) ? plan.contextScope : last?.contextScope ?? "full") as PlanStepDraft["contextScope"];
+          return [...prev, { id: null, title: `第 ${prev.length + 1} 步`, instruction: "", memberIds: last?.memberIds ?? [], toolsEnabled: last?.toolsEnabled ?? false, expectedOutput: "结论先行，交付物单独成块可直接取用", modelSelections: last?.modelSelections ?? {}, skillId: null, skillAuto: true, contextScope: inheritedScope, attachmentIds: [], quotes: [], done: false, locked: false, partial: false, status: "draft" }];
+        })}
         className="mt-3 rounded-full border border-[var(--border)] px-4 py-2 text-[13.5px] font-medium hover:bg-[var(--surface-alt)] disabled:opacity-50">
         + 手动加一步
       </button>

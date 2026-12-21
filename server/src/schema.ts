@@ -361,6 +361,9 @@ export const messages = sqliteTable("messages", {
   requestHash: text("request_hash").notNull().default(""),
   chainStepId: integer("chain_step_id"),
   chainAttempt: integer("chain_attempt"),
+  // 讨论插话/话题绑定本场讨论（第三轮审查）：topic 范围只带
+  // 本场插话，旧插话无归属默认不加入下一场。
+  discussionId: integer("discussion_id"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date())
@@ -372,6 +375,7 @@ export const messages = sqliteTable("messages", {
     uniqueIndex("messages_client_request_unique").on(table.sessionId, table.clientRequestKey).where(sql`${table.clientRequestKey} IS NOT NULL`),
     index("messages_host_status_idx").on(table.hostStatus, table.id),
     index("messages_session_host_idx").on(table.sessionId, table.hostStatus, table.id),
+    index("messages_discussion_idx").on(table.discussionId, table.id),
   ]);
 
 // 审批中心： items the manager writes when a member needs Wang's approval
@@ -623,6 +627,10 @@ export const attachments = sqliteTable("attachments", {
   // 之后所有端打开即见首帧缩略图（Muse 原生效果），不必等
   // 视频本体下载解码。为空表示还没生成过。
   posterBlobKey: text("poster_blob_key"),
+  // 计划材料独立持久引用（第三轮审查）：待确认/未结束计划引用
+  // 的附件不被维护回收；重试时按此引用克隆同一组原始文件。
+  planId: integer("plan_id"),
+  planStepId: integer("plan_step_id"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date())
@@ -631,6 +639,7 @@ export const attachments = sqliteTable("attachments", {
     index("attachments_session_idx").on(table.sessionId, table.id),
     index("attachments_blob_key_idx").on(table.blobKey),
     index("attachments_claim_key_idx").on(table.claimKey),
+    index("attachments_plan_idx").on(table.planId, table.planStepId, table.id),
   ]);
 
 // 全局「圆桌背景」（单行 id=1，类似 CLAUDE.md）：跨会话自动注入
@@ -1127,6 +1136,8 @@ export const messageExecutions = sqliteTable("message_executions", {
   actualInputTokens: integer("actual_input_tokens"),
   actualOutputTokens: integer("actual_output_tokens"),
   actualTotalTokens: integer("actual_total_tokens"),
+  // 无真实 usage 时按预留估算结算并如实标记（第三轮审查）。
+  usageEstimated: integer("usage_estimated", { mode: "boolean" }).notNull().default(false),
   planId: integer("plan_id"),
   planStepId: integer("plan_step_id"),
   chainStepId: integer("chain_step_id"),
@@ -1206,6 +1217,9 @@ export const planRuns = sqliteTable("plan_runs", {
   contextScope: text("context_scope").notNull().default(""),
   skillId: integer("skill_id"),
   skillAuto: integer("skill_auto", { mode: "boolean" }).notNull().default(true),
+  actualEstimated: integer("actual_estimated", { mode: "boolean" }).notNull().default(false),
+  // 自动检查点创建失败留痕（第三轮审查）：界面可补建，不静默吞错。
+  checkpointError: text("checkpoint_error").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
@@ -1246,6 +1260,7 @@ export const planSteps = sqliteTable("plan_steps", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
   index("plan_steps_plan_idx").on(table.planId, table.stepIndex, table.id),
+  uniqueIndex("plan_steps_plan_step_unique").on(table.planId, table.stepIndex).where(sql`${table.stepIndex} > 0`),
 ]);
 
 // 检查点：记录被采纳结论/摘要版本/分支点/图片版本。回滚只恢复
