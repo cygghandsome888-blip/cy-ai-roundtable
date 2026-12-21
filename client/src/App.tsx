@@ -7306,12 +7306,24 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
   // 预取期间不与字节下载双路抢带宽）。
   const [directActive, setDirectActive] = useState(false);
   const [mseFallbackTick, setMseFallbackTick] = useState(0);
+  // Hub 直链流式播放小范围测试（2026-12-20）：默认关、现状
+  // 播放链不变；点「Hub 直链测试」才把这一个视频同步到 Hub
+  // 媒体库并以 60 秒下载票据直链 Range 边下边播，失败/超时
+  // 自动回退原阶梯。票据中途过期断流自动续票一次恢复进度。
+  const [hubStreamUrl, setHubStreamUrl] = useState<string | null>(null);
+  const [hubTestState, setHubTestState] = useState<
+    "idle" | "preparing" | "playing" | "failed"
+  >("idle");
+  const [hubTestNote, setHubTestNote] = useState("");
+  const hubPreparedAtRef = useRef(0);
+  const hubRetriedRef = useRef(false);
+  const hubResumeTimeRef = useRef(0);
   // 播放路线阶梯（2026-12-20 媒体加载优化）：
   // - Apple WebKit：MSE 渐进喂段，init+前几段到齐即播；
   // - 其余端：直链渐进（浏览器 Range/流式）先播，失败再
   //   下载字节走 Blob→MSE→data；字节已在本地时直接 Blob。
   // 解码失败逐级降级，全失败才提示下载。
-  type MediaRoute = "mse" | "blob" | "data" | "direct";
+  type MediaRoute = "mse" | "blob" | "data" | "direct" | "hub";
   const preferredRoute: MediaRoute =
     mediaKind === "video" &&
     isAppleWebKitDevice() &&
@@ -7445,6 +7457,9 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
       .catch((error: unknown) => {
         // 卸载取消：不切直链、不写 routeErrors、不 setState 折腾。
         if (isAbortError(error)) return;
+        // Hub 直链测试播放中：后台字节预取失败不许劫持路线，
+        // 直链自己失败时由 handleMediaError 回退阶梯。
+        if (routeRef.current === "hub") return;
         mseSessionRef.current?.cancel();
         mseSessionRef.current = null;
         // 取字节全失败才退直链，且把失败原因留痕——此前静默
@@ -7724,13 +7739,15 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
   const posterWidthClass =
     aspect >= 1 ? "w-full max-w-[420px]" : "w-[min(300px,100%)]";
   const src =
-    route === "direct"
-      ? attachment.url
-      : route === "blob"
-        ? objectUrl
-        : route === "data"
-          ? mediaDataUrl(attachment)
-          : null;
+    route === "hub"
+      ? hubStreamUrl
+      : route === "direct"
+        ? attachment.url
+        : route === "blob"
+          ? objectUrl
+          : route === "data"
+            ? mediaDataUrl(attachment)
+            : null;
 
   const playNow = () => {
     if (decodeFailed) {
@@ -7776,11 +7793,102 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
     }
   };
 
+  // Hub 直链测试：同步单个视频到 Hub + 签 60 秒票据后直链
+  // 播放；任何失败都回退现状阶梯，不改变默认播放行为。
+  const exitHubTest = (note: string, resumePlay: boolean) => {
+    setHubTestState(note ? "failed" : "idle");
+    setHubTestNote(note);
+    setHubStreamUrl(null);
+    hubResumeTimeRef.current = 0;
+    setFrameReady(false);
+    setBuffering(false);
+    setRoute(preferredRoute);
+    if (resumePlay) {
+      wantPlayRef.current = true;
+      setWantPlay(true);
+      if (preferredRoute === "direct") {
+        directActiveRef.current = true;
+        setDirectActive(true);
+        setPhase("ready");
+        startLoad(true);
+      } else if (mediaBytesCache.has(attachment.id)) {
+        setPhase("ready");
+      } else {
+        startLoad(true);
+      }
+    }
+  };
+  const startHubTest = async (isRetry: boolean) => {
+    setHubTestState("preparing");
+    setHubTestNote(isRetry ? "票据可能过期，续票重试…" : "同步到 Hub 并签票据…");
+    try {
+      const result = await api.prepareHubStreamTest({
+        attachmentId: attachment.id,
+      });
+      if (!result.ok || !result.streamUrl) {
+        exitHubTest(result.error ?? "Hub 直链准备失败，已回退原播放链", true);
+        return;
+      }
+      hubPreparedAtRef.current = Date.now();
+      if (!isRetry) hubRetriedRef.current = false;
+      setHubStreamUrl(result.streamUrl);
+      setHubTestState("playing");
+      setHubTestNote(
+        `直链播放中（票据 ${result.expiresInSeconds} 秒，过期自动续）`,
+      );
+      setDecodeFailed(false);
+      setFrameReady(false);
+      wantPlayRef.current = true;
+      setWantPlay(true);
+      setPhase("ready");
+      setRoute("hub");
+    } catch (error) {
+      exitHubTest(
+        `Hub 直链准备失败（${error instanceof Error ? error.message : "未知错误"}），已回退原播放链`,
+        true,
+      );
+    }
+  };
+  const handleHubFailure = (reason: "error" | "timeout") => {
+    const media = mediaRef.current;
+    const code = media?.error?.code;
+    const wasPlaying =
+      frameReady || (media !== null && media.currentTime > 1);
+    const ticketAgeMs = Date.now() - hubPreparedAtRef.current;
+    setBuffering(false);
+    // 已播起来后断流多半是 60 秒票据过期：续票一次、恢复
+    // 进度；一开始就失败（AVFoundation 不认直链等）直接回退，
+    // 不在同一条死路上重试拖时间。
+    if (
+      reason === "error" &&
+      wasPlaying &&
+      ticketAgeMs > 45_000 &&
+      !hubRetriedRef.current
+    ) {
+      hubRetriedRef.current = true;
+      hubResumeTimeRef.current = media?.currentTime ?? 0;
+      void startHubTest(true);
+      return;
+    }
+    setRouteErrors((current) => [
+      ...current,
+      `hub:${reason === "timeout" ? "timeout" : (code ?? "?")}`,
+    ]);
+    exitHubTest(
+      `Hub 直链${reason === "timeout" ? "超时无画面" : `播放失败（错误码 ${code ?? "?"}）`}，已自动回退原播放链`,
+      true,
+    );
+  };
+
   // 解码失败逐级降级：每条路线只试一次，顺序按首选路线
   // 展开（MSE 首选：MSE→Blob→data→直链；Blob 首选：
   // Blob→MSE→data→直链，保证 MSE 必被试到）。每条路线的
   // MediaError 码留痕；全失败恢复海报盖住黑屏。
   const handleMediaError = () => {
+    if (routeRef.current === "hub") {
+      handleHubFailure("error");
+      return;
+    }
     const code = mediaRef.current?.error?.code;
     setRouteErrors((current) => [
       ...current,
@@ -7830,9 +7938,24 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route, directActive, wantPlay, frameReady, attachment.id]);
 
+  // Hub 直链超时兜底：签票后 10 秒还没元数据（AVFoundation
+  // 拒绝直链时 error 事件未必触发），回退原阶梯不干等。
+  useEffect(() => {
+    if (route !== "hub" || !wantPlay || frameReady) return;
+    const timer = window.setTimeout(() => {
+      const media = mediaRef.current;
+      if (media && media.readyState < 2 && !playingRef.current) {
+        handleHubFailure("timeout");
+      }
+    }, 10000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route, wantPlay, frameReady, hubStreamUrl, attachment.id]);
+
   // 首帧海报：解码出一帧就截取展示，并回存服务端供所有端
   // 打开即见缩略图。已有服务端海报时只本地展示不重复存。
   const capturePoster = (video: HTMLVideoElement) => {
+    if (routeRef.current === "hub") return;
     if (posterSavedRef.current || video.videoWidth === 0) return;
     try {
       const scale = Math.min(1, 540 / video.videoWidth);
@@ -7936,7 +8059,7 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
           {phase === "ready" ||
           (phase === "loading" && route === "mse") ? (
             <video
-              key={route === "mse" ? "mse" : route}
+              key={route === "hub" ? `hub-${hubStreamUrl ?? ""}` : route}
               ref={(node) => {
                 mediaRef.current = node;
                 node?.setAttribute("webkit-playsinline", "true");
@@ -7980,7 +8103,14 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
               }}
               onLoadedMetadata={(event) => {
                 const video = event.currentTarget;
-                if (video.paused && video.currentTime === 0) {
+                if (hubResumeTimeRef.current > 0) {
+                  try {
+                    video.currentTime = hubResumeTimeRef.current;
+                  } catch {
+                    // 续票恢复进度失败就从头播，不影响直链本身。
+                  }
+                  hubResumeTimeRef.current = 0;
+                } else if (video.paused && video.currentTime === 0) {
                   try {
                     video.currentTime = 0.08;
                   } catch {
@@ -8086,6 +8216,38 @@ function MediaAttachment({ attachment }: { attachment: Attachment }) {
         {mediaKind === "video" && (
           <span className="max-w-[240px] truncate text-xs text-[var(--faint)]">
             {attachment.filename}
+          </span>
+        )}
+        {mediaKind === "video" && (
+          <button
+            type="button"
+            aria-label={
+              route === "hub"
+                ? `退出 Hub 直链测试 ${attachment.filename}，回退原播放链`
+                : `Hub 直链流式播放测试 ${attachment.filename}`
+            }
+            disabled={hubTestState === "preparing"}
+            onClick={() => {
+              if (route === "hub") {
+                exitHubTest("", true);
+              } else {
+                void startHubTest(false);
+              }
+            }}
+            className="text-xs text-[var(--faint)] transition-colors hover:text-[var(--text)] disabled:opacity-60"
+          >
+            {hubTestState === "preparing"
+              ? "直链准备中…"
+              : route === "hub"
+                ? "退出直链测试"
+                : "Hub 直链测试"}
+          </button>
+        )}
+        {mediaKind === "video" && hubTestNote && (
+          <span
+            className={`text-xs ${hubTestState === "failed" ? "text-[var(--warn)]" : "text-[var(--faint)]"}`}
+          >
+            {hubTestNote}
           </span>
         )}
         {decodeFailed && (
@@ -8562,7 +8724,7 @@ function AssemblyView({ assembly }: { assembly: Assembly }) {
           {assembly.attachments
             .map(
               (attachment) =>
-                `${attachment.filename}（${formatBytes(attachment.sizeBytes)}${attachment.kind === "image" ? (assembly.route === "hub" ? "，Hub 附件解析不了图片（成员看不到图），原图文件由总管转交下载链接/sha256 到本会话，成员下载落工作区校验后以原图为参考" : "，图片多模态内容块随请求发送") : attachment.kind === "text" || attachment.hasExtractedText ? "，正文已提取" : "，正文未提取"}）`,
+                `${attachment.filename}（${formatBytes(attachment.sizeBytes)}${attachment.kind === "image" ? (assembly.route === "hub" ? "，原图随派发附到成员所在 Hub 频道，成员用 hubctl fetch 端到端取文件落工作区校验 sha256（不经第三方）" : "，图片多模态内容块随请求发送") : attachment.kind === "text" || attachment.hasExtractedText ? "，正文已提取" : "，正文未提取"}）`,
             )
             .join("、")}
         </p>
@@ -9603,6 +9765,7 @@ export function App() {
       const data = query.state.data;
       const busy =
         (data?.totalPendingHostCount ?? 0) > 0 ||
+        (data?.hubFollowUpActiveCount ?? 0) > 0 ||
         (data?.pendingImageRegenCount ?? 0) > 0 ||
         (data?.approvals.some((approval) => approval.relayStatus === "pending") ??
           false) ||
@@ -10815,8 +10978,9 @@ export function App() {
   }, [state.data]);
 
   // Hub 直连同步：打开空间、打开指挥台或审批抽屉时立即同步一次控制台
-  // 数据（额度/审批/任务），之后定时拉取——有待回复时每 1 秒，否则每
-  // 30 秒（与服务端控制台同步节流一致）；新审批最迟约半分钟内出现
+  // 数据（额度/审批/任务），之后定时拉取——有待回复或同轮跟随未
+  // 关门时每 1 秒，否则每 30 秒（与服务端控制台同步节流一致）；
+  // 新审批最迟约半分钟内出现
   // 在右侧面板，也可点面板上的刷新立即拉。没有新回复落地、也不是
   // 指挥台/抽屉场景时不强制刷新整份状态，避免会话页无故重渲染。
   const initialHubSyncRef = useRef(false);
@@ -10824,6 +10988,11 @@ export function App() {
   const pendingTotal =
     (state.data?.totalPendingHostCount ?? 0) +
     (state.data?.pendingImageRegenCount ?? 0);
+  // 首条回复（过程话）落地后等待计数归零，但同轮结论还在跟随：
+  // 近 30 分钟有跟随派发时 syncHub 保持 1 秒快轮询，结论不等
+  // 30 秒空闲轮（回流提速，2026-12-20 实测回流中位 12.5s）。
+  const hubSyncPending =
+    pendingTotal + (state.data?.hubFollowUpActiveCount ?? 0);
   const syncInFlight = useRef(false);
   const lastHubSyncAtRef = useRef(0);
   useEffect(() => {
@@ -10861,13 +11030,13 @@ export function App() {
         // 页面切后台不轮询，回前台靠 getState 轮询与下一次 tick 补上。
         if (!document.hidden) void runSync(false);
       },
-      pendingTotal > 0 ? 1000 : 30000,
+      hubSyncPending > 0 ? 1000 : 30000,
     );
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [hubConfigured, pendingTotal, view, approvalDrawerOpen, queryClient]);
+  }, [hubConfigured, hubSyncPending, view, approvalDrawerOpen, queryClient]);
 
   // API 直连执行：有等待回复时每 2 秒触发一次后端并行直连调用
   // （服务端认领派发、谁先回谁先写回），打开空间时立即触发一次续上

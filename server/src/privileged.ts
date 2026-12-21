@@ -104,10 +104,74 @@ export const privileged = definePrivilegedContracts({
       token: z.string().max(4000),
       filename: z.string().max(300),
       mimeType: z.string().max(200),
-      dataBase64: z.string().max(14_000_000),
+      dataBase64: z.string().max(14_000_000).default(""),
       allowedHost: z.string().max(300),
+      // 大文件走 blob 引用：特权调用传输层对 base64 载荷有
+      // ~4M 字符上限（3MB 文件必现 ECONNRESET，2026-12-20
+      // 实证），handler 按 blobKey 直接读空间文件上传，载荷
+      // 只传引用。blobKey 非空时忽略 dataBase64。
+      spaceDir: z.string().max(1000).default(""),
+      blobKey: z.string().max(1000).default(""),
+      expectedSize: z.number().int().min(0).max(256_000_000).default(0),
+      expectedMtimeMs: z.number().int().min(0).default(0),
     }),
     response: z.object({ status: z.number(), bodyText: z.string() }),
+    capabilities: ["network.https", "storage.blobs"],
+    timeoutMs: 180_000,
+  },
+  // Read-only probe of one Hub media URL exactly as a browser
+  // <video> would fetch it: no Authorization header ever (a short-
+  // lived download ticket may ride in the query string), optional
+  // Range/Origin headers, response headers + a capped byte count
+  // back. Host-pinned to the saved Hub origin, /api/media/ paths
+  // only — this can never be steered at another service, and the
+  // admin JWT is never involved.
+  hubMediaProbe: {
+    request: z.object({
+      url: z.string().max(2000),
+      allowedHost: z.string().max(300),
+      range: z.string().max(100).nullable().default(null),
+      origin: z.string().max(300).nullable().default(null),
+    }),
+    response: z.object({
+      status: z.number(),
+      contentType: z.string(),
+      contentRange: z.string(),
+      acceptRanges: z.string(),
+      contentLength: z.string(),
+      cacheControl: z.string(),
+      accessControlAllowOrigin: z.string(),
+      bytesRead: z.number(),
+    }),
+    capabilities: ["network.https"],
+    timeoutMs: 30_000,
+  },
+  // Download one Range chunk of a Hub media file with the admin
+  // JWT (member reply attachments syncing into the space). The
+  // whole-file apiHttp path caps binary responses at 12MB and the
+  // privileged transport itself chokes on multi-MB base64 payloads
+  // (~4M chars, proven 2026-12-20), so an 11MB+ member video could
+  // never sync. Hub media is a FastAPI FileResponse with proven
+  // Range/206 support, so the caller pulls 2MB chunks and
+  // reassembles. Host-pinned to the saved Hub origin, /api/media/
+  // paths only; the JWT only ever goes there.
+  hubMediaDownload: {
+    request: z.object({
+      url: z.string().max(2000),
+      token: z.string().max(4000),
+      allowedHost: z.string().max(300),
+      offset: z.number().int().min(0).max(256_000_000),
+      length: z.number().int().min(1).max(2_000_000),
+    }),
+    response: z.object({
+      status: z.number(),
+      contentType: z.string(),
+      contentRange: z.string(),
+      // Full file size from Content-Range; -1 when the server did
+      // not declare one (Range ignored and no Content-Length).
+      totalSize: z.number(),
+      bodyBase64: z.string(),
+    }),
     capabilities: ["network.https"],
     timeoutMs: 60_000,
   },
@@ -385,6 +449,17 @@ function toB64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+// Chunked base64 for multi-MB payloads: the per-char concat in
+// toB64 is quadratic-ish on a 2MB media chunk.
+function bytesToB64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 function fromB64(value: string): Uint8Array {
   const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
@@ -423,6 +498,271 @@ async function readLimited(
     offset += chunk.length;
   }
   return out;
+}
+
+// Read bytes from this space's own blob storage (shared by the
+// blobRead contract and hubUpload's blob-reference mode). Only
+// attachment blobs under the space's own directory; resolution via
+// blobs/index.sqlite with a unique-size fallback.
+async function readSpaceBlobBytes(args: {
+  spaceDir: string;
+  blobKey: string;
+  expectedSize: number;
+  expectedMtimeMs: number;
+  maxBytes: number;
+  offset: number;
+  length: number;
+}): Promise<{
+  ok: boolean;
+  bytes: Uint8Array;
+  totalSizeBytes: number;
+  error: string | null;
+  debug: string;
+}> {
+  const debug: string[] = [];
+  const fail = (error: string) => ({
+    ok: false,
+    bytes: new Uint8Array(),
+    totalSizeBytes: 0,
+    error,
+    debug: debug.join("; ").slice(0, 900),
+  });
+  try {
+    const fs = await import("node:fs/promises");
+    const path = await import("node:path");
+    const spaceDir = path.resolve(args.spaceDir);
+    // Only this space's own directory shape, only attachment blobs.
+    if (
+      !spaceDir.includes(`${path.sep}ts-spaces${path.sep}`) &&
+      !spaceDir.includes(`${path.sep}data-workspaces${path.sep}`)
+    ) {
+      return fail("spaceDir 不在预期的空间目录下，已拒绝读取");
+    }
+    if (
+      args.blobKey.includes("..") ||
+      args.blobKey.startsWith("/") ||
+      !args.blobKey.startsWith("attachments/")
+    ) {
+      return fail("blobKey 不合法，已拒绝读取");
+    }
+    const blobsDir = path.join(spaceDir, "blobs");
+    const objectsDir = path.join(blobsDir, "objects");
+
+    const blobsReal = await fs.realpath(blobsDir).catch(() => blobsDir);
+    const readCandidate = async (
+      candidate: string,
+    ): Promise<{ bytes: Uint8Array; totalSizeBytes: number } | null> => {
+      const resolved = path.resolve(candidate);
+      if (!resolved.startsWith(blobsDir + path.sep)) return null;
+      try {
+        const linkStat = await fs.lstat(resolved);
+        if (linkStat.isSymbolicLink()) return null;
+        const real = await fs.realpath(resolved);
+        if (!real.startsWith(blobsReal + path.sep)) return null;
+        const stat = await fs.stat(real);
+        if (!stat.isFile() || stat.size === 0) return null;
+        if (args.expectedSize > 0 && stat.size !== args.expectedSize) {
+          debug.push(
+            `candidate size ${stat.size} != expected ${args.expectedSize}`,
+          );
+          return null;
+        }
+        if (args.length === 0) {
+          if (stat.size > args.maxBytes) {
+            debug.push(`candidate too large: ${stat.size}`);
+            return null;
+          }
+          return {
+            bytes: new Uint8Array(await fs.readFile(real)),
+            totalSizeBytes: stat.size,
+          };
+        }
+        // Slice read for chunked media playback: never pull the
+        // whole object into memory for one chunk.
+        if (args.offset >= stat.size) {
+          debug.push(`offset ${args.offset} beyond size ${stat.size}`);
+          return null;
+        }
+        const sliceLength = Math.min(
+          args.length,
+          stat.size - args.offset,
+        );
+        if (sliceLength > args.maxBytes) {
+          debug.push(`slice too large: ${sliceLength}`);
+          return null;
+        }
+        const handle = await fs.open(real, "r");
+        try {
+          const buffer = new Uint8Array(sliceLength);
+          const { bytesRead } = await handle.read(
+            buffer,
+            0,
+            sliceLength,
+            args.offset,
+          );
+          return {
+            bytes: buffer.subarray(0, bytesRead),
+            totalSizeBytes: stat.size,
+          };
+        } finally {
+          await handle.close();
+        }
+      } catch {
+        return null;
+      }
+    };
+
+    let found: { bytes: Uint8Array; totalSizeBytes: number } | null =
+      null;
+
+    // 1) Resolve key -> object through blobs/index.sqlite.
+    try {
+      const sqlite = (await import("node:sqlite")) as {
+        DatabaseSync: new (
+          filename: string,
+          options?: { readOnly?: boolean },
+        ) => {
+          prepare: (sql: string) => {
+            all: (...params: unknown[]) => Record<string, unknown>[];
+            get: (...params: unknown[]) => Record<string, unknown> | undefined;
+          };
+          close: () => void;
+        };
+      };
+      const db = new sqlite.DatabaseSync(path.join(blobsDir, "index.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        const tables = db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+          )
+          .all()
+          .map((row) => String(row.name));
+        debug.push(`index tables: ${tables.join(",")}`);
+        for (const table of tables) {
+          if (found) break;
+          const columns = db
+            .prepare(`PRAGMA table_info("${table.replace(/"/g, "")}")`)
+            .all()
+            .map((row) => String(row.name));
+          const keyColumn = columns.find((column) =>
+            /key|name|path/i.test(column),
+          );
+          if (!keyColumn) continue;
+          const row = db
+            .prepare(
+              `SELECT * FROM "${table.replace(/"/g, "")}" WHERE "${keyColumn}" = ? LIMIT 1`,
+            )
+            .get(args.blobKey);
+          if (!row) {
+            debug.push(`${table}: no row for key`);
+            continue;
+          }
+          debug.push(`${table} columns: ${columns.join(",")}`);
+          const values = Object.values(row)
+            .filter(
+              (value): value is string =>
+                typeof value === "string" && value.length > 0,
+            )
+            .filter((value) => value !== args.blobKey);
+          for (const value of values) {
+            if (found) break;
+            const candidates = [
+              path.join(blobsDir, value),
+              path.join(objectsDir, value),
+              path.join(objectsDir, value.slice(0, 2), value),
+              path.join(objectsDir, value.slice(0, 2), value.slice(2)),
+            ];
+            for (const candidate of candidates) {
+              found = await readCandidate(candidate);
+              if (found) {
+                debug.push(`resolved via index value shape ${value.length} chars`);
+                break;
+              }
+            }
+          }
+        }
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      debug.push(
+        `index lookup failed: ${error instanceof Error ? error.message.slice(0, 160) : "unknown"}`,
+      );
+    }
+
+    // 2) Fallback: unique exact-size object under blobs/objects.
+    if (!found && args.expectedSize > 0) {
+      const matches: string[] = [];
+      const walk = async (dir: string, depth: number): Promise<void> => {
+        if (depth > 3 || matches.length > 4) return;
+        let entries: { name: string; isDirectory: () => boolean; isFile: () => boolean }[];
+        try {
+          entries = await fs.readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) await walk(full, depth + 1);
+          else if (entry.isFile()) {
+            try {
+              const stat = await fs.stat(full);
+              if (stat.size === args.expectedSize) matches.push(full);
+            } catch {
+              // Unreadable entries are skipped, never fatal.
+            }
+          }
+        }
+      };
+      await walk(objectsDir, 0);
+      debug.push(`size-match candidates: ${matches.length}`);
+      if (matches.length === 1 && args.expectedMtimeMs === 0) {
+        // 唯一精确尺寸匹配且没有 mtime 可比：就是它，不必放弃。
+        found = await readCandidate(matches[0] ?? "");
+        if (found) debug.push("resolved via unique size match");
+      } else if (matches.length >= 1 && args.expectedMtimeMs > 0) {
+        // 同尺寸多候选：按附件落库时间与文件 mtime 最近消歧，
+        // 差太远（>10 分钟）不猜，诚实失败。
+        let best: { file: string; delta: number } | null = null;
+        for (const file of matches) {
+          try {
+            const stat = await fs.stat(file);
+            const delta = Math.abs(stat.mtimeMs - args.expectedMtimeMs);
+            if (!best || delta < best.delta) best = { file, delta };
+          } catch {
+            // Skip unreadable candidates.
+          }
+        }
+        if (best && best.delta <= 10 * 60_000) {
+          found = await readCandidate(best.file);
+          if (found) {
+            debug.push(
+              `resolved via size+mtime match (delta ${Math.round(best.delta / 1000)}s)`,
+            );
+          }
+        } else {
+          debug.push("size matches ambiguous and mtime too far; not guessing");
+        }
+      }
+    }
+
+    if (!found) {
+      return fail("没能从空间存储里读到这份附件的字节");
+    }
+    return {
+      ok: true,
+      bytes: found.bytes,
+      totalSizeBytes: found.totalSizeBytes,
+      error: null,
+      debug: debug.join("; ").slice(0, 900),
+    };
+  } catch (error) {
+    return fail(
+      error instanceof Error ? error.message.slice(0, 200) : "读取图片失败",
+    );
+  }
 }
 
 export const privilegedHandlers = definePrivilegedHandlers(privileged, {
@@ -627,281 +967,217 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     // 与 hubHttp 一致的 DNS 私网校验（fake-ip 段放行、真私网拒绝），
     // 上传带登录令牌，不能比普通 Hub 请求少一层。
     await assertPublicDns(url.hostname, true);
-    const bytes = fromB64(args.dataBase64);
-    if (bytes.length === 0 || bytes.length > 10 * 1024 * 1024) {
-      throw new Error("图片大小不合 Hub 上传限制（10MB 内）");
+    let bytes: Uint8Array;
+    if (args.blobKey) {
+      const read = await readSpaceBlobBytes({
+        spaceDir: args.spaceDir,
+        blobKey: args.blobKey,
+        expectedSize: args.expectedSize,
+        expectedMtimeMs: args.expectedMtimeMs,
+        maxBytes: 64 * 1024 * 1024,
+        offset: 0,
+        length: 0,
+      });
+      if (!read.ok) {
+        throw new Error(read.error ?? "没能读到要上传的文件字节");
+      }
+      bytes = read.bytes;
+    } else {
+      bytes = fromB64(args.dataBase64);
     }
-    const form = new FormData();
-    form.append(
-      "file",
-      new Blob([bytes], { type: args.mimeType || "application/octet-stream" }),
-      args.filename || "image.png",
+    // 空间侧放宽到 64MB：Hub 服务端 MAX_UPLOAD_BYTES 目前硬编码
+    // 10MB（开源源码 media_service.py，无环境变量），未改的 Hub
+    // 会回 413 如实报错；Wang 在服务器上调大后这里不用再改。
+    if (bytes.length === 0 || bytes.length > 64 * 1024 * 1024) {
+      throw new Error("文件大小不合上传限制（64MB 内）");
+    }
+    // 手动拼 multipart 并带 Content-Length：FormData/Blob 在
+    // 本运行时走 chunked 编码，5.5MB 视频经 Tailscale Funnel
+    // 上传必现 ECONNRESET（2026-12-20 实证；同尺寸带
+    // Content-Length 的请求 Hub 正常接收）。小图此前能通是
+    // chunked 小 body 没触发重置。
+    const boundary = `----roundtable-${crypto.randomUUID()}`;
+    const safeFilename = (args.filename || "file.bin").replace(
+      /["\r\n]/g,
+      "_",
     );
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { authorization: `Bearer ${args.token}` },
-      body: form,
-      redirect: "error",
-      signal: AbortSignal.timeout(55_000),
-    });
+    const head = new TextEncoder().encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeFilename}"\r\nContent-Type: ${args.mimeType || "application/octet-stream"}\r\n\r\n`,
+    );
+    const tail = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
+    const body = new Uint8Array(head.length + bytes.length + tail.length);
+    body.set(head, 0);
+    body.set(bytes, head.length);
+    body.set(tail, head.length + bytes.length);
+    const uploadStartedMs = Date.now();
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${args.token}`,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+          "content-length": String(body.length),
+        },
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(170_000),
+      });
+    } catch (error) {
+      // 带大小与耗时：大文件上传 ECONNRESET 定位靠它区分
+      // 硬上限（快失败）与慢速超时（慢失败）。
+      throw new Error(
+        `Hub 上传失败（${body.length} 字节，${Date.now() - uploadStartedMs}ms）：${error instanceof Error ? error.message : "未知错误"}`,
+      );
+    }
     const bodyBytes = await readLimited(response, 500_000);
     return {
       status: response.status,
       bodyText: new TextDecoder().decode(bodyBytes).slice(0, 100_000),
     };
   },
-  async blobRead(args) {
-    const debug: string[] = [];
-    const fail = (error: string) => ({
-      ok: false,
-      dataBase64: "",
-      sizeBytes: 0,
-      totalSizeBytes: 0,
-      error,
-      debug: debug.join("; ").slice(0, 900),
+  async hubMediaProbe(args) {
+    const url = new URL(args.url);
+    assertPublicHttps(url, "Hub 地址");
+    if (url.hostname.toLowerCase() !== args.allowedHost.toLowerCase()) {
+      throw new Error("探针地址不在保存的 Hub 域名上，已拒绝");
+    }
+    if (!url.pathname.startsWith("/api/media/")) {
+      throw new Error("探针只允许 Hub 媒体路径，已拒绝");
+    }
+    await assertPublicDns(url.hostname, true);
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        ...(args.range ? { range: args.range } : {}),
+        ...(args.origin ? { origin: args.origin } : {}),
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(25_000),
     });
-    try {
-      const fs = await import("node:fs/promises");
-      const path = await import("node:path");
-      const spaceDir = path.resolve(args.spaceDir);
-      // Only this space's own directory shape, only attachment blobs.
-      if (
-        !spaceDir.includes(`${path.sep}ts-spaces${path.sep}`) &&
-        !spaceDir.includes(`${path.sep}data-workspaces${path.sep}`)
-      ) {
-        return fail("spaceDir 不在预期的空间目录下，已拒绝读取");
-      }
-      if (
-        args.blobKey.includes("..") ||
-        args.blobKey.startsWith("/") ||
-        !args.blobKey.startsWith("attachments/")
-      ) {
-        return fail("blobKey 不合法，已拒绝读取");
-      }
-      const blobsDir = path.join(spaceDir, "blobs");
-      const objectsDir = path.join(blobsDir, "objects");
-
-      const blobsReal = await fs.realpath(blobsDir).catch(() => blobsDir);
-      const readCandidate = async (
-        candidate: string,
-      ): Promise<{ bytes: Uint8Array; totalSizeBytes: number } | null> => {
-        const resolved = path.resolve(candidate);
-        if (!resolved.startsWith(blobsDir + path.sep)) return null;
-        try {
-          const linkStat = await fs.lstat(resolved);
-          if (linkStat.isSymbolicLink()) return null;
-          const real = await fs.realpath(resolved);
-          if (!real.startsWith(blobsReal + path.sep)) return null;
-          const stat = await fs.stat(real);
-          if (!stat.isFile() || stat.size === 0) return null;
-          if (args.expectedSize > 0 && stat.size !== args.expectedSize) {
-            debug.push(
-              `candidate size ${stat.size} != expected ${args.expectedSize}`,
-            );
-            return null;
-          }
-          if (args.length === 0) {
-            if (stat.size > args.maxBytes) {
-              debug.push(`candidate too large: ${stat.size}`);
-              return null;
-            }
-            return {
-              bytes: new Uint8Array(await fs.readFile(real)),
-              totalSizeBytes: stat.size,
-            };
-          }
-          // Slice read for chunked media playback: never pull the
-          // whole object into memory for one chunk.
-          if (args.offset >= stat.size) {
-            debug.push(`offset ${args.offset} beyond size ${stat.size}`);
-            return null;
-          }
-          const sliceLength = Math.min(
-            args.length,
-            stat.size - args.offset,
-          );
-          if (sliceLength > args.maxBytes) {
-            debug.push(`slice too large: ${sliceLength}`);
-            return null;
-          }
-          const handle = await fs.open(real, "r");
-          try {
-            const buffer = new Uint8Array(sliceLength);
-            const { bytesRead } = await handle.read(
-              buffer,
-              0,
-              sliceLength,
-              args.offset,
-            );
-            return {
-              bytes: buffer.subarray(0, bytesRead),
-              totalSizeBytes: stat.size,
-            };
-          } finally {
-            await handle.close();
-          }
-        } catch {
-          return null;
-        }
-      };
-
-      let found: { bytes: Uint8Array; totalSizeBytes: number } | null =
-        null;
-
-      // 1) Resolve key -> object through blobs/index.sqlite.
+    // 只读前 128KB 证明字节真的在流，随后取消——探针不下载整段视频。
+    let bytesRead = 0;
+    if (response.body) {
+      const reader = response.body.getReader();
       try {
-        const sqlite = (await import("node:sqlite")) as {
-          DatabaseSync: new (
-            filename: string,
-            options?: { readOnly?: boolean },
-          ) => {
-            prepare: (sql: string) => {
-              all: (...params: unknown[]) => Record<string, unknown>[];
-              get: (...params: unknown[]) => Record<string, unknown> | undefined;
-            };
-            close: () => void;
-          };
-        };
-        const db = new sqlite.DatabaseSync(path.join(blobsDir, "index.sqlite"), {
-          readOnly: true,
-        });
-        try {
-          const tables = db
-            .prepare(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            )
-            .all()
-            .map((row) => String(row.name));
-          debug.push(`index tables: ${tables.join(",")}`);
-          for (const table of tables) {
-            if (found) break;
-            const columns = db
-              .prepare(`PRAGMA table_info("${table.replace(/"/g, "")}")`)
-              .all()
-              .map((row) => String(row.name));
-            const keyColumn = columns.find((column) =>
-              /key|name|path/i.test(column),
-            );
-            if (!keyColumn) continue;
-            const row = db
-              .prepare(
-                `SELECT * FROM "${table.replace(/"/g, "")}" WHERE "${keyColumn}" = ? LIMIT 1`,
-              )
-              .get(args.blobKey);
-            if (!row) {
-              debug.push(`${table}: no row for key`);
-              continue;
-            }
-            debug.push(`${table} columns: ${columns.join(",")}`);
-            const values = Object.values(row)
-              .filter(
-                (value): value is string =>
-                  typeof value === "string" && value.length > 0,
-              )
-              .filter((value) => value !== args.blobKey);
-            for (const value of values) {
-              if (found) break;
-              const candidates = [
-                path.join(blobsDir, value),
-                path.join(objectsDir, value),
-                path.join(objectsDir, value.slice(0, 2), value),
-                path.join(objectsDir, value.slice(0, 2), value.slice(2)),
-              ];
-              for (const candidate of candidates) {
-                found = await readCandidate(candidate);
-                if (found) {
-                  debug.push(`resolved via index value shape ${value.length} chars`);
-                  break;
-                }
-              }
-            }
-          }
-        } finally {
-          db.close();
+        while (bytesRead < 128 * 1024) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytesRead += value?.length ?? 0;
         }
-      } catch (error) {
-        debug.push(
-          `index lookup failed: ${error instanceof Error ? error.message.slice(0, 160) : "unknown"}`,
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+    }
+    const header = (name: string) =>
+      (response.headers.get(name) ?? "").slice(0, 300);
+    return {
+      status: response.status,
+      contentType: header("content-type"),
+      contentRange: header("content-range"),
+      acceptRanges: header("accept-ranges"),
+      contentLength: header("content-length"),
+      cacheControl: header("cache-control"),
+      accessControlAllowOrigin: header("access-control-allow-origin"),
+      bytesRead,
+    };
+  },
+  async hubMediaDownload(args) {
+    const url = new URL(args.url);
+    assertPublicHttps(url, "Hub 地址");
+    if (url.hostname.toLowerCase() !== args.allowedHost.toLowerCase()) {
+      throw new Error("下载地址不在保存的 Hub 域名上，已拒绝发送登录令牌");
+    }
+    if (!url.pathname.startsWith("/api/media/")) {
+      throw new Error("分块下载只允许 Hub 媒体路径，已拒绝");
+    }
+    await assertPublicDns(url.hostname, true);
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        authorization: `Bearer ${args.token}`,
+        range: `bytes=${args.offset}-${args.offset + args.length - 1}`,
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(50_000),
+    });
+    const contentType = response.headers.get("content-type") ?? "";
+    const contentRange = (response.headers.get("content-range") ?? "").slice(
+      0,
+      200,
+    );
+    const rangeMatch = /^bytes (?:(\d+)-(\d+)|\*)\/(\d+|\*)$/.exec(
+      contentRange.trim(),
+    );
+    const totalSize =
+      rangeMatch && rangeMatch[3] !== "*"
+        ? Number(rangeMatch[3])
+        : Number(response.headers.get("content-length") ?? "-1");
+    const empty = {
+      status: response.status,
+      contentType,
+      contentRange,
+      totalSize: Number.isFinite(totalSize) ? totalSize : -1,
+      bodyBase64: "",
+    };
+    if (response.status === 206) {
+      const start = rangeMatch?.[1] ? Number(rangeMatch[1]) : -1;
+      if (start !== args.offset) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(
+          `Hub 分块下载返回的区间起点 ${start} 与请求的 ${args.offset} 不一致，已放弃拼装`,
         );
       }
-
-      // 2) Fallback: unique exact-size object under blobs/objects.
-      if (!found && args.expectedSize > 0) {
-        const matches: string[] = [];
-        const walk = async (dir: string, depth: number): Promise<void> => {
-          if (depth > 3 || matches.length > 4) return;
-          let entries: { name: string; isDirectory: () => boolean; isFile: () => boolean }[];
-          try {
-            entries = await fs.readdir(dir, { withFileTypes: true });
-          } catch {
-            return;
-          }
-          for (const entry of entries) {
-            const full = path.join(dir, entry.name);
-            if (entry.isDirectory()) await walk(full, depth + 1);
-            else if (entry.isFile()) {
-              try {
-                const stat = await fs.stat(full);
-                if (stat.size === args.expectedSize) matches.push(full);
-              } catch {
-                // Unreadable entries are skipped, never fatal.
-              }
-            }
-          }
-        };
-        await walk(objectsDir, 0);
-        debug.push(`size-match candidates: ${matches.length}`);
-        if (matches.length === 1 && args.expectedMtimeMs === 0) {
-          // 唯一精确尺寸匹配且没有 mtime 可比：就是它，不必放弃。
-          found = await readCandidate(matches[0] ?? "");
-          if (found) debug.push("resolved via unique size match");
-        } else if (matches.length >= 1 && args.expectedMtimeMs > 0) {
-          // 同尺寸多候选：按附件落库时间与文件 mtime 最近消歧，
-          // 差太远（>10 分钟）不猜，诚实失败。
-          let best: { file: string; delta: number } | null = null;
-          for (const file of matches) {
-            try {
-              const stat = await fs.stat(file);
-              const delta = Math.abs(stat.mtimeMs - args.expectedMtimeMs);
-              if (!best || delta < best.delta) best = { file, delta };
-            } catch {
-              // Skip unreadable candidates.
-            }
-          }
-          if (best && best.delta <= 10 * 60_000) {
-            found = await readCandidate(best.file);
-            if (found) {
-              debug.push(
-                `resolved via size+mtime match (delta ${Math.round(best.delta / 1000)}s)`,
-              );
-            }
-          } else {
-            debug.push("size matches ambiguous and mtime too far; not guessing");
-          }
-        }
-      }
-
-      if (!found) {
-        return fail("没能从空间存储里读到这份附件的字节");
-      }
-      const bytes = found.bytes;
-      let binary = "";
-      const chunk = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunk) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-      }
-      return {
-        ok: true,
-        dataBase64: btoa(binary),
-        sizeBytes: bytes.length,
-        totalSizeBytes: found.totalSizeBytes,
-        error: null,
-        debug: debug.join("; ").slice(0, 900),
-      };
-    } catch (error) {
-      return fail(
-        error instanceof Error ? error.message.slice(0, 200) : "读取图片失败",
-      );
+      const bytes = await readLimited(response, args.length);
+      return { ...empty, bodyBase64: bytesToB64(bytes) };
     }
+    if (response.status === 200 && args.offset === 0) {
+      // Range ignored: only accept the whole body when it fits in
+      // this one chunk; a larger file must come back as 206 chunks
+      // (the caller falls back / reports honestly on empty body).
+      const declared = Number(response.headers.get("content-length") ?? "-1");
+      if (declared >= 0 && declared <= args.length) {
+        const bytes = await readLimited(response, args.length);
+        return {
+          ...empty,
+          totalSize: bytes.length,
+          bodyBase64: bytesToB64(bytes),
+        };
+      }
+      await response.body?.cancel().catch(() => undefined);
+      return empty;
+    }
+    // 401 (caller re-logins and retries), 416 (offset past EOF),
+    // anything else: no bytes, status tells the story.
+    await response.body?.cancel().catch(() => undefined);
+    return empty;
   },
+  async blobRead(args) {
+    const result = await readSpaceBlobBytes(args);
+    if (!result.ok) {
+      return {
+        ok: false,
+        dataBase64: "",
+        sizeBytes: 0,
+        totalSizeBytes: 0,
+        error: result.error,
+        debug: result.debug,
+      };
+    }
+    const bytes = result.bytes;
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return {
+      ok: true,
+      dataBase64: btoa(binary),
+      sizeBytes: bytes.length,
+      totalSizeBytes: result.totalSizeBytes,
+      error: null,
+      debug: result.debug,
+    };
+  },
+
 });

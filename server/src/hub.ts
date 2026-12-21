@@ -262,20 +262,21 @@ async function saveConfig(
   patch: Partial<HubConfigRow>,
 ): Promise<HubConfigRow> {
   const db = ctx.db<typeof schema>();
-  const existing = await loadHubConfig(ctx);
   const values = { ...patch, updatedAt: new Date() };
-  if (existing) {
-    const [updated] = await db
-      .update(schema.hubConfig)
-      .set(values)
-      .where(eq(schema.hubConfig.id, 1))
-      .returning();
-    if (!updated) throw new HubError("Hub 设置没能保存");
-    return updated;
-  }
+  // 先更新后插入：hubCall 每次成功都要落 lastOkAt，旧实现先
+  // select 再 update，一次 Hub 调用叠三次 DB 往返。配置行恒为
+  // id=1，更新命中直接返回；没命中才走插入（并发插入靠主键
+  // 冲突转更新兜底）。
+  const [updated] = await db
+    .update(schema.hubConfig)
+    .set(values)
+    .where(eq(schema.hubConfig.id, 1))
+    .returning();
+  if (updated) return updated;
   const [inserted] = await db
     .insert(schema.hubConfig)
     .values({ id: 1, baseUrl: "", username: "admin", ...values })
+    .onConflictDoUpdate({ target: schema.hubConfig.id, set: values })
     .returning();
   if (!inserted) throw new HubError("Hub 设置没能保存");
   return inserted;
@@ -310,6 +311,15 @@ async function rawFetch(
   }
   const response = { status: result.status };
   const text = result.bodyText;
+  if (result.status === 413) {
+    // Hub 服务端 MAX_UPLOAD_BYTES 硬编码 10MB（media_service.py，
+    // 无环境变量可调）：空间侧已放宽到 64MB，413 说明服务器上
+    // 还没调大，如实告诉 Wang 卡在哪一层。
+    throw new HubError(
+      "Hub 拒绝了上传（413）：Hub 服务端上传上限目前是硬编码的 10MB，需要在 Hub 服务器上调大 MAX_UPLOAD_BYTES 后才能传更大的文件",
+      { status: 413 },
+    );
+  }
   let parsed: unknown = null;
   try {
     parsed = text ? JSON.parse(text) : null;
@@ -402,7 +412,13 @@ export async function hubCall<T>(
     result = await rawFetch(ctx, config.baseUrl, path, { ...init, token });
   }
   const data = unwrap(result.status, result.data, what) as T;
-  await saveConfig(ctx, { lastOkAt: new Date(), lastError: null });
+  // lastOkAt 落库节流：等待期每秒多次 hubCall（拉回复/派发），
+  // 每次都写一行配置纯属叠延迟。30 秒内已记过成功且没有待清
+  // 的错误就跳过；有错误记录时照常清，状态文案不陈旧。
+  const lastOkMs = config.lastOkAt?.getTime() ?? 0;
+  if (config.lastError || Date.now() - lastOkMs > 30_000) {
+    await saveConfig(ctx, { lastOkAt: new Date(), lastError: null });
+  }
   return data;
 }
 
@@ -505,10 +521,12 @@ export async function connectHub(
     lastOkAt: new Date(),
     lastError: null,
   });
+  await clearHubAgentsCache(ctx);
   return { agents: agentsPage.items ?? [], generalChannelId };
 }
 
 export async function disconnectHub(ctx: Ctx): Promise<void> {
+  await clearHubAgentsCache(ctx);
   await saveConfig(ctx, {
     passwordCipher: null,
     passwordIv: null,
@@ -527,6 +545,67 @@ export async function listHubAgents(ctx: Ctx): Promise<HubAgent[]> {
     "读取 Hub 成员",
   );
   return page.items ?? [];
+}
+
+// 派发专用成员列表缓存（app_meta，默认 30 秒）：每次派发先拉
+// 一遍成员列表是纯串行网络往返（Hub 在悉尼，一来一回几百毫秒
+// 起）。缓存只供派发匹配座位/中和 @handle 用，指挥台额度/在线
+// 状态仍走实时 listHubAgents；座位在缓存里找不到时调用方强制
+// 刷新一次再匹配，新成员入座不被缓存挡住。连接/断开 Hub 时
+// 清缓存，旧地址的成员列表永不串到新地址。
+const HUB_AGENTS_CACHE_KEY = "hub-agents-cache:v1";
+
+export async function listHubAgentsCached(
+  ctx: Ctx,
+  maxAgeMs = 30_000,
+): Promise<HubAgent[]> {
+  const db = ctx.db<typeof schema>();
+  if (maxAgeMs > 0) {
+    const [row] = await db
+      .select()
+      .from(schema.appMeta)
+      .where(eq(schema.appMeta.key, HUB_AGENTS_CACHE_KEY))
+      .limit(1)
+      .catch(() => [undefined]);
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.value) as {
+          at?: unknown;
+          agents?: unknown;
+        };
+        if (
+          typeof parsed.at === "number" &&
+          Date.now() - parsed.at < maxAgeMs &&
+          Array.isArray(parsed.agents)
+        ) {
+          return parsed.agents as HubAgent[];
+        }
+      } catch {
+        // 缓存损坏当没有，实时拉取后覆盖。
+      }
+    }
+  }
+  const agents = await listHubAgents(ctx);
+  await db
+    .insert(schema.appMeta)
+    .values({
+      key: HUB_AGENTS_CACHE_KEY,
+      value: JSON.stringify({ at: Date.now(), agents }),
+    })
+    .onConflictDoUpdate({
+      target: schema.appMeta.key,
+      set: { value: JSON.stringify({ at: Date.now(), agents }) },
+    })
+    .catch(() => undefined);
+  return agents;
+}
+
+async function clearHubAgentsCache(ctx: Ctx): Promise<void> {
+  await ctx
+    .db<typeof schema>()
+    .delete(schema.appMeta)
+    .where(eq(schema.appMeta.key, HUB_AGENTS_CACHE_KEY))
+    .catch(() => undefined);
 }
 
 export async function findGeneralChannelId(
@@ -556,13 +635,34 @@ export async function ensureGeneralChannelId(ctx: Ctx): Promise<number> {
 }
 
 // Download one Hub media file (an agent reply's image/file
-// attachment) with the cached login token, binary-safe via the
-// apiHttp privileged handler. Returns base64 bytes + content type;
-// throws HubError on a non-2xx so callers can note it honestly.
+// attachment) with the cached login token and return its bytes.
+// Range-chunked (2MB per privileged call): the old whole-file
+// apiHttp path capped binary responses at 12MB, so a member's
+// 11MB+ video reply could never sync into the space (2026-12-20
+// xiaoli-d1-full-30s-silent.mp4 实证；成员侧 Hub 视频上限
+// 150MB，大文件本来就合法存在）。Hub media is a FileResponse
+// with Range/206 support (proven by the stream-test probe), and
+// 2MB chunks keep each base64 payload (~2.7M chars) under the
+// privileged transport's ~4M-char ceiling. Total cap 64MB matches
+// the client's online-playback ceiling; anything larger is an
+// honest error, never a truncated file. Throws HubError on a
+// non-2xx so callers can note it honestly and retry via backfill.
+export const HUB_MEDIA_MAX_BYTES = 64 * 1024 * 1024;
+const HUB_MEDIA_CHUNK_BYTES = 2_000_000;
+
+function base64ToBytesLocal(dataBase64: string): Uint8Array {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export async function fetchHubMedia(
   ctx: Ctx,
   fileId: string,
-): Promise<{ contentType: string; bodyBase64: string }> {
+): Promise<{ contentType: string; bytes: Uint8Array }> {
   const config = await loadHubConfig(ctx);
   if (!hubConfigured(config) || !config) {
     throw new HubError("还没有完成 Hub 直连设置");
@@ -571,69 +671,208 @@ export async function fetchHubMedia(
     throw new HubError("Hub 附件引用不合法");
   }
   const url = `${config.baseUrl.replace(/\/+$/, "")}/api/media/${fileId}`;
+  const allowedHost = new URL(config.baseUrl).hostname;
   let token = await validToken(ctx, config);
-  let result = await ctx.executePrivileged(privileged.apiHttp, {
-    url,
-    method: "GET",
-    apiKey: token,
-    bodyJson: null,
-    timeoutMs: 60_000,
-    allowedHost: new URL(config.baseUrl).hostname,
-    allowPrivateDns: false,
-    allowFakeIpDns: true,
-        headersJson: null,
-        allowCrossHostRedirect: false,
-  });
-  if (result.status === 401) {
-    token = await login(ctx, { ...config, jwt: null });
-    result = await ctx.executePrivileged(privileged.apiHttp, {
+  let reloginPromise: Promise<string> | null = null;
+  const relogin = (): Promise<string> => {
+    if (!reloginPromise) {
+      reloginPromise = login(ctx, { ...config, jwt: null }).then((fresh) => {
+        token = fresh;
+        return fresh;
+      });
+    }
+    return reloginPromise;
+  };
+  type ChunkResult = {
+    status: number;
+    contentType: string;
+    totalSize: number;
+    bytes: Uint8Array;
+  };
+  const fetchChunk = async (offset: number): Promise<ChunkResult> => {
+    let result = await ctx.executePrivileged(privileged.hubMediaDownload, {
       url,
-      method: "GET",
-      apiKey: token,
-      bodyJson: null,
-      timeoutMs: 60_000,
-      allowedHost: new URL(config.baseUrl).hostname,
-      allowPrivateDns: false,
-    allowFakeIpDns: true,
-        headersJson: null,
-        allowCrossHostRedirect: false,
+      token,
+      allowedHost,
+      offset,
+      length: HUB_MEDIA_CHUNK_BYTES,
     });
+    if (result.status === 401) {
+      await relogin();
+      result = await ctx.executePrivileged(privileged.hubMediaDownload, {
+        url,
+        token,
+        allowedHost,
+        offset,
+        length: HUB_MEDIA_CHUNK_BYTES,
+      });
+    }
+    if (result.totalSize > HUB_MEDIA_MAX_BYTES) {
+      throw new HubError(
+        `附件 ${(result.totalSize / 1024 / 1024).toFixed(1)}MB，超过空间同步上限 64MB，没能同步进空间（原文件还在 Hub 里）`,
+      );
+    }
+    if (result.status === 200 && !result.bodyBase64) {
+      // Server ignored Range and the file is bigger than one
+      // chunk: chunked assembly is impossible on this Hub build.
+      throw new HubError(
+        "Hub 没有按 Range 返回分块，大附件暂时同步不了（原文件还在 Hub 里）",
+      );
+    }
+    if (result.status === 416) {
+      return {
+        status: 416,
+        contentType: result.contentType,
+        totalSize: result.totalSize,
+        bytes: new Uint8Array(),
+      };
+    }
+    if (result.status < 200 || result.status >= 300) {
+      throw new HubError(`Hub 附件下载失败（返回 ${result.status}）`);
+    }
+    return {
+      status: result.status,
+      contentType: result.contentType,
+      totalSize: result.totalSize,
+      bytes: base64ToBytesLocal(result.bodyBase64),
+    };
+  };
+
+  // 首块先行：拿到总量与类型；总量已知后剩余块 4 路并行
+  // （顺序拉 30MB 经 Funnel 要约 2 分钟，syncHub 会被拖住；
+  // 并行后约 30 秒量级）。总量未知（无 Content-Range）退回
+  // 顺序拉到短块为止。
+  const first = await fetchChunk(0);
+  const contentType = first.contentType;
+  const totalSize = first.totalSize;
+  if (first.status === 416 || (totalSize === 0 && first.bytes.length === 0)) {
+    return { contentType, bytes: new Uint8Array() };
   }
-  if (result.status < 200 || result.status >= 300) {
-    throw new HubError(`Hub 附件下载失败（返回 ${result.status}）`);
+  if (first.bytes.length === 0) {
+    throw new HubError("Hub 附件分块下载返回空块，已放弃拼装");
   }
-  if (result.bodyBase64) {
-    return { contentType: result.contentType, bodyBase64: result.bodyBase64 };
+  const byOffset = new Map<number, Uint8Array>([[0, first.bytes]]);
+  if (totalSize > first.bytes.length) {
+    const offsets: number[] = [];
+    for (
+      let offset = HUB_MEDIA_CHUNK_BYTES;
+      offset < totalSize;
+      offset += HUB_MEDIA_CHUNK_BYTES
+    ) {
+      offsets.push(offset);
+    }
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        const offset = offsets[index];
+        if (offset === undefined) return;
+        const chunk = await fetchChunk(offset);
+        const expected = Math.min(
+          HUB_MEDIA_CHUNK_BYTES,
+          totalSize - offset,
+        );
+        if (chunk.bytes.length !== expected) {
+          throw new HubError(
+            `Hub 附件分块下载不完整（偏移 ${offset} 拿到 ${chunk.bytes.length} / ${expected} 字节），已放弃保存，稍后自动补拉`,
+          );
+        }
+        byOffset.set(offset, chunk.bytes);
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(4, offsets.length) }, () => worker()),
+    );
+  } else if (totalSize < 0 && first.bytes.length === HUB_MEDIA_CHUNK_BYTES) {
+    let offset = first.bytes.length;
+    for (;;) {
+      const chunk = await fetchChunk(offset);
+      if (chunk.status === 416 || chunk.bytes.length === 0) break;
+      byOffset.set(offset, chunk.bytes);
+      offset += chunk.bytes.length;
+      if (offset > HUB_MEDIA_MAX_BYTES) {
+        throw new HubError(
+          "附件超过空间同步上限 64MB，没能同步进空间（原文件还在 Hub 里）",
+        );
+      }
+      if (chunk.bytes.length < HUB_MEDIA_CHUNK_BYTES) break;
+    }
   }
-  // 二进制类型却只拿到文本：字节已被解码损坏，宁可报错重试，
-  // 也不能把坏文件存进空间冒充附件。
-  const mediaMime = result.contentType.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (
-    mediaMime.startsWith("video/") ||
-    mediaMime.startsWith("audio/") ||
-    mediaMime.startsWith("image/") ||
-    mediaMime === "application/pdf" ||
-    mediaMime === "application/octet-stream"
-  ) {
-    throw new HubError("Hub 附件下载通道返回了损坏的字节，已拒绝保存，请稍后重试同步");
+  const sorted = [...byOffset.entries()].sort((a, b) => a[0] - b[0]);
+  const assembled = sorted.reduce((sum, [, bytes]) => sum + bytes.length, 0);
+  if (totalSize > 0 && assembled !== totalSize) {
+    throw new HubError(
+      `Hub 附件下载不完整（拿到 ${assembled} / ${totalSize} 字节），已放弃保存，稍后自动补拉`,
+    );
   }
-  // Text-ish files come back as bodyText; re-encode to base64 bytes.
-  const bytes = enc.encode(result.bodyText);
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return { contentType: result.contentType, bodyBase64: btoa(binary) };
+  const out = new Uint8Array(assembled);
+  for (const [offset, bytes] of sorted) out.set(bytes, offset);
+  return { contentType, bytes: out };
 }
 
-// Upload one image to the Hub media store (POST /api/media/upload,
-// multipart, admin auth, ≤10MB) so it can ride along with a dispatch
+// Hub 直链流式播放测试（2026-12-20 小范围实测）：Hub 自带短时效
+// 下载票据——POST /api/auth/ticket {purpose:"download"}（管理员
+// JWT 鉴权）签发 60 秒、多用、purpose 绑定的高熵票据（内存存储，
+// Hub 重启即失效；不绑单个文件，窗口内可下载任意媒体文件，
+// file_id 本身是 UUID 不可枚举）。GET /api/media/<file_id>?ticket=
+// 走 FileResponse，天然支持 Range（206/416），mp4 在
+// INLINE_SAFE_EXTENSIONS 里内联播放、Cache-Control private 1 小时。
+// <video> 标签带不了 Authorization 头，票据是唯一能用的鉴权方式；
+// 管理员 JWT 绝不进 URL、绝不下发前端（?token= 旧路也不用）。
+// agent-bridge 媒体端点只认 Bearer scoped 凭证、无票据参数，
+// 浏览器播放器用不了，只供成员 hubctl 下载。
+export async function mintHubDownloadTicket(
+  ctx: Ctx,
+): Promise<{ ticket: string; expiresInSeconds: number }> {
+  const data = await hubCall<{ ticket?: string; expires_in_seconds?: number }>(
+    ctx,
+    "/api/auth/ticket",
+    { method: "POST", body: { purpose: "download" } },
+    "向 Hub 签发下载票据",
+  );
+  if (!data.ticket) throw new HubError("Hub 没有返回下载票据");
+  return {
+    ticket: data.ticket,
+    expiresInSeconds:
+      typeof data.expires_in_seconds === "number" && data.expires_in_seconds > 0
+        ? data.expires_in_seconds
+        : 60,
+  };
+}
+
+export function hubMediaTicketUrl(
+  config: HubConfigRow,
+  fileId: string,
+  ticket: string,
+): string {
+  const baseUrl = config.baseUrl.replace(/\/+$/, "");
+  return `${baseUrl}/api/media/${encodeURIComponent(fileId)}?ticket=${encodeURIComponent(ticket)}`;
+}
+
+// Upload one file to the Hub media store (POST /api/media/upload,
+// multipart, admin auth; Hub server caps uploads at a hardcoded
+// 10MB unless Wang patches MAX_UPLOAD_BYTES on the server — the
+// space allows up to 64MB and surfaces Hub's 413 honestly) so it
+// can ride along with a dispatch
 // message via attachment_ids — executor seats then receive the actual
 // picture instead of only its filename. Returns the Hub file_id.
 export async function uploadHubMedia(
   ctx: Ctx,
-  args: { filename: string; mimeType: string; dataBase64: string },
+  args: {
+    filename: string;
+    mimeType: string;
+    dataBase64?: string;
+    // 大文件（视频/>2MB 图片）走 blob 引用：特权调用传输层
+    // base64 载荷 ~4M 字符上限会 ECONNRESET，handler 按
+    // blobKey 直接读空间文件上传。
+    blobRef?: {
+      spaceDir: string;
+      blobKey: string;
+      expectedSize: number;
+      expectedMtimeMs: number;
+    };
+  },
 ): Promise<string> {
   const config = await loadHubConfig(ctx);
   if (!hubConfigured(config) || !config) {
@@ -646,8 +885,12 @@ export async function uploadHubMedia(
       token,
       filename: args.filename,
       mimeType: args.mimeType,
-      dataBase64: args.dataBase64,
+      dataBase64: args.blobRef ? "" : (args.dataBase64 ?? ""),
       allowedHost: new URL(baseUrl).hostname,
+      spaceDir: args.blobRef?.spaceDir ?? "",
+      blobKey: args.blobRef?.blobKey ?? "",
+      expectedSize: args.blobRef?.expectedSize ?? 0,
+      expectedMtimeMs: args.blobRef?.expectedMtimeMs ?? 0,
     });
   let token = await validToken(ctx, config);
   let result = await attempt(token);
@@ -661,10 +904,10 @@ export async function uploadHubMedia(
   } catch {
     parsed = null;
   }
-  const data = unwrap(result.status, parsed, "向 Hub 上传图片") as {
+  const data = unwrap(result.status, parsed, "向 Hub 上传文件") as {
     file_id?: string;
   };
-  if (!data.file_id) throw new HubError("Hub 上传图片没有返回 file_id");
+  if (!data.file_id) throw new HubError("Hub 上传文件没有返回 file_id");
   return data.file_id;
 }
 
@@ -674,6 +917,7 @@ export async function uploadHubMedia(
 // 可靠性判断靠它：只有 file_id 且下载要登录 = 成员下不了。
 export async function probeHubMediaUpload(
   ctx: Ctx,
+  padBytes = 0,
 ): Promise<{ fileId: string; responseKeys: string[]; urlShape: string }> {
   const config = await loadHubConfig(ctx);
   if (!hubConfigured(config) || !config) {
@@ -682,14 +926,34 @@ export async function probeHubMediaUpload(
   const baseUrl = config.baseUrl.replace(/\/+$/, "");
   const png1px =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  // padBytes>0 时上传同尺寸零填充 .mp4 探针，测大文件上传
+  // 阈值（2026-12-20：5.5MB 视频上传 ECONNRESET 定位用）。
+  const probeData =
+    padBytes > 0
+      ? (() => {
+          const zeros = new Uint8Array(padBytes);
+          let binary = "";
+          for (let i = 0; i < zeros.length; i += 0x8000) {
+            binary += String.fromCharCode(...zeros.subarray(i, i + 0x8000));
+          }
+          return btoa(binary);
+        })()
+      : png1px;
   const attempt = async (token: string) =>
     ctx.executePrivileged(privileged.hubUpload, {
       url: `${baseUrl}/api/media/upload`,
       token,
-      filename: "roundtable-probe-1px.png",
-      mimeType: "image/png",
-      dataBase64: png1px,
+      filename:
+        padBytes > 0
+          ? `roundtable-probe-${Math.round(padBytes / 1024)}kb.mp4`
+          : "roundtable-probe-1px.png",
+      mimeType: padBytes > 0 ? "video/mp4" : "image/png",
+      dataBase64: probeData,
       allowedHost: new URL(baseUrl).hostname,
+      spaceDir: "",
+      blobKey: "",
+      expectedSize: 0,
+      expectedMtimeMs: 0,
     });
   let token = await validToken(ctx, config);
   let result = await attempt(token);
@@ -734,4 +998,75 @@ function safeHost(url: string): string {
 
 export async function touchHubSync(ctx: Ctx): Promise<void> {
   await saveConfig(ctx, { lastSyncAt: new Date() });
+}
+
+// 原图文件端到端交付（2026-12-20）：Hub 媒体下载 /api/media 要
+// 管理员登录，成员 VM 里 curl 下不了；但 Hub 自带 agent-bridge
+// 通道——成员 VM 里装有 hubctl.py（scoped token 配置在
+// your_files/.hub/），运行 hubctl.py fetch <file_id> <dest> 即可
+// 凭自己的成员凭证从 Hub 下载「自己所在频道消息引用过的附件」
+// （GET /api/agent-bridge/media/{file_id}，部署版 1.1.17 已实证
+// 端点存在）。全程只经 Hub，不经任何第三方文件托管。派发前
+// 确认 hubctl 已装：没装就调 Hub 的 hubctl-repair 管理端点
+// 自动安装；失败如实返回，派发文本里标注成员可能取不到文件。
+export async function ensureHubctlInstalled(
+  ctx: Ctx,
+  agentId: number,
+): Promise<{ installed: boolean; repaired: boolean; error: string }> {
+  // 正向缓存 10 分钟：hubctl 装好后不会自己消失，每次带文件
+  // 本体的派发都查一遍状态是纯串行往返。只缓存「已装」；未装/
+  // 检查失败不缓存，下次派发照常检查+自动安装。真取不到文件
+  // 时成员按派发文本报告卡点，不会假装拿到。
+  const cacheKey = `hubctl-installed:${agentId}`;
+  const db = ctx.db<typeof schema>();
+  const [cached] = await db
+    .select()
+    .from(schema.appMeta)
+    .where(eq(schema.appMeta.key, cacheKey))
+    .limit(1)
+    .catch(() => [undefined]);
+  const cachedAt = Number(cached?.value ?? 0) || 0;
+  if (Date.now() - cachedAt < 10 * 60_000) {
+    return { installed: true, repaired: false, error: "" };
+  }
+  const rememberInstalled = async () => {
+    await db
+      .insert(schema.appMeta)
+      .values({ key: cacheKey, value: String(Date.now()) })
+      .onConflictDoUpdate({
+        target: schema.appMeta.key,
+        set: { value: String(Date.now()) },
+      })
+      .catch(() => undefined);
+  };
+  try {
+    const status = await hubCall<{ installed?: boolean }>(
+      ctx,
+      `/api/agents/${agentId}/hubctl-status`,
+      {},
+      "检查成员 hubctl 状态",
+    );
+    if (status.installed) {
+      await rememberInstalled();
+      return { installed: true, repaired: false, error: "" };
+    }
+    const repaired = await hubCall<{ installed?: boolean }>(
+      ctx,
+      `/api/agents/${agentId}/hubctl-repair`,
+      { method: "POST" },
+      "为成员安装 hubctl",
+    );
+    if (repaired.installed) await rememberInstalled();
+    return {
+      installed: Boolean(repaired.installed),
+      repaired: true,
+      error: repaired.installed ? "" : "hubctl 安装后仍未就绪",
+    };
+  } catch (error) {
+    return {
+      installed: false,
+      repaired: false,
+      error: error instanceof Error ? error.message : "hubctl 状态检查失败",
+    };
+  }
 }

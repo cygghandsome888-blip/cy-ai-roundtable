@@ -514,6 +514,16 @@ export const hubDispatches = sqliteTable("hub_dispatches", {
   // 派发真正发进 Hub 的时刻（POST 成功）：回复耗时小字据此拆
   // 「派发等待」（用户消息落库→发进 Hub）与「模型生成+同步」。
   sentAt: integer("sent_at", { mode: "timestamp_ms" }),
+  // 延迟分步时间戳（2026-12-20 实测派发中位 6.0s/回流 12.5s 后
+  // 增量记录，供下轮复测拆段；历史行与没走到的步骤为空，不回填
+  // 猜测值）：上下文组装完成、图片上传完成（无图时与组装同刻）、
+  // 向 Hub POST 开始、Hub 首条回复的 Hub 侧时间、首条回复入库
+  // 空间的时间。sentAt 仍是 POST 成功时刻，duration_ms 语义不变。
+  assembledAt: integer("assembled_at", { mode: "timestamp_ms" }),
+  uploadDoneAt: integer("upload_done_at", { mode: "timestamp_ms" }),
+  postStartedAt: integer("post_started_at", { mode: "timestamp_ms" }),
+  firstReplyAt: integer("first_reply_at", { mode: "timestamp_ms" }),
+  landedAt: integer("landed_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

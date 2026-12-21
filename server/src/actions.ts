@@ -46,15 +46,19 @@ decryptSecretSmart,
 disconnectHub,
 encryptSecret,
 ensureGeneralChannelId,
+ensureHubctlInstalled,
 fetchHubMedia,
 probeHubMediaUpload,
 hubCall,
 hubConfigured,
+hubMediaTicketUrl,
+mintHubDownloadTicket,
 HOST_KEY_MARKER,
 HubError,
 SecretDecryptError,
 HUB_DEFAULT_BASE_URL,
 listHubAgents,
+listHubAgentsCached,
 loadHubConfig,
 noteHubError,
 touchHubSync,
@@ -2080,6 +2084,74 @@ function mediaMimeOf(filename: string, mimeType: string): string {
   return MEDIA_MIME_BY_EXTENSION[ext] ?? mimeType;
 }
 
+// Hub 直链流式播放小范围测试（2026-12-20）：视频本体仍在空间
+// blob，默认播放链不变；只有用户在某个视频上点「Hub 直链测试」
+// 才把这一个视频同步到 Hub 媒体库（空间侧 ≤64MB；Hub 服务端
+// MAX_UPLOAD_BYTES 硬编码 10MB 未改时会回 413 如实报错），
+// 映射存 app_meta 去重（同附件同大小不重复上传），再签 60 秒
+// 下载票据给播放器直链 Range 边下边播。失败由前端自动回退
+// 现有 MSE/Blob 阶梯。存量不迁移、不自动同步。
+const HUB_STREAM_TEST_KEY = "hub-stream-test:v1";
+const HUB_UPLOAD_MAX_BYTES = 64 * 1024 * 1024;
+type HubStreamTestEntry = {
+  fileId: string;
+  filename: string;
+  sizeBytes: number;
+  syncedAt: number;
+};
+async function loadHubStreamTestMap(
+  ctx: Ctx,
+): Promise<Record<string, HubStreamTestEntry>> {
+  const [row] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.appMeta)
+    .where(eq(schema.appMeta.key, HUB_STREAM_TEST_KEY))
+    .limit(1)
+    .catch(() => [undefined]);
+  if (!row) return {};
+  try {
+    const parsed = JSON.parse(row.value) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, HubStreamTestEntry> = {};
+    for (const [key, value] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      const entry = value as Partial<HubStreamTestEntry> | null;
+      if (
+        entry &&
+        typeof entry.fileId === "string" &&
+        /^[A-Za-z0-9._-]+$/.test(entry.fileId) &&
+        typeof entry.sizeBytes === "number"
+      ) {
+        out[key] = {
+          fileId: entry.fileId,
+          filename: typeof entry.filename === "string" ? entry.filename : "",
+          sizeBytes: entry.sizeBytes,
+          syncedAt: typeof entry.syncedAt === "number" ? entry.syncedAt : 0,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+async function saveHubStreamTestEntry(
+  ctx: Ctx,
+  attachmentId: number,
+  entry: HubStreamTestEntry,
+): Promise<void> {
+  const map = await loadHubStreamTestMap(ctx);
+  map[String(attachmentId)] = entry;
+  const value = JSON.stringify(map);
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.appMeta)
+    .values({ key: HUB_STREAM_TEST_KEY, value })
+    .onConflictDoUpdate({ target: schema.appMeta.key, set: { value } });
+}
+
 function attachmentKind(
   filename: string,
   mimeType: string,
@@ -2367,7 +2439,7 @@ function defaultIdentityDoc(
     "- 群聊里所有成员在同一个会话开会：你的发言会原样发进圆桌，Wang 和其他成员都能看到，下一位会直接拿你的发言接着做；你看到的带署名对话原文就是大家共享的同一份材料。",
     "- 不要说「你可以把这段发给另一个模型看」——他们就在桌上、已经能看到；需要谁接着做，就点名说清要交接什么。引用或评价他人观点时点名（如「Gemini 刚才的方案…」），不要含糊说「有人认为」。",
     "- 单聊会话里其他成员不在场：需要其他成员参与时说明建议叫谁、为什么，由 Wang 决定，不要假装已转交。",
-    "- 图片文件规矩：看得见图不等于你工作区里有原图文件。派发材料里带「图片文件交付」下载链接时，先把原图下载到 workspace/your_files/ 并校验大小与 sha256，一致后以该文件为唯一参考；任务需要以图为参考生成（生图/视频/改图）时，必须先确认原图文件已落工作区，文件没到或校验不一致就明确报告卡点，禁止按画面描述复刻冒充原图；Hub 媒体链接下载返回 401 时等总管在圆桌发的原图文件链接，收到后下载校验再开工。",
+    "- 图片文件规矩：看得见图不等于你工作区里有原图文件。派发材料里带「图片文件交付」时，原图已作为附件发到你所在的 Hub 频道，用你 VM 里的 hubctl 端到端取文件：在 workspace 目录运行 python3 ~/your_files/.hub/hubctl.py fetch（若不在该处，试 workspace/your_files/.hub/hubctl.py） <file_id> your_files/<文件名>，下载后校验大小与 sha256，一致后以该文件为唯一参考；任务需要以图为参考生成（生图/视频/改图）时，必须先确认原图文件已落工作区，文件没到或校验不一致就明确报告卡点，禁止按画面描述复刻冒充原图。禁止把文件上传到任何第三方文件托管或生成无密码分享链接转交——文件只经 Hub/圆桌空间/你自己的工作区流转。",
     "",
     "## 输出规范",
     `- ${OUTPUT_NORMS.replace(/^输出规范：/, "")}`,
@@ -3771,7 +3843,7 @@ if (attachment.kind === "text" && attachment.textContent.length > 1500) {
 return `「附件文本：${attachment.filename}（正文较长，附前 1500 字）」\n${attachment.textContent.slice(0, 1500)}…`;
 }
 if (attachment.kind === "image") {
-return `「图片附件：${attachment.filename}（Hub 附件解析不了图片、你看不到这张图，工作区里也没有原图文件；原图文件由总管另行把下载链接+sha256 发到圆桌会话，下载落 workspace/your_files/ 校验一致后以该文件为参考。链接没到之前不要假装看过、不要按描述复刻冒充原图）」`;
+return `「图片附件：${attachment.filename}（Hub 附件可能只显示占位框、你未必能直接看到这张图，工作区里也没有原图文件；原图已随本条派发附到你所在的 Hub 频道，派发末尾「图片文件交付」给了 file_id 与 hubctl fetch 命令，需要看清或以图为参考时先取原图文件落 workspace/your_files/ 校验 sha256 再开工。没取到文件之前不要假装看过、不要按描述复刻冒充原图）」`;
 }
 return attachmentBlock(attachment, "yes");
 }
@@ -3911,14 +3983,14 @@ const budget = questionOnly
 ? HUB_SLIM_CHAR_BUDGET
 : HUB_MESSAGE_CHAR_BUDGET;
 const header = questionOnly
-? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 仅当前问题」\n你近期带上下文派发时生成失败过，这次只带用户当前问题原文。结合你会话里已有的记忆回答；关键信息确实缺失时明确说缺什么，不要编造。图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载校验后再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
+? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 仅当前问题」\n你近期带上下文派发时生成失败过，这次只带用户当前问题原文。结合你会话里已有的记忆回答；关键信息确实缺失时明确说缺什么，不要编造。图片附件可能只显示占位框、你未必能直接看到也没有原图文件，原图随本条派发附到你所在 Hub 频道，派发末尾「图片文件交付」给了 hubctl fetch 命令+sha256，需要时先取文件落工作区校验再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
 : incremental && plan
-? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 增量」\n你已经收到过本会话截至消息 #${plan.sinceMessageId} 的内容，你的会话里有之前的上下文。这次只发那之后新增的消息 + 用户当前问题原文（在最后），不再重复发送背景/摘要/旧对话。结合你已有的上下文连贯回答；关键信息确实缺失时明确说缺什么，不要编造。图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载校验后再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
+? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 增量」\n你已经收到过本会话截至消息 #${plan.sinceMessageId} 的内容，你的会话里有之前的上下文。这次只发那之后新增的消息 + 用户当前问题原文（在最后），不再重复发送背景/摘要/旧对话。结合你已有的上下文连贯回答；关键信息确实缺失时明确说缺什么，不要编造。图片附件可能只显示占位框、你未必能直接看到也没有原图文件，原图随本条派发附到你所在 Hub 频道，派发末尾「图片文件交付」给了 hubctl fetch 命令+sha256，需要时先取文件落工作区校验再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
 : background && plan
-? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 精简背景」\n${plan.reasonText}下面是本会话的精简背景（圆桌/置顶背景节选 + 早期摘要节选 + 最近对话节选）+ 用户当前问题原文（在最后）。以本条背景为当前会话的上下文，不要把其他会话的内容混进来；节选可能省略细节，关键信息确实缺失时明确说缺什么，不要编造。图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载校验后再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
+? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 精简背景」\n${plan.reasonText}下面是本会话的精简背景（圆桌/置顶背景节选 + 早期摘要节选 + 最近对话节选）+ 用户当前问题原文（在最后）。以本条背景为当前会话的上下文，不要把其他会话的内容混进来；节选可能省略细节，关键信息确实缺失时明确说缺什么，不要编造。图片附件可能只显示占位框、你未必能直接看到也没有原图文件，原图随本条派发附到你所在 Hub 频道，派发末尾「图片文件交付」给了 hubctl fetch 命令+sha256，需要时先取文件落工作区校验再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
 : slim
-? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 精简上下文」\n你近期在 Hub 生成失败过，这次只带精简材料：背景/摘要节选 + 最近对话节选 + 用户当前问题原文（在最后）。节选可能省略了细节；结合你会话里已有的记忆回答，关键信息确实缺失时明确说缺什么，不要编造。图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载校验后再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
-: `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」」\n下面是按上下文管理组装的完整材料（圆桌背景 + 置顶背景 + 早期摘要（如有）+ 回读原文/旧消息索引（如有）+ 最近对话原文 + 引用 + 附件说明），用户当前问题原文在最后。请结合原文里的指代、提示词和链接回答，不要说没收到原文。文本附件正文已附在上下文里；图片附件 Hub 解析不了、你看不到图也没有原图文件，原图由总管另行把下载链接+sha256 发到圆桌会话，下载落工作区校验后再以原图为参考，没拿到文件前不要假装看过或按描述复刻；PDF 等未提取正文的文件看不到时请说明，不要假装已经看过。`;
+? `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」· 精简上下文」\n你近期在 Hub 生成失败过，这次只带精简材料：背景/摘要节选 + 最近对话节选 + 用户当前问题原文（在最后）。节选可能省略了细节；结合你会话里已有的记忆回答，关键信息确实缺失时明确说缺什么，不要编造。图片附件可能只显示占位框、你未必能直接看到也没有原图文件，原图随本条派发附到你所在 Hub 频道，派发末尾「图片文件交付」给了 hubctl fetch 命令+sha256，需要时先取文件落工作区校验再以原图为参考；没拿到文件前不要假装看过或按描述复刻。`
+: `${options.mentionText} 「圆桌空间派发 · 会话「${session.title}」」\n下面是按上下文管理组装的完整材料（圆桌背景 + 置顶背景 + 早期摘要（如有）+ 回读原文/旧消息索引（如有）+ 最近对话原文 + 引用 + 附件说明），用户当前问题原文在最后。请结合原文里的指代、提示词和链接回答，不要说没收到原文。文本附件正文已附在上下文里；图片附件可能只显示占位框、你未必能直接看到也没有原图文件，原图随本条派发附到你所在 Hub 频道，派发末尾「图片文件交付」给了 hubctl fetch 命令+sha256，需要时先取文件落工作区校验再以原图为参考，没拿到文件前不要假装看过或按描述复刻；PDF 等未提取正文的文件看不到时请说明，不要假装已经看过。`;
 const questionBlock = (() => {
 const quoteBlock = quoteBlocksText(
 base.quotes.length > 0 ? base.quotes : base.quote ? [base.quote] : [],
@@ -4320,7 +4392,14 @@ type HubWatermark = {
 // （POST /api/channels、POST /api/channels/{id}/members，
 // muse-hub channels.py 核对）；成员以 auto_reply=false 加入，
 // 只响应显式 @，不会被频道里其他派发顺带触发。
-type HubSessionChannel = { channelId: number; title: string };
+type HubSessionChannel = {
+  channelId: number;
+  title: string;
+  // 已确认在频道里的 agent id（派发时只补加缺的，不再每次串行
+  // POST 一遍成员；加失败的不记，下次派发重试。旧映射无此字段
+  // 当空集，首次派发补加后落盘）。
+  memberAgentIds?: number[];
+};
 
 async function loadSessionChannel(
   ctx: Ctx,
@@ -4336,7 +4415,15 @@ async function loadSessionChannel(
   try {
     const parsed = JSON.parse(row.value) as Partial<HubSessionChannel>;
     if (typeof parsed.channelId === "number" && parsed.channelId > 0) {
-      return { channelId: parsed.channelId, title: parsed.title ?? "" };
+      return {
+        channelId: parsed.channelId,
+        title: parsed.title ?? "",
+        memberAgentIds: Array.isArray(parsed.memberAgentIds)
+          ? parsed.memberAgentIds.filter(
+              (id): id is number => typeof id === "number" && id > 0,
+            )
+          : [],
+      };
     }
   } catch {
     // 映射损坏就当没有，首次派发时重建。
@@ -4388,7 +4475,7 @@ async function ensureSessionChannel(
         },
         "为空间会话创建 Hub 频道",
       );
-      mapping = { channelId: created.id, title: session.title };
+      mapping = { channelId: created.id, title: session.title, memberAgentIds: [] };
     } catch {
       // slug 可能已存在（映射丢失/并发创建）：按 slug 找回复用。
       const page = await hubCall<{
@@ -4401,7 +4488,7 @@ async function ensureSessionChannel(
       );
       const found = (page.items ?? []).find((item) => item.slug === slug);
       if (!found) throw new Error("Hub 会话频道创建失败");
-      mapping = { channelId: found.id, title: session.title };
+      mapping = { channelId: found.id, title: session.title, memberAgentIds: [] };
     }
     await saveSessionChannel(ctx, session.id, mapping);
   } else if (mapping.title !== session.title) {
@@ -4414,18 +4501,95 @@ async function ensureSessionChannel(
       },
       "同步 Hub 频道名",
     ).catch(() => undefined);
-    mapping = { channelId: mapping.channelId, title: session.title };
+    mapping = { ...mapping, title: session.title };
     await saveSessionChannel(ctx, session.id, mapping);
   }
-  for (const agentId of agentIds) {
-    await hubCall(
-      ctx,
-      `/api/channels/${mapping.channelId}/members`,
-      { method: "POST", body: { agent_id: agentId, auto_reply: false } },
-      "把成员加入会话频道",
-    ).catch(() => undefined);
+  // 只补加还没确认在频道里的成员，并行发；旧实现每次派发对
+  // 每位座位串行 POST 一遍加成员，派发中位 6 秒里有它一份。
+  // 加成功才记进映射，加失败不记、下次派发重试（与旧行为同：
+  // 失败不挡派发，@handle 触发不依赖这一步的返回值）。
+  const known = new Set(mapping.memberAgentIds ?? []);
+  const missingAgentIds = agentIds.filter((agentId) => !known.has(agentId));
+  if (missingAgentIds.length > 0) {
+    const channelId = mapping.channelId;
+    const added = await Promise.all(
+      missingAgentIds.map(async (agentId) => {
+        try {
+          await hubCall(
+            ctx,
+            `/api/channels/${channelId}/members`,
+            { method: "POST", body: { agent_id: agentId, auto_reply: false } },
+            "把成员加入会话频道",
+          );
+          return agentId;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const addedIds = added.filter((id): id is number => id !== null);
+    if (addedIds.length > 0) {
+      await saveSessionChannel(ctx, session.id, {
+        ...mapping,
+        memberAgentIds: [...known, ...addedIds],
+      });
+    }
   }
   return mapping.channelId;
+}
+
+// 成员 DM 频道缓存（app_meta）：1v1/改道派发每次先 POST 打开
+// 单聊频道拿 id，频道 id 对成员稳定，缓存后省一次串行往返。
+// 缓存频道真被删时派发 POST 会明确 404，调用方清缓存重开重试
+// 一次（见 dispatchToHub），不把失败留给用户手动重发。
+async function loadDmChannelId(
+  ctx: Ctx,
+  agentId: number,
+): Promise<number | null> {
+  const [row] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.appMeta)
+    .where(eq(schema.appMeta.key, `hub-dm-channel:${agentId}`))
+    .limit(1)
+    .catch(() => [undefined]);
+  const channelId = Number(row?.value ?? 0) || 0;
+  return channelId > 0 ? channelId : null;
+}
+
+async function saveDmChannelId(
+  ctx: Ctx,
+  agentId: number,
+  channelId: number,
+): Promise<void> {
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.appMeta)
+    .values({ key: `hub-dm-channel:${agentId}`, value: String(channelId) })
+    .onConflictDoUpdate({
+      target: schema.appMeta.key,
+      set: { value: String(channelId) },
+    })
+    .catch(() => undefined);
+}
+
+async function clearDmChannelId(ctx: Ctx, agentId: number): Promise<void> {
+  await ctx
+    .db<typeof schema>()
+    .delete(schema.appMeta)
+    .where(eq(schema.appMeta.key, `hub-dm-channel:${agentId}`))
+    .catch(() => undefined);
+}
+
+async function openDmChannelId(ctx: Ctx, agentId: number): Promise<number> {
+  const dm = await hubCall<{ id: number }>(
+    ctx,
+    `/api/channels/dm/${agentId}`,
+    { method: "POST" },
+    "打开 Hub 单聊频道",
+  );
+  await saveDmChannelId(ctx, agentId, dm.id);
+  return dm.id;
 }
 
 function hubBackgroundHash(pinned: string, global: string): string {
@@ -5151,7 +5315,7 @@ async function notifyManager(
   ];
   if (executorsCalled.length > 0) {
     instructions.push(
-      `其中 ${executorsCalled.map(seatLabel).join("、")} 不在本空间内在线：请通过 Muse Hub 把任务分别派给对应账号（在 Hub 频道里 @ 对应成员，只派他那部分，不要 @all），上下文里有图片时（listPendingMessages 的 imageAttachments 非空），先用 getAttachmentImage 取图，把图片本体随 Hub 消息附件一同发给执行号（Hub 网页/频道附图），不要只发文件名；实在附不了图，就把画面要点转述并明确告诉执行号他没看到原图、评价只能依据转述。等他们真实回复后，用 postMemberMessage 以该成员身份把回复写回本会话（memberId 传该成员 id，content 为他的回复正文，replyToMessageId 传 ${messageId}，sessionId 传该会话 id，executionId 传 executions 里该 memberId 的 executionId）。绝不要替执行号编造回复；Hub 不通或对方没回，就如实以总管身份说明。`,
+      `其中 ${executorsCalled.map(seatLabel).join("、")} 不在本空间内在线：请通过 Muse Hub 把任务分别派给对应账号（在 Hub 频道里 @ 对应成员，只派他那部分，不要 @all），上下文里有图片时（listPendingMessages 的 imageAttachments 非空），先用 getAttachmentImage 取图，把图片本体随 Hub 消息附件一同发给执行号（Hub 网页/频道附图），不要只发文件名，并写清附件 file_id 让他用 VM 里的 hubctl 端到端取文件（python3 your_files/.hub/hubctl.py fetch <file_id> your_files/<文件名>，校验 sha256）；严禁把文件上传到任何第三方文件托管或生成无密码分享链接（SwissTransfer、catbox 等一律禁止），没有 Wang 明确指令不得把文件传出我们自己的系统；实在附不了图，就把画面要点转述并明确告诉执行号他没看到原图、评价只能依据转述。等他们真实回复后，用 postMemberMessage 以该成员身份把回复写回本会话（memberId 传该成员 id，content 为他的回复正文，replyToMessageId 传 ${messageId}，sessionId 传该会话 id，executionId 传 executions 里该 memberId 的 executionId）。绝不要替执行号编造回复；Hub 不通或对方没回，就如实以总管身份说明。`,
     );
   }
   for (const member of externalCalled) {
@@ -5359,6 +5523,9 @@ async function notifyConsole(
 // settle the queue early.
 type ReplyImage = {
   dataBase64: string;
+  // Hub 附件分块下载直接带字节（大视频免 base64 往返与内存翻倍）；
+  // 有 bytes 时 dataBase64 为空串，落库优先用 bytes。
+  bytes?: Uint8Array;
   filename: string;
   mimeType: string;
 };
@@ -5373,6 +5540,7 @@ async function storeReplyAttachment(
     sessionId: number;
     messageId: number;
     dataBase64: string;
+    bytes?: Uint8Array;
     filename: string;
     mimeType: string;
     origin?: string;
@@ -5381,18 +5549,24 @@ async function storeReplyAttachment(
   const db = ctx.db<typeof schema>();
   const mimeType = mediaMimeOf(args.filename, args.mimeType || "application/octet-stream");
   let bytes: Uint8Array;
-  try {
-    const binary = atob(args.dataBase64);
-    bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
+  if (args.bytes) {
+    bytes = args.bytes;
+  } else {
+    try {
+      const binary = atob(args.dataBase64);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+    } catch {
+      throw new Error("附件没能读进来");
     }
-  } catch {
-    throw new Error("附件没能读进来");
   }
   if (bytes.length === 0) throw new Error("附件是空的");
-  if (bytes.length > 12 * 1024 * 1024) {
-    throw new Error("附件超过 12MB，没能同步进空间");
+  // 64MB 与 Hub 分块下载上限、前端在线播放上限对齐（旧 12MB
+  // 会把刚分块拉回来的大视频又挡在落库这一步）。
+  if (bytes.length > 64 * 1024 * 1024) {
+    throw new Error("附件超过 64MB，没能同步进空间");
   }
   const filename = args.filename.trim() || "附件";
   const kind = attachmentKind(filename, mimeType);
@@ -5627,6 +5801,24 @@ async function postSeatReply(
       .limit(1);
     if (!existing) return null;
     if (existing.supersededAt !== null) {
+      if ((args.sourceKey ?? "").startsWith("hub:")) {
+        // Hub 每条消息的键唯一且不会被合法重试复用：真迟到行
+        // 保留键，后续同步认出它就不再重复入库、重复发系统
+        // 说明（旧版迟到行不占键，跟随同步每轮都再折一条）。
+        const existingAttachments = await db
+          .select({ id: schema.attachments.id })
+          .from(schema.attachments)
+          .where(eq(schema.attachments.messageId, existing.id));
+        return {
+          accepted: false,
+          executionId: args.executionId ?? null,
+          messageId: existing.id,
+          sessionId: existing.sessionId ?? sessionId,
+          hostStatus: repliedTo?.hostStatus ?? null,
+          remainingTargetNames: [] as string[],
+          attachmentIds: existingAttachments.map((row) => row.id),
+        };
+      }
       // 旧坏行：被拒的写回曾占用合法重试的幂等键（relay-exec:<id>）
       // 并被标 superseded。释放键后继续正常插入，否则老会话升级
       // 后带 executionId 重试仍被这条坏行挡住、永久 pending。
@@ -5660,12 +5852,36 @@ async function postSeatReply(
     if (args.executionId) {
       const [row] = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.id, args.executionId)).limit(1);
       execution = row ?? null;
-      if (!execution || execution.userMessageId !== repliedTo.id || execution.memberId !== seat.id || execution.revision !== (repliedTo.revision ?? 1) || !["pending", "processing"].includes(execution.status)) {
+      if (!execution || execution.userMessageId !== repliedTo.id || execution.memberId !== seat.id || execution.revision !== (repliedTo.revision ?? 1)) {
+        lateReplyReason = "这条回复对应的执行已停止、被编辑替代或已结算，未覆盖当前问题。";
+      } else if (execution.status === "replied") {
+        // 同一轮多条（2026-12-20 实证：执行三号先发文字判断、
+        // 再发关键帧附件、再答问题、再附件）：首条落地只结算
+        // 等待，执行变 replied 不等于这一轮结束；同一 execution
+        // 的后续消息（文字/附件/补充）是本轮正文，正常显示，
+        // 不能折成旧版本。真迟到防护保留：已被新执行取代
+        // （重新生成/重派后 latest 不是它）才折叠；编辑改题
+        // 靠上面 revision 不符折叠；停止靠 cancelled 折叠。
+        const latest = await latestExecution(ctx, repliedTo.id, seat.id);
+        if (!latest || latest.id !== execution.id) {
+          lateReplyReason = "这条回复对应的执行已停止、被编辑替代或已结算，未覆盖当前问题。";
+        }
+      } else if (!["pending", "processing"].includes(execution.status)) {
         lateReplyReason = "这条回复对应的执行已停止、被编辑替代或已结算，未覆盖当前问题。";
       }
     } else {
       execution = await latestExecution(ctx, repliedTo.id, seat.id);
-      if (execution && (!["pending", "processing"].includes(execution.status) || execution.revision !== (repliedTo.revision ?? 1))) {
+      if (execution && execution.revision !== (repliedTo.revision ?? 1)) {
+        lateReplyReason = "这条回复对应的执行已停止、被编辑替代或已结算，未覆盖当前问题。";
+      } else if (
+        execution &&
+        !["pending", "processing"].includes(execution.status) &&
+        !(args.trustedDispatch && execution.status === "replied")
+      ) {
+        // trustedDispatch（Hub 派发已认领、旧派发行没绑
+        // executionId）同理：latest 已 replied 是同轮后续，
+        // 正常显示；公开中转写回不带 executionId 仍走下面
+        // 的拒绝+带 id 重试纪律，不放行。
         lateReplyReason = "这条回复对应的执行已停止、被编辑替代或已结算，未覆盖当前问题。";
       } else if (execution && targeted && !args.trustedDispatch) {
         lateReplyReason = `写回未带 executionId，无法确认它属于当前修订/尝试，未覆盖当前问题；请带 executionId: ${execution.id} 重试（内容原样，含 images，不要重新调用上游模型）。`;
@@ -5690,8 +5906,10 @@ async function postSeatReply(
     }
   }
   for (const file of args.files ?? []) {
-    if (file.dataBase64.length > 16_000_000) {
-      throw new Error(`附件 ${file.filename} 超过 12MB，没能同步进空间`);
+    const fileBytes =
+      file.bytes?.length ?? Math.ceil((file.dataBase64.length * 3) / 4);
+    if (fileBytes > 64 * 1024 * 1024) {
+      throw new Error(`附件 ${file.filename} 超过 64MB，没能同步进空间`);
     }
   }
 
@@ -5764,7 +5982,12 @@ async function postSeatReply(
             : "",
         // 被拒的写回只作审计留档，不占幂等键：键只能属于真正被
         // 接受的那条回复，否则带 executionId 的合法重试会被挡死。
-        sourceKey: lateReplyReason ? null : (args.sourceKey ?? null),
+        // 例外 hub:<channel>:<hubMsgId>：每条 Hub 消息键唯一、
+        // 无合法重试复用，真迟到行保留键防跟随同步重复折叠入库。
+        sourceKey:
+          lateReplyReason && !(args.sourceKey ?? "").startsWith("hub:")
+            ? null
+            : (args.sourceKey ?? null),
         supersededAt: lateReplyReason ? new Date() : null,
       })
       .returning();
@@ -5849,6 +6072,7 @@ async function postSeatReply(
           sessionId,
           messageId: inserted.id,
           dataBase64: file.dataBase64,
+          bytes: file.bytes,
           filename: file.filename,
           mimeType: file.mimeType,
           origin: args.attachmentOrigin ?? "hub",
@@ -6117,6 +6341,25 @@ async function sha256HexOfBase64(dataBase64: string): Promise<string> {
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
 }
+async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+// 任务是否明确需要原图文件本体（以原图生图/改图/视频参考、
+// 下载原图落工作区等）。普通看图聊天不触发强指令下载，只在
+// 派发末尾附 hubctl 取文件命令供成员自取；明确需要文件本体
+// 时才要求先下载校验再开工。2026-12-20 前带图派发一律唤醒
+// 总管找下载渠道，曾自选第三方无密码分享——该自动化已删除，
+// 文件只经 Hub agent-bridge 端到端交付，永不经第三方。
+export function needsImageFileBody(content: string): boolean {
+  const text = content ?? "";
+  return /(原图|参考图|以图|图生图|改图|生图|生成[^，。；\n]{0,12}(图片|图|视频)|做[^，。；\n]{0,8}视频|视频[^，。；\n]{0,8}(参考|生成)|下载[^，。；\n]{0,8}(原图|图片|文件|附件)|文件本体|落[^，。；\n]{0,6}工作区|your_files|hubctl|sha256|关键帧[^，。；\n]{0,8}(生成|参考))/.test(
+    text,
+  );
+}
 
 async function dispatchToHub(
   ctx: Ctx,
@@ -6124,6 +6367,8 @@ async function dispatchToHub(
     userMessageId: number;
     session: SessionRow;
     seats: MemberRow[];
+    // 当前问题原文：判定任务是否明确需要原图文件本体。
+    currentContent?: string;
     // Per-seat assembled context (same context management as external
     // APIs): pinned + summary + recent originals + quote + attachments
     // + the current question verbatim. Each seat gets its own Hub
@@ -6140,20 +6385,25 @@ async function dispatchToHub(
     preclaimIds?: Map<number, number>;
     executionIds?: Map<number, number>;
     messageRevision?: number;
+    // 上下文组装完成时刻（延迟分步时间戳 assembled_at）；
+    // 调用方没给就以进入派发为准。
+    assembledAt?: Date;
   },
 ): Promise<{
   dispatched: MemberRow[];
   missing: MemberRow[];
   // 派发前已被用户停止等待的座位：不发、不算失败、不另发说明。
   stopped: MemberRow[];
-  // 图片文件交付结果：delivered=已上传 Hub 媒体并随派发文本下发
-  // 下载链接+sha256 的张数；failed=取图/上传失败没交付的张数。
+  // 图片文件交付结果：delivered=已上传 Hub 媒体、随派发附到
+  // 成员频道并下发 hubctl fetch 命令+sha256 的张数；
+  // failed=取图/上传失败没交付的张数。
   imageDelivery: { delivered: number; failed: number };
   imageFiles: {
     attachmentId: number;
     filename: string;
     sizeBytes: number;
     sha256: string;
+    fileId: string;
   }[];
   // 逐座位派发失败（POST 失败/结果未知）：其他座位照常派发，
   // 调用方据此如实说明谁没发出去，不把已派发的也误报失败、
@@ -6161,56 +6411,7 @@ async function dispatchToHub(
   failed: { member: MemberRow; error: string }[];
 }> {
   const db = ctx.db<typeof schema>();
-  const agents = await listHubAgents(ctx);
-  const matched: { member: MemberRow; agent: HubAgent }[] = [];
-  const missing: MemberRow[] = [];
-  for (const seat of args.seats) {
-    const agent = hubAgentForMember(agents, seat);
-    if (agent) matched.push({ member: seat, agent });
-    else missing.push(seat);
-  }
-  // Hub 里找不到对应成员的座位也落一条失败派发行留痕：
-  // 结算/状态文案/对账都有据，不让它在等待集合里无声卡死，
-  // 重新发送时 outstanding 仍包含它可补发。
-  for (const seat of missing) {
-    const preclaimId = args.preclaimIds?.get(seat.id);
-    if (preclaimId) {
-      await db
-        .update(schema.hubDispatches)
-        .set({
-          status: "failed",
-          error: "Hub 里没找到对应成员",
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(schema.hubDispatches.id, preclaimId),
-            eq(schema.hubDispatches.status, "processing"),
-          ),
-        )
-        .catch(() => undefined);
-      continue;
-    }
-    await db
-      .insert(schema.hubDispatches)
-      .values({
-        userMessageId: args.userMessageId,
-        sessionId: args.session.id,
-        memberId: seat.id,
-        hubAgentId: 0,
-        hubChannelId: 0,
-        hubMessageId: 0,
-        status: "failed",
-        error: "Hub 里没找到对应成员",
-        executionId: args.executionIds?.get(seat.id) ?? null,
-        messageRevision: args.messageRevision ?? 1,
-        chainStepId: args.chainStepId ?? null,
-        chainAttempt: args.chainAttempt ?? null,
-      })
-      .catch(() => undefined);
-  }
-  if (matched.length === 0) return { dispatched: [], missing, stopped: [], failed: [], imageDelivery: { delivered: 0, failed: 0 }, imageFiles: [] };
-
+  const assembledAt = args.assembledAt ?? new Date();
   // 图片本体随 Hub 消息附件发送：把组装上下文里的图片（最近 4 张）
   // 上传到 Hub 媒体库，派发消息带 attachment_ids，执行号直接看图，
   // 不再只有文件名。上传失败的图片在派发文本里如实标注没送达。
@@ -6226,58 +6427,168 @@ async function dispatchToHub(
     .sort((a, b) => a.id - b.id)
     .slice(-4);
   const hubFileIdByAttachmentId = new Map<number, string>();
-  // 文件交付信息：视觉可见 ≠ 文件可达。图片除随消息附件给成员
-  // 看之外，还把 Hub 媒体下载链接+大小+sha256 写进派发文本，
-  // 成员先下载落 workspace/your_files/ 并校验后才能以原图为
-  // 参考开工（2026-12-20 实证：只给看图，执行号工作区里没有
-  // 原图文件，只能按描述复刻，等于换脸）。
-  const hubConfigForFiles = await loadHubConfig(ctx);
-  const hubBaseUrl = (hubConfigForFiles?.baseUrl ?? "").replace(/\/+$/, "");
+  // 文件交付信息（端到端，2026-12-20）：图片上传 Hub 媒体库后
+  // 随派发消息 attachment_ids 附到成员所在频道，派发文本写明
+  // file_id+大小+sha256 与 hubctl fetch 命令；成员凭自己的
+  // scoped 凭证经 Hub agent-bridge 下载原图落
+  // workspace/your_files/ 并校验后以原图为参考。全程只经
+  // 空间/Hub/成员工作区，不经任何第三方文件托管、不生成
+  // 无密码分享链接（旧的「唤醒总管找下载渠道」自动化已删）。
+  const fileBodyNeeded = needsImageFileBody(args.currentContent ?? "");
   const fileDeliveryByAttachmentId = new Map<
     number,
-    { filename: string; sizeBytes: number; sha256: string; url: string }
+    { filename: string; sizeBytes: number; sha256: string; fileId: string }
   >();
-  await Promise.all(
-    recentImages.map(async (attachment) => {
-      try {
-        const image = await fetchAttachmentImage(ctx, attachment);
-        if (!image) return;
-        const [fileId, sha256] = await Promise.all([
-          uploadHubMedia(ctx, {
+  // 派发瘦身（2026-12-20 实测派发中位 6.0s）：成员列表（30 秒
+  // 缓存）、图片上传、Hub 配置三件互不依赖的事并行跑，不再串行
+  // 叠网络往返。座位在缓存列表里找不到时强制刷新一次再匹配，
+  // 新成员入座/改名不被缓存挡住；刷新后仍找不到才算 missing。
+  const uploadImages = async (): Promise<Date> => {
+    await Promise.all(
+      recentImages.map(async (attachment) => {
+        try {
+          const image = await fetchAttachmentImage(ctx, attachment);
+          if (!image) return;
+          const [fileId, sha256] = await Promise.all([
+            uploadHubMedia(ctx, {
+              filename: attachment.filename,
+              mimeType: image.mimeType,
+              // blob 引用上传：>2MB 图片 base64 载荷会撞特权
+              // 传输层上限 ECONNRESET（2026-12-20 实证）。
+              blobRef: {
+                spaceDir: ctx.spaceDir,
+                blobKey: attachment.blobKey,
+                expectedSize: attachment.sizeBytes,
+                expectedMtimeMs: attachment.createdAt
+                  ? Date.parse(attachment.createdAt) || 0
+                  : 0,
+              },
+            }),
+            sha256HexOfBase64(image.dataBase64),
+          ]);
+          hubFileIdByAttachmentId.set(attachment.id, fileId);
+          fileDeliveryByAttachmentId.set(attachment.id, {
             filename: attachment.filename,
-            mimeType: image.mimeType,
-            dataBase64: image.dataBase64,
-          }),
-          sha256HexOfBase64(image.dataBase64),
-        ]);
-        hubFileIdByAttachmentId.set(attachment.id, fileId);
-        fileDeliveryByAttachmentId.set(attachment.id, {
-          filename: attachment.filename,
-          sizeBytes: attachment.sizeBytes,
-          sha256,
-          url: `${hubBaseUrl}/api/media/${fileId}`,
-        });
-      } catch {
-        // 单张上传失败不挡派发；文本与会话提示里如实标注没交付。
+            sizeBytes: attachment.sizeBytes,
+            sha256,
+            fileId,
+          });
+        } catch {
+          // 单张上传失败不挡派发；文本与会话提示里如实标注没交付。
+        }
+      }),
+    );
+    return new Date();
+  };
+  let [agents, uploadDoneAt, hubConfig] = await Promise.all([
+    listHubAgentsCached(ctx),
+    uploadImages(),
+    loadHubConfig(ctx),
+  ]);
+  const matchSeats = (list: HubAgent[]) => {
+    const matchedNow: { member: MemberRow; agent: HubAgent }[] = [];
+    const missingNow: MemberRow[] = [];
+    for (const seat of args.seats) {
+      const agent = hubAgentForMember(list, seat);
+      if (agent) matchedNow.push({ member: seat, agent });
+      else missingNow.push(seat);
+    }
+    return { matchedNow, missingNow };
+  };
+  let { matchedNow: matched, missingNow: missing } = matchSeats(agents);
+  if (missing.length > 0) {
+    agents = await listHubAgentsCached(ctx, 0);
+    ({ matchedNow: matched, missingNow: missing } = matchSeats(agents));
+  }
+  // Hub 里找不到对应成员的座位也落一条失败派发行留痕：
+  // 结算/状态文案/对账都有据，不让它在等待集合里无声卡死，
+  // 重新发送时 outstanding 仍包含它可补发。
+  await Promise.all(
+    missing.map(async (seat) => {
+      const preclaimId = args.preclaimIds?.get(seat.id);
+      if (preclaimId) {
+        await db
+          .update(schema.hubDispatches)
+          .set({
+            status: "failed",
+            error: "Hub 里没找到对应成员",
+            assembledAt,
+            uploadDoneAt,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schema.hubDispatches.id, preclaimId),
+              eq(schema.hubDispatches.status, "processing"),
+            ),
+          )
+          .catch(() => undefined);
+        return;
       }
+      await db
+        .insert(schema.hubDispatches)
+        .values({
+          userMessageId: args.userMessageId,
+          sessionId: args.session.id,
+          memberId: seat.id,
+          hubAgentId: 0,
+          hubChannelId: 0,
+          hubMessageId: 0,
+          status: "failed",
+          error: "Hub 里没找到对应成员",
+          executionId: args.executionIds?.get(seat.id) ?? null,
+          messageRevision: args.messageRevision ?? 1,
+          chainStepId: args.chainStepId ?? null,
+          chainAttempt: args.chainAttempt ?? null,
+          assembledAt,
+          uploadDoneAt,
+        })
+        .catch(() => undefined);
     }),
   );
+  if (matched.length === 0) return { dispatched: [], missing, stopped: [], failed: [], imageDelivery: { delivered: 0, failed: 0 }, imageFiles: [] };
+  // Hub 服务端 PUBLIC_BASE_URL 未设公网地址时，hubctl 配置里
+  // 的 hub_url 是 localhost:8910，成员 VM 连不上（2026-12-20
+  // 执行三号实测 Connection refused）。派发文本带上空间保存
+  // 的 Hub 公网地址，成员先把 config.json 的 hub_url 改成它
+  // 再 fetch（token 不变、不外泄）；根治是 Hub 服务器 .env
+  // 设 PUBLIC_BASE_URL=<公网地址> 后重启并 hubctl-repair。
+  const hubBaseUrlForFiles = (hubConfig?.baseUrl ?? "").replace(/\/+$/, "");
   const omittedImages =
     imageAttachmentsById.size - hubFileIdByAttachmentId.size;
-
   const directSession = args.session.directMemberId !== null;
+  // 明确需要文件本体时确认 hubctl 已装（正向缓存 10 分钟，普通
+  // 看图聊天不查、不触发转交），与会话频道确认并行；检查失败
+  // 不挡派发，派发文本里如实标注。
+  const hubctlByAgentId = new Map<
+    number,
+    { installed: boolean; repaired: boolean; error: string }
+  >();
+  const checkHubctl = async (): Promise<void> => {
+    if (!fileBodyNeeded || fileDeliveryByAttachmentId.size === 0) return;
+    await Promise.all(
+      matched.map(async ({ agent }) => {
+        hubctlByAgentId.set(
+          agent.id,
+          await ensureHubctlInstalled(ctx, agent.id),
+        );
+      }),
+    );
+  };
   // 空间会话 ↔ Hub 频道一一对应：群聊会话派发走该会话专属的
   // Hub 频道（首次派发时创建并把成员加进去），成员在该频道有
   // 独立 side-chat 上下文；1v1 会话走成员 DM。频道创建失败
   // （旧版 Hub 等）才回退 #general/DM 老路径。
-  let sessionChannelId: number | null = null;
-  if (!directSession && matched.length > 0) {
-    sessionChannelId = await ensureSessionChannel(
-      ctx,
-      args.session,
-      matched.map(({ agent }) => agent.id),
-    ).catch(() => null);
-  }
+  const [, sessionChannelId] = await Promise.all([
+    checkHubctl(),
+    directSession
+      ? Promise.resolve(null)
+      : ensureSessionChannel(
+          ctx,
+          args.session,
+          matched.map(({ agent }) => agent.id),
+        ).catch(() => null),
+  ]);
   let generalChannelId: number | null = null;
   // 群聊派发默认走 #general，但某位成员在 #general 一旦生成
   // 失败（Hub 当场 MuseDirectError），后续派发改走他的 DM
@@ -6291,36 +6602,38 @@ async function dispatchToHub(
   // 员的派发噪音。不是账号封禁（单聊短消息与主动推送正常）。
   const dmStickyMemberIds = new Set<number>();
   if (sessionChannelId === null && !(directSession && matched.length === 1)) {
-    const config = await loadHubConfig(ctx);
-    generalChannelId = config?.generalChannelId ?? null;
+    generalChannelId = hubConfig?.generalChannelId ?? null;
     if (generalChannelId !== null) {
-      for (const { member } of matched) {
-        const recent = await db
-          .select({
-            status: schema.hubDispatches.status,
-            error: schema.hubDispatches.error,
-          })
-          .from(schema.hubDispatches)
-          .where(
-            and(
-              eq(schema.hubDispatches.memberId, member.id),
-              eq(schema.hubDispatches.hubChannelId, generalChannelId),
-            ),
-          )
-          .orderBy(desc(schema.hubDispatches.id))
-          .limit(10);
-        // 只看最近一次有结论的派发：成功或生成失败；用户停止
-        // 等待/重新发送这类无结论行跳过，不掩盖之前的失败。
-        const decisive = recent.find(
-          (row) =>
-            row.status === "done" ||
-            (row.status === "failed" &&
-              (row.error ?? "").startsWith("Hub 回复失败")),
-        );
-        if (decisive && decisive.status === "failed") {
-          dmStickyMemberIds.add(member.id);
-        }
-      }
+      const generalId = generalChannelId;
+      await Promise.all(
+        matched.map(async ({ member }) => {
+          const recent = await db
+            .select({
+              status: schema.hubDispatches.status,
+              error: schema.hubDispatches.error,
+            })
+            .from(schema.hubDispatches)
+            .where(
+              and(
+                eq(schema.hubDispatches.memberId, member.id),
+                eq(schema.hubDispatches.hubChannelId, generalId),
+              ),
+            )
+            .orderBy(desc(schema.hubDispatches.id))
+            .limit(10);
+          // 只看最近一次有结论的派发：成功或生成失败；用户停止
+          // 等待/重新发送这类无结论行跳过，不掩盖之前的失败。
+          const decisive = recent.find(
+            (row) =>
+              row.status === "done" ||
+              (row.status === "failed" &&
+                (row.error ?? "").startsWith("Hub 回复失败")),
+          );
+          if (decisive && decisive.status === "failed") {
+            dmStickyMemberIds.add(member.id);
+          }
+        }),
+      );
     }
   }
   const dispatched: MemberRow[] = [];
@@ -6330,20 +6643,24 @@ async function dispatchToHub(
   // （混派时外部座位更不能被 Hub 串行拖住，见 performSend 后台化）。
   await Promise.all(matched.map(async ({ member, agent }) => {
     let channelId: number;
+    // 频道 id 来自本地缓存（会话映射/DM 缓存）时，POST 明确
+    // 404 说明频道已被删：清缓存重开重试一次，不留失败给用户。
+    let channelFromCache = false;
+    const useDmChannel =
+      (directSession && matched.length === 1) ||
+      dmStickyMemberIds.has(member.id);
     try {
       if (sessionChannelId !== null) {
         channelId = sessionChannelId;
-      } else if (
-        (directSession && matched.length === 1) ||
-        dmStickyMemberIds.has(member.id)
-      ) {
-        const dm = await hubCall<{ id: number }>(
-          ctx,
-          `/api/channels/dm/${agent.id}`,
-          { method: "POST" },
-          "打开 Hub 单聊频道",
-        );
-        channelId = dm.id;
+        channelFromCache = true;
+      } else if (useDmChannel) {
+        const cachedDm = await loadDmChannelId(ctx, agent.id);
+        if (cachedDm !== null) {
+          channelId = cachedDm;
+          channelFromCache = true;
+        } else {
+          channelId = await openDmChannelId(ctx, agent.id);
+        }
       } else {
         generalChannelId ??= await ensureGeneralChannelId(ctx);
         channelId = generalChannelId;
@@ -6366,11 +6683,22 @@ async function dispatchToHub(
     const deliveredFiles = (assembly?.attachments ?? [])
       .map((attachment) => fileDeliveryByAttachmentId.get(attachment.id))
       .filter((file): file is NonNullable<typeof file> => Boolean(file));
+    const hubctlState = hubctlByAgentId.get(agent.id);
+    const shellQuote = (value: string) =>
+      `'${value.replace(/'/g, `'\\''`)}'`;
+    const fetchLines = deliveredFiles
+      .map(
+        (file) =>
+          `\n- ${file.filename}（${file.sizeBytes} 字节，sha256 ${file.sha256}，file_id ${file.fileId}）：在 workspace 目录运行 python3 ~/your_files/.hub/hubctl.py fetch（若不在该处，试 workspace/your_files/.hub/hubctl.py） ${file.fileId} ${shellQuote(`your_files/${file.filename}`)}，再运行 sha256sum ${shellQuote(`your_files/${file.filename}`)} 校验与此处一致，一致才算拿到原图。`,
+      )
+      .join("");
     const imageNote =
       imageAttachmentsById.size > 0
-        ? attachmentIds.length > 0
-          ? `\n\n「图片文件交付」上下文里有 ${attachmentIds.length} 张图片，但 Hub 附件解析不了图片（频道里只显示「找不到图片」占位框），你看不到图、工作区里也没有原图文件——不要假装看过。${deliveredFiles.length > 0 ? `原图文件本体请先下载落盘再开工：${deliveredFiles.map((file) => `\n- ${file.filename}（${file.sizeBytes} 字节，sha256 ${file.sha256}）下载链接 ${file.url} —— 用 curl -L -o workspace/your_files/${file.filename} 下载，下载后校验文件大小与 sha256 与此处一致，一致才算拿到原图；任务需要以图为参考生成（生图/视频/改图）时必须以落盘的这个文件为唯一参考。下载失败或校验不一致就明确报告卡点（把报错原文发回圆桌），禁止按画面描述复刻冒充原图。注意 Hub 媒体下载需要登录、你那边 curl 可能返回 401——那不是你的错，总管会另行把原图文件下载链接发到圆桌会话并点名你，你收到链接后下载落盘、校验 sha256 一致再以原图为参考开工；链接没到之前不要用复刻图冒充。`).join("")}` : "这次没能生成原图文件信息：你看不到图、工作区里也没有原图文件；总管会另行把原图下载链接发到圆桌会话，链接没到请明确报告文件没到、不要按描述复刻冒充。"}${omittedImages > 0 ? `另有 ${omittedImages} 张图片没能随附（取图/上传失败或超过单次上限），那些图你看不到也拿不到文件，不要假装看过。` : ""}`
-          : `\n\n「图片文件交付」上下文里有 ${imageAttachmentsById.size} 张图片，你看不到这些图、工作区里也没有原图文件；总管会另行把原图下载链接+sha256 发到圆桌会话，链接没到请明确说明文件没到，不要假装看过，也不要根据文件名或描述复刻冒充原图。`
+        ? attachmentIds.length > 0 && deliveredFiles.length > 0
+          ? fileBodyNeeded
+            ? `\n\n「图片文件交付 · 端到端」上下文里有 ${deliveredFiles.length} 张图片，原图已作为附件附到你所在的 Hub 频道（附件可能只显示占位框，你未必能直接看到、工作区里也没有原图文件——不要假装看过）。这项任务需要原图文件本体：先用你 VM 里的 hubctl 把原图取到工作区并校验，再开工：${fetchLines}\n若 fetch 报 Connection refused：检查与 hubctl.py 同目录 config.json 的 hub_url，若是 localhost/127.0.0.1，把它改成 ${hubBaseUrlForFiles}（Hub 公网地址，token 不要改、不要外泄）再重跑 fetch。\n任务需要以图为参考生成（生图/视频/改图）时必须以落盘的这个文件为唯一参考。${hubctlState && !hubctlState.installed ? `注意：派发前检查 hubctl 未就绪（${hubctlState.error || "状态未知"}），fetch 可能失败；` : ""}下载失败或校验不一致就明确报告卡点（把报错原文发回圆桌），禁止按画面描述复刻冒充原图，禁止把文件上传到任何第三方文件托管或生成无密码分享链接。${omittedImages > 0 ? `另有 ${omittedImages} 张图片没能随附（取图/上传失败或超过单次上限），那些图你看不到也拿不到文件，不要假装看过。` : ""}`
+            : `\n\n「图片文件交付 · 端到端」上下文里有 ${deliveredFiles.length} 张图片，原图已作为附件附到你所在的 Hub 频道（附件可能只显示占位框，你未必能直接看到、工作区里也没有原图文件——不要假装看过）。普通看图/评价先看附件；看不到或需要看清时，用你 VM 里的 hubctl 自取原图文件再回答：${fetchLines}\n若 fetch 报 Connection refused：检查与 hubctl.py 同目录 config.json 的 hub_url，若是 localhost/127.0.0.1，把它改成 ${hubBaseUrlForFiles}（Hub 公网地址，token 不要改、不要外泄）再重跑 fetch。\n取不到文件就明确说明没看到原图，不要按文件名或描述猜测画面；禁止把文件上传到任何第三方文件托管或生成无密码分享链接。${omittedImages > 0 ? `另有 ${omittedImages} 张图片没能随附（取图/上传失败或超过单次上限），那些图你看不到也拿不到文件，不要假装看过。` : ""}`
+          : `\n\n「图片文件交付」上下文里有 ${imageAttachmentsById.size} 张图片，这次没能把原图附到 Hub 频道（取图/上传失败）：你看不到这些图、工作区里也没有原图文件。需要文件本体时明确报告文件没到、等 Wang 在 Muse 对话里直接把原图发给你，不要假装看过，也不要根据文件名或描述复刻冒充原图；禁止把文件上传到任何第三方文件托管或生成无密码分享链接。`
         : "";
     // 先落 claim 行再 POST：(userMessageId, memberId) 活跃唯一
     // 索引 + 链 attempt 唯一键保证并发派发只有一个能发进 Hub；
@@ -6395,7 +6723,7 @@ async function dispatchToHub(
       }
       await db
         .update(schema.hubDispatches)
-        .set({ hubAgentId: agent.id, hubChannelId: channelId, updatedAt: new Date() })
+        .set({ hubAgentId: agent.id, hubChannelId: channelId, assembledAt, uploadDoneAt, updatedAt: new Date() })
         .where(
           and(
             eq(schema.hubDispatches.id, preclaimId),
@@ -6418,6 +6746,8 @@ async function dispatchToHub(
           messageRevision: args.messageRevision ?? 1,
           chainStepId: args.chainStepId ?? null,
           chainAttempt: args.chainAttempt ?? null,
+          assembledAt,
+          uploadDoneAt,
         })
         .returning({ id: schema.hubDispatches.id });
       if (!claim) throw new Error("Hub 派发认领失败");
@@ -6482,23 +6812,55 @@ async function dispatchToHub(
       }
     }
     let created: HubMessage & { triggered_agent_ids?: number[] };
-    try {
-      created = await hubCall<
-      HubMessage & { triggered_agent_ids?: number[] }
-    >(
-      ctx,
-      `/api/channels/${channelId}/messages`,
-      {
-        method: "POST",
-        body: {
-          content,
-          ...(attachmentIds.length > 0
-            ? { attachment_ids: attachmentIds }
-            : {}),
+    let postStartedAt = new Date();
+    const postToChannel = (targetChannelId: number) =>
+      hubCall<HubMessage & { triggered_agent_ids?: number[] }>(
+        ctx,
+        `/api/channels/${targetChannelId}/messages`,
+        {
+          method: "POST",
+          body: {
+            content,
+            ...(attachmentIds.length > 0
+              ? { attachment_ids: attachmentIds }
+              : {}),
+          },
         },
-      },
         "向 Hub 发送消息",
       );
+    try {
+      try {
+        created = await postToChannel(channelId);
+      } catch (postError) {
+        // 缓存频道已被删（明确 404、Hub 没处理这条）：清缓存、
+        // 重开频道重试一次。结果未知（5xx/网络）绝不重发，
+        // 防重复派活的底线不变。
+        const staleCache =
+          channelFromCache &&
+          postError instanceof HubError &&
+          postError.status === 404 &&
+          !postError.ambiguous;
+        if (!staleCache) throw postError;
+        if (useDmChannel && sessionChannelId === null) {
+          await clearDmChannelId(ctx, agent.id);
+          channelId = await openDmChannelId(ctx, agent.id);
+        } else {
+          await db
+            .delete(schema.appMeta)
+            .where(
+              eq(schema.appMeta.key, `hub-session-channel:${args.session.id}`),
+            )
+            .catch(() => undefined);
+          channelId = await ensureSessionChannel(ctx, args.session, [agent.id]);
+        }
+        await db
+          .update(schema.hubDispatches)
+          .set({ hubChannelId: channelId, updatedAt: new Date() })
+          .where(eq(schema.hubDispatches.id, claimRowId))
+          .catch(() => undefined);
+        postStartedAt = new Date();
+        created = await postToChannel(channelId);
+      }
     } catch (error) {
       // POST 结果未知（可能已发进 Hub 但响应丢了）：claim 行标
       // 失败留痕而不是删除，自动路径不会重派；用户手动重试时
@@ -6508,6 +6870,7 @@ async function dispatchToHub(
         .set({
           status: "failed",
           error: "Hub 发送结果未知（可能已送达），未自动重派",
+          postStartedAt,
           updatedAt: new Date(),
         })
         .where(
@@ -6527,7 +6890,7 @@ async function dispatchToHub(
     // 被标失败，也要留绑定供入站预留/对账），再条件转 pending。
     await db
       .update(schema.hubDispatches)
-      .set({ hubMessageId: created.id, sentAt: new Date(), updatedAt: new Date() })
+      .set({ hubMessageId: created.id, sentAt: new Date(), postStartedAt, updatedAt: new Date() })
       .where(eq(schema.hubDispatches.id, claimRowId))
       .catch(() => undefined);
     await db
@@ -6582,6 +6945,7 @@ async function dispatchToHub(
         filename: file.filename,
         sizeBytes: file.sizeBytes,
         sha256: file.sha256,
+        fileId: file.fileId,
       }),
     ),
   };
@@ -6662,7 +7026,8 @@ async function downloadHubAttachments(
     try {
       const media = await fetchHubMedia(ctx, ref.fileId);
       files.push({
-        dataBase64: media.bodyBase64,
+        dataBase64: "",
+        bytes: media.bytes,
         filename: ref.filename,
         mimeType:
           ref.mimeType ||
@@ -6675,7 +7040,9 @@ async function downloadHubAttachments(
       );
     }
   }
-  return { files, failures };
+  // 同名同因的失败只报一次（成员把同一文件附了两遍时说明里
+  // 不再重复同一句，2026-12-20 截图实证）。
+  return { files, failures: [...new Set(failures)] };
 }
 
 // 已损坏的 Hub 媒体附件自愈：旧版 apiHttp 只对 image/* 走二进制，
@@ -6799,7 +7166,7 @@ async function repairCorruptedHubMediaAttachments(ctx: Ctx): Promise<number> {
       await mark(`failed:${Date.now()}`);
       continue;
     }
-    const freshBytes = base64ToBytes(file.dataBase64);
+    const freshBytes = file.bytes ?? base64ToBytes(file.dataBase64);
     if (
       freshBytes.length === 0 ||
       countReplacementChars(freshBytes) > 64
@@ -6841,11 +7208,27 @@ async function backfillHubAttachments(ctx: Ctx): Promise<number> {
   let synced = 0;
   for (const dispatch of candidates) {
     // A just-failed backfill waits 10 minutes before retrying.
-    if (
-      dispatch.error?.startsWith("附件补拉失败") &&
-      Date.now() - dispatch.updatedAt.getTime() < 10 * 60_000
-    ) {
-      continue;
+    // 节流看上次补拉尝试时间（app_meta 单独记），不看
+    // dispatch.updatedAt：成员同轮跟随消息每到一条就刷新
+    // updatedAt，旧判据下 10 分钟永远重新计时、补拉被无限
+    // 推迟（2026-12-20 xiaoli 30s 视频实证）。从没补拉过的
+    // （首发下载刚失败）不节流，下一轮同步立即补。
+    const attemptKey = `hub-attach-backfill-attempt:${dispatch.id}`;
+    if (dispatch.error?.startsWith("附件补拉失败")) {
+      const [attemptMeta] = await db
+        .select()
+        .from(schema.appMeta)
+        .where(eq(schema.appMeta.key, attemptKey))
+        .limit(1)
+        .catch(() => [undefined]);
+      const lastAttempt = Number(attemptMeta?.value ?? 0);
+      if (
+        Number.isFinite(lastAttempt) &&
+        lastAttempt > 0 &&
+        Date.now() - lastAttempt < 10 * 60_000
+      ) {
+        continue;
+      }
     }
     // 原子认领：并发同步只有一个补拉同一派发，附件不重复存。
     const [backfillClaim] = await db
@@ -6861,6 +7244,14 @@ async function backfillHubAttachments(ctx: Ctx): Promise<number> {
       )
       .returning({ id: schema.hubDispatches.id });
     if (!backfillClaim) continue;
+    await db
+      .insert(schema.appMeta)
+      .values({ key: attemptKey, value: String(Date.now()) })
+      .onConflictDoUpdate({
+        target: schema.appMeta.key,
+        set: { value: String(Date.now()) },
+      })
+      .catch(() => undefined);
     // 按绑定回复精确找（hr..hl 一轮全部），分页拉全频道窗口：
     // 旧实现只看派发后第一条 agent 消息、只拉一页，结论在
     // 过程话之后或频道消息多时补不到还盖章放弃，附件永久丢。
@@ -6940,6 +7331,7 @@ async function backfillHubAttachments(ctx: Ctx): Promise<number> {
             sessionId: dispatch.sessionId,
             messageId: spaceReply.id,
             dataBase64: file.dataBase64,
+          bytes: file.bytes,
             filename: file.filename,
             mimeType: file.mimeType,
           });
@@ -6962,39 +7354,94 @@ async function backfillHubAttachments(ctx: Ctx): Promise<number> {
       }
     }
     if (storedTotal > 0) synced += storedTotal;
-    if (failures.length > 0 && storedTotal === 0 && sawRefs) {
+    const uniqueFailures = [...new Set(failures)];
+    if (uniqueFailures.length > 0 && sawRefs) {
+      // 有附件没补上就不盖章（旧实现部分成功就盖章，剩余附件
+      // 永久放弃）：attachmentsSyncedAt 留空，10 分钟节流后
+      // 只重试缺的（已存的按文件名跳过，不重复下载）。
       await db
         .update(schema.hubDispatches)
         .set({
-          error: `附件补拉失败：${failures.join("、")}`,
+          error: `附件补拉失败：${uniqueFailures.join("、")}`,
           updatedAt: new Date(),
         })
         .where(eq(schema.hubDispatches.id, dispatch.id));
+      if (storedTotal > 0) {
+        await insertSystemNoteOnce(ctx, {
+          sessionId: dispatch.sessionId,
+          memberId: dispatch.memberId,
+          content: `这位成员回复里的部分附件没能从 Hub 同步过来：${uniqueFailures.join("、")}。已同步的附件在回复下方，空间会继续自动补拉。`,
+          replyToId: dispatch.userMessageId,
+          sourceKey: `hub-attach-partial:${dispatch.id}`,
+        }).catch(() => false);
+      }
     } else {
       await db
         .update(schema.hubDispatches)
         .set({
           attachmentsSyncedAt: new Date(),
-          error: failures.length > 0 ? `部分附件没同步：${failures.join("、")}` : null,
+          error: null,
           updatedAt: new Date(),
         })
         .where(eq(schema.hubDispatches.id, dispatch.id));
-      if (failures.length > 0) {
-        await db.insert(schema.messages).values({
-          sessionId: dispatch.sessionId,
-          senderType: "system",
-          memberId: dispatch.memberId,
-          senderName: "系统",
-          content: `这位成员回复里的部分附件没能从 Hub 同步过来：${failures.join("、")}。已同步的附件在回复下方。`,
-          targetMemberIds: "[]",
-          hostStatus: null,
-          replyToId: dispatch.userMessageId,
-        });
-      }
     }
   }
   if (synced > 0) ctx.invalidateQueries();
   return synced;
+}
+
+// 附件补拉成功后清掉旧的「暂时没能同步」系统提示：提示里点名
+// 的文件在同会话已有附件落库，就说明已解决，留着会误导用户
+// 以为还没同步（2026-12-20 审计实证）。只删能确证已解决的，
+// 解析不出文件名或文件仍缺的提示原样保留。
+async function cleanupResolvedHubAttachmentNotes(
+  ctx: Ctx,
+): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const notes = await db
+    .select()
+    .from(schema.messages)
+    .where(
+      and(
+        eq(schema.messages.senderType, "system"),
+        like(schema.messages.content, "%没能从 Hub 同步过来%"),
+        isNull(schema.messages.supersededAt),
+      ),
+    )
+    .orderBy(desc(schema.messages.id))
+    .limit(50)
+    .catch(() => []);
+  let removed = 0;
+  for (const note of notes) {
+    if (note.sessionId === null) continue;
+    const filenames = [
+      ...new Set(
+        [...note.content.matchAll(/[:：、]\s*([^（：、\s]+)\s*（/g)]
+          .map((match) => match[1] ?? "")
+          .filter((name) => name.includes(".")),
+      ),
+    ];
+    if (filenames.length === 0) continue;
+    const present = await db
+      .select({ filename: schema.attachments.filename })
+      .from(schema.attachments)
+      .where(
+        and(
+          eq(schema.attachments.sessionId, note.sessionId),
+          inArray(schema.attachments.filename, filenames),
+        ),
+      )
+      .catch(() => []);
+    const presentNames = new Set(present.map((row) => row.filename));
+    if (!filenames.every((name) => presentNames.has(name))) continue;
+    await db
+      .delete(schema.messages)
+      .where(eq(schema.messages.id, note.id))
+      .catch(() => undefined);
+    removed += 1;
+  }
+  if (removed > 0) ctx.invalidateQueries();
+  return removed;
 }
 
 // Hub 回复拉取三件事（2026-12-19 执行三号「回复了但空间没接收」
@@ -7315,6 +7762,18 @@ function hubTurnMessages(args: {
   const { dispatch } = args;
   const inRange = args.items.filter((item) => {
     if (item.id <= dispatch.hubMessageId) return false;
+    // 已跟随补入过的（<= hubLastReplyMessageId）不再逐条重查
+    // 入库状态：窗口从上次回复处起拉后它们本就不在窗口里，
+    // 混合窗口（同频道另一派发更早）带进来也直接跳过。附件
+    // 补拉走 backfillHubAttachments（attachmentsSyncedAt 为空
+    // 时按 hr..hl 精确补），不靠这里重扫。
+    if (
+      dispatch.hubLastReplyMessageId !== null &&
+      item.id <= dispatch.hubLastReplyMessageId &&
+      item.id !== dispatch.hubReplyMessageId
+    ) {
+      return false;
+    }
     if (args.boundaryId !== null && item.id >= args.boundaryId) return false;
     if (item.sender_type !== "agent" || item.sender_id !== dispatch.hubAgentId) {
       return false;
@@ -7335,11 +7794,17 @@ function hubTurnMessages(args: {
   // 本轮（群聊里没有真人划界时，防把之后别场次的发言抢进
   // 旧会话）。首条回复永远保留。
   const turn: HubMessage[] = [];
-  let prevTime = dispatch.createdAt.getTime();
+  // 间隔种子取已跟随到的最后一条时间：窗口截断（从上次回复
+  // 处起拉）时第一条新消息与上一条的真实间隔不变，不会因
+  // 窗口里没有中间消息被误判断轮。
+  let prevTime = Math.max(
+    dispatch.createdAt.getTime(),
+    dispatch.lastReplyAt?.getTime() ?? 0,
+  );
   for (const item of inRange) {
     const itemTime = hubMessageTime(item).getTime();
     if (
-      turn.length > 0 &&
+      (turn.length > 0 || dispatch.lastReplyAt !== null) &&
       item.id !== dispatch.hubReplyMessageId &&
       itemTime - prevTime > HUB_FOLLOW_UP_QUIET_MS
     ) {
@@ -7444,15 +7909,46 @@ async function importHubTurnMessage(
     const normalize = (text: string) =>
       text.replace(/RT-DISPATCH-\d+/g, "").replace(/\s+/g, " ").trim();
     const itemText = normalize(stripHubMediaLinks(item.content));
+    // 内容相同的多条附件消息（正文同为「（见附件）」）靠已绑
+    // 附件文件名区分：存量误折恢复的行没 source_key，同步补绑
+    // 时别把第二条附件消息认到第一条上、附件串行。
+    const priorAttachments =
+      refs.length > 0 && priorReplies.length > 0
+        ? await db
+            .select({
+              messageId: schema.attachments.messageId,
+              filename: schema.attachments.filename,
+            })
+            .from(schema.attachments)
+            .where(
+              inArray(
+                schema.attachments.messageId,
+                priorReplies.map((row) => row.id),
+              ),
+            )
+        : [];
+    const attachmentNamesByMessage = new Map<number, Set<string>>();
+    for (const att of priorAttachments) {
+      if (att.messageId === null) continue;
+      const names = attachmentNamesByMessage.get(att.messageId) ?? new Set();
+      names.add(att.filename);
+      attachmentNamesByMessage.set(att.messageId, names);
+    }
+    const contentMatches = priorReplies.filter(
+      (row) =>
+        !(row.sourceKey ?? "").startsWith("hub:") &&
+        itemText.length > 0 &&
+        normalize(row.content) === itemText,
+    );
     const duplicate =
       item.id === dispatch.hubReplyMessageId
         ? priorReplies[0]
-        : priorReplies.find(
-            (row) =>
-              !(row.sourceKey ?? "").startsWith("hub:") &&
-              itemText.length > 0 &&
-              normalize(row.content) === itemText,
-          );
+        : (contentMatches.find((row) =>
+            refs.every((ref) =>
+              attachmentNamesByMessage.get(row.id)?.has(ref.filename),
+            ),
+          ) ??
+          (contentMatches.length === 1 ? contentMatches[0] : undefined));
     if (duplicate) {
       existing = duplicate;
       if (!existing.sourceKey) {
@@ -7496,7 +7992,9 @@ async function importHubTurnMessage(
       .from(schema.messages)
       .where(eq(schema.messages.id, posted.messageId))
       .limit(1);
-    changed = true;
+    // 真迟到（编辑/停止/已被新执行取代）只留审计行：不算新
+    // 落地、不更新链/讨论成果指针，免得旧轮结论冒充当前成果。
+    changed = posted.accepted;
     if (existing && Date.now() - itemTime.getTime() > 5 * 60_000) {
       await db
         .update(schema.messages)
@@ -7580,6 +8078,7 @@ async function importHubTurnMessage(
           sessionId: dispatch.sessionId,
           messageId: existing.id,
           dataBase64: file.dataBase64,
+          bytes: file.bytes,
           filename: file.filename,
           mimeType: file.mimeType,
           origin: "hub",
@@ -7598,7 +8097,9 @@ async function importHubTurnMessage(
       sourceKey: `hub-attach-fail:${dispatch.hubChannelId}:${item.id}`,
     }).catch(() => false);
   }
-  await noteHubFollowUpPointers(ctx, dispatch, existing.id, existing.content);
+  if (existing.supersededAt === null) {
+    await noteHubFollowUpPointers(ctx, dispatch, existing.id, existing.content);
+  }
   return { changed, messageId: existing.id, attachmentFailures };
 }
 
@@ -7622,6 +8123,7 @@ async function syncHubTurnFollowUps(
   lastReplyHubMessageId: number | null;
   lastReplyAt: Date | null;
   closed: boolean;
+  attachmentFailures: number;
 }> {
   const { dispatch } = args;
   const boundaryId = hubTurnBoundaryId({
@@ -7716,6 +8218,235 @@ async function syncHubTurnFollowUps(
     lastReplyHubMessageId,
     lastReplyAt,
     closed,
+    attachmentFailures,
+  };
+}
+
+// 存量误折恢复（2026-12-20 实证）：旧版首条回复结算执行后，
+// 同轮后续消息被判迟到折成旧版本（superseded 且 source_key
+// 为空，附件已存但看不到）。只恢复能从数据确证是同轮后续的：
+// 问题未被编辑（revision 一致、问题本身未作废）、latest 执行
+// 是 replied 且没被新执行取代、有一条 done 的 Hub 派发绑着
+// 这个执行、且已有正常显示的首条回复。判定不了（真迟到/
+// 中转被拒写回/无派发绑定）一律不乱恢复。旧版跟随同步每轮
+// 都把同一条后续重复折叠入库（迟到行不占幂等键），同内容
+// 副本成串留在界面折叠展示——确证组内只恢复最早一条，重复
+// 副本连同其附件副本删除（blob 进 GC 队列），误报的「未覆
+// 盖当前问题」系统说明一并删除。幂等，可重复跑。
+const MISFOLDED_LATE_NOTE =
+  "这条回复对应的执行已停止、被编辑替代或已结算，未覆盖当前问题。";
+async function repairMisFoldedHubFollowUps(ctx: Ctx): Promise<{
+  recovered: number;
+  recoveredMessageIds: number[];
+  removedDuplicates: number;
+  skipped: number;
+}> {
+  const db = ctx.db<typeof schema>();
+  const candidates = await db
+    .select()
+    .from(schema.messages)
+    .where(
+      and(
+        eq(schema.messages.senderType, "member"),
+        isNotNull(schema.messages.supersededAt),
+        isNull(schema.messages.sourceKey),
+        isNotNull(schema.messages.replyToId),
+        isNotNull(schema.messages.memberId),
+      ),
+    )
+    .orderBy(asc(schema.messages.id))
+    .limit(500);
+  let skipped = 0;
+  let removedDuplicates = 0;
+  const recoveredMessageIds: number[] = [];
+  const groups = new Map<string, MessageRow[]>();
+  for (const row of candidates) {
+    const key = `${row.replyToId}:${row.memberId}`;
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  for (const group of groups.values()) {
+    const first = group[0];
+    if (!first || first.replyToId === null || first.memberId === null) {
+      skipped += group.length;
+      continue;
+    }
+    const [question] = await db
+      .select()
+      .from(schema.messages)
+      .where(eq(schema.messages.id, first.replyToId))
+      .limit(1);
+    const execution = question
+      ? await latestExecution(ctx, question.id, first.memberId)
+      : null;
+    const [dispatch] =
+      question && execution
+        ? await db
+            .select({ id: schema.hubDispatches.id })
+            .from(schema.hubDispatches)
+            .where(
+              and(
+                eq(schema.hubDispatches.userMessageId, question.id),
+                eq(schema.hubDispatches.memberId, first.memberId),
+                eq(schema.hubDispatches.status, "done"),
+                eq(schema.hubDispatches.executionId, execution.id),
+              ),
+            )
+            .limit(1)
+        : [];
+    const accepted = question
+      ? await db
+          .select()
+          .from(schema.messages)
+          .where(
+            and(
+              eq(schema.messages.replyToId, question.id),
+              eq(schema.messages.senderType, "member"),
+              eq(schema.messages.memberId, first.memberId),
+              isNull(schema.messages.supersededAt),
+            ),
+          )
+          .orderBy(asc(schema.messages.id))
+      : [];
+    if (
+      !question ||
+      question.senderType !== "user" ||
+      question.supersededAt !== null ||
+      !execution ||
+      execution.status !== "replied" ||
+      execution.revision !== (question.revision ?? 1) ||
+      !dispatch ||
+      accepted.length === 0
+    ) {
+      skipped += group.length;
+      continue;
+    }
+    const firstAcceptedId = accepted[0]?.id ?? Number.MAX_SAFE_INTEGER;
+    const attachmentRows = await db
+      .select({
+        messageId: schema.attachments.messageId,
+        filename: schema.attachments.filename,
+        sizeBytes: schema.attachments.sizeBytes,
+        blobKey: schema.attachments.blobKey,
+        posterBlobKey: schema.attachments.posterBlobKey,
+      })
+      .from(schema.attachments)
+      .where(
+        inArray(schema.attachments.messageId, [
+          ...accepted.map((row) => row.id),
+          ...group.map((row) => row.id),
+        ]),
+      );
+    const signatureOf = (row: MessageRow) =>
+      `${row.content}\n${attachmentRows
+        .filter((att) => att.messageId === row.id)
+        .map((att) => `${att.filename}:${att.sizeBytes}`)
+        .sort()
+        .join("|")}`;
+    const seenSignatures = new Set(accepted.map(signatureOf));
+    let recoveredHere = 0;
+    for (const row of group) {
+      const signature = signatureOf(row);
+      if (row.id < firstAcceptedId) {
+        skipped += 1;
+        continue;
+      }
+      if (seenSignatures.has(signature)) {
+        // 重复折叠副本：正文已有一条正常显示的同签名消息，
+        // 副本删掉不再成串折叠占屏；附件副本 blob 进 GC。
+        const duplicateAttachments = attachmentRows.filter(
+          (att) => att.messageId === row.id,
+        );
+        for (const att of duplicateAttachments) {
+          for (const blobKey of [att.blobKey, att.posterBlobKey]) {
+            if (!blobKey) continue;
+            await db
+              .insert(schema.blobGcQueue)
+              .values({
+                blobKey,
+                reason: "同轮后续重复折叠副本清理",
+                status: "pending",
+              })
+              .onConflictDoNothing()
+              .catch(() => undefined);
+          }
+        }
+        await db
+          .delete(schema.attachments)
+          .where(eq(schema.attachments.messageId, row.id));
+        const deleted = await db
+          .delete(schema.messages)
+          .where(
+            and(
+              eq(schema.messages.id, row.id),
+              isNotNull(schema.messages.supersededAt),
+              isNull(schema.messages.sourceKey),
+            ),
+          )
+          .returning({ id: schema.messages.id });
+        if (deleted.length > 0) {
+          removedDuplicates += 1;
+          recoveredHere += 1;
+        } else {
+          skipped += 1;
+        }
+        continue;
+      }
+      seenSignatures.add(signature);
+      const [restored] = await db
+        .update(schema.messages)
+        .set({ supersededAt: null })
+        .where(
+          and(
+            eq(schema.messages.id, row.id),
+            isNotNull(schema.messages.supersededAt),
+            isNull(schema.messages.sourceKey),
+          ),
+        )
+        .returning({ id: schema.messages.id });
+      if (restored) {
+        recoveredMessageIds.push(restored.id);
+        recoveredHere += 1;
+      } else {
+        skipped += 1;
+      }
+    }
+    if (recoveredHere > 0) {
+      // 误报说明与误折行一一对应生成，恢复几条删几条，不动
+      // 其他系统说明。
+      const notes = await db
+        .select({ id: schema.messages.id })
+        .from(schema.messages)
+        .where(
+          and(
+            eq(schema.messages.senderType, "system"),
+            eq(schema.messages.replyToId, question.id),
+            eq(schema.messages.memberId, first.memberId),
+            eq(schema.messages.content, MISFOLDED_LATE_NOTE),
+          ),
+        )
+        .orderBy(asc(schema.messages.id))
+        .limit(recoveredHere);
+      if (notes.length > 0) {
+        await db.delete(schema.messages).where(
+          inArray(
+            schema.messages.id,
+            notes.map((note) => note.id),
+          ),
+        );
+      }
+      if (question.sessionId !== null) {
+        await touchSession(ctx, question.sessionId).catch(() => undefined);
+      }
+    }
+  }
+  if (recoveredMessageIds.length > 0 || removedDuplicates > 0) {
+    ctx.invalidateQueries();
+  }
+  return {
+    recovered: recoveredMessageIds.length,
+    recoveredMessageIds,
+    removedDuplicates,
+    skipped,
   };
 }
 
@@ -7726,7 +8457,12 @@ async function syncHubTurnFollowUps(
 // landed. A pending dispatch older than 15 minutes with no reply
 // is marked failed with an honest system note; a Hub system
 // failure message settles it immediately instead.
-async function syncHubReplies(ctx: Ctx): Promise<number> {
+// 返回 landed（本轮新入库回复数）与 awaiting（仍在等首条回复
+// 的派发数）：syncHub 据此决定要不要跑重活尾巴（入站扫描/附件
+// 补拉/媒体自愈），有在途时先保回流速度、重活 defer 到空闲轮。
+async function syncHubReplies(
+  ctx: Ctx,
+): Promise<{ landed: number; awaiting: number }> {
   const db = ctx.db<typeof schema>();
   // pending + 认领超时（>3 分钟）的 processing + 7 天内可补拉的
   // 失败派发；hubMessageId=0 是派发占位行（还没发进 Hub），不
@@ -7776,12 +8512,96 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
     )
     .orderBy(asc(schema.hubDispatches.id))
     .limit(60);
+  // 回流提速分流（2026-12-20 实测回流中位 12.5s）：旧实现把
+  // 在途、7 天内迟到失败、未关门跟随混在一个窗口里，从最旧
+  // 一条的 hubMessageId 分页拉到频道尾，每秒一轮重复拉大窗口，
+  // 单轮同步本身就跑十几秒，回复在 Hub 里好了也晚十几秒才
+  // 显示。现在：在途派发每轮必查（窗口从其派发消息起，通常
+  // 一页）；迟到失败最多每 15 秒扫一轮（原子认领节流）；跟随
+  // 窗口从上次已补入的回复处起拉（见下方 windowStartOf），有
+  // 在途时只跟最近 15 分钟内有动静的，老跟随空闲轮再扫。
+  const awaiting = pending.filter((row) => row.status !== "failed");
+  const lateFailed = pending.filter((row) => row.status === "failed");
+  let includeLate = false;
+  if (lateFailed.length > 0) {
+    const [lateMark] = await db
+      .select()
+      .from(schema.appMeta)
+      .where(eq(schema.appMeta.key, "hub_late_scan_at"))
+      .limit(1);
+    const lateMarkAt = Number(lateMark?.value ?? 0) || 0;
+    if (Date.now() - lateMarkAt > 15_000) {
+      const claimValue = String(Date.now());
+      if (lateMark) {
+        const [claimed] = await db
+          .update(schema.appMeta)
+          .set({ value: claimValue })
+          .where(
+            and(
+              eq(schema.appMeta.key, "hub_late_scan_at"),
+              eq(schema.appMeta.value, lateMark.value),
+            ),
+          )
+          .returning({ key: schema.appMeta.key });
+        includeLate = Boolean(claimed);
+      } else {
+        const [claimed] = await db
+          .insert(schema.appMeta)
+          .values({ key: "hub_late_scan_at", value: claimValue })
+          .onConflictDoNothing()
+          .returning({ key: schema.appMeta.key });
+        includeLate = Boolean(claimed);
+      }
+    }
+  }
+  const recentFollowUps =
+    awaiting.length === 0
+      ? followUps
+      : followUps.filter(
+          (row) =>
+            Date.now() -
+              Math.max(
+                row.lastReplyAt?.getTime() ?? 0,
+                row.updatedAt.getTime(),
+              ) <
+            15 * 60_000,
+        );
+  // 存量误折自愈（节流 10 分钟一次）：有在途派发时不跑，不占
+  // 回流轮次；空闲轮照常清存量。
+  if (awaiting.length === 0) {
+    const [repairMark] = await db
+      .select()
+      .from(schema.appMeta)
+      .where(eq(schema.appMeta.key, "hub_followup_repair_at"))
+      .limit(1);
+    if (Date.now() - (Number(repairMark?.value ?? 0) || 0) > 10 * 60_000) {
+      await db
+        .insert(schema.appMeta)
+        .values({ key: "hub_followup_repair_at", value: String(Date.now()) })
+        .onConflictDoUpdate({
+          target: schema.appMeta.key,
+          set: { value: String(Date.now()) },
+        })
+        .catch(() => undefined);
+      await repairMisFoldedHubFollowUps(ctx).catch(
+        backgroundError("同轮后续误折恢复", { recovered: 0, recoveredMessageIds: [], removedDuplicates: 0, skipped: 0 }),
+      );
+    }
+  }
   const workById = new Map<number, HubDispatchRow>();
-  for (const row of [...pending, ...followUps]) workById.set(row.id, row);
+  for (const row of [
+    ...awaiting,
+    ...(includeLate ? lateFailed : []),
+    ...recentFollowUps,
+  ]) {
+    workById.set(row.id, row);
+  }
   const work = [...workById.values()];
-  if (work.length === 0) return 0;
-  const members = await loadMembers(ctx);
-  const hubConfig = await loadHubConfig(ctx);
+  if (work.length === 0) return { landed: 0, awaiting: awaiting.length };
+  const [members, hubConfig] = await Promise.all([
+    loadMembers(ctx),
+    loadHubConfig(ctx),
+  ]);
   const generalChannelId = hubConfig?.generalChannelId ?? null;
   const groupChannelIds = await loadHubGroupChannelIds(ctx, generalChannelId);
   let landed = 0;
@@ -7795,27 +8615,43 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
       dispatch,
     ]);
   }
-  for (const [channelId, group] of groups) {
+  // 各频道并行拉窗口并处理：频道之间互不依赖（认领/划界都按
+  // 频道内派发算），一位成员附件下载慢不拖住另一频道的回复
+  // 落地。同频道内仍按派发顺序串行分配，防串话逻辑不变。
+  await Promise.all([...groups].map(async ([channelId, group]) => {
     const sortedGroup = [...group].sort(
       (a, b) => a.hubMessageId - b.hubMessageId || a.id - b.id,
     );
     const first = sortedGroup[0];
-    if (!first) continue;
-    const items = await fetchHubChannelMessages(
-      ctx,
-      channelId,
-      first.hubMessageId,
-    );
+    if (!first) return;
+    // 窗口起点：等首条回复的从派发消息起；已回复跟随的从上次
+    // 已补入的最后一条起（没有就从首条回复起）——已补入的不
+    // 重拉、不逐条重查入库。划界仍靠 DB 里的下一条派发 +
+    // claimedReplyIds + 窗口内真人/失败消息；首条回复之前的
+    // 失败/真人消息不再作边界（首条已确证属于本轮，其后同轮
+    // 结论不该被更早的失败消息关在门外）。
+    const windowStartOf = (dispatch: HubDispatchRow): number =>
+      dispatch.status === "done"
+        ? Math.max(
+            dispatch.hubLastReplyMessageId ?? 0,
+            dispatch.hubReplyMessageId ?? 0,
+            dispatch.hubMessageId,
+          )
+        : dispatch.hubMessageId;
+    const afterId = Math.min(...sortedGroup.map(windowStartOf));
+    const [items, channelDispatches] = await Promise.all([
+      fetchHubChannelMessages(ctx, channelId, afterId),
+      db
+        .select()
+        .from(schema.hubDispatches)
+        .where(eq(schema.hubDispatches.hubChannelId, channelId)),
+    ]);
     // 窗口是否拉到频道尾部（分页上限 20×100）：没拉全时不凭
     // 「没看到边界」关门，免得把窗口外的结论关在门外。
     const windowComplete = items.length < 2000;
-    const maxItemId = items[items.length - 1]?.id ?? first.hubMessageId;
+    const maxItemId = items[items.length - 1]?.id ?? afterId;
     // 已被其他派发认领的 Hub 回复永不重复分配；同 agent 下一条
     // 派发的位置用来给迟到回复/失败消息划界防串话。
-    const channelDispatches = await db
-      .select()
-      .from(schema.hubDispatches)
-      .where(eq(schema.hubDispatches.hubChannelId, channelId));
     const claimedReplyIds = new Set(
       channelDispatches
         .map((row) => row.hubReplyMessageId)
@@ -7859,13 +8695,19 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
               dispatch.hubLastReplyMessageId ||
             (follow.lastReplyAt?.getTime() ?? null) !==
               (dispatch.lastReplyAt?.getTime() ?? null);
-          if (fieldsChanged || follow.closed) {
+          if (fieldsChanged || follow.closed || follow.attachmentFailures > 0) {
             await db
               .update(schema.hubDispatches)
               .set({
                 hubLastReplyMessageId: follow.lastReplyHubMessageId,
                 lastReplyAt: follow.lastReplyAt,
                 followUpClosedAt: follow.closed ? new Date() : null,
+                // 跟随附件没下全：清 attachmentsSyncedAt 让附件
+                // 补拉按 hr..hl 精确重试（窗口截断后不再靠重扫
+                // 已补入消息重试附件）。
+                ...(follow.attachmentFailures > 0
+                  ? { attachmentsSyncedAt: null }
+                  : {}),
                 updatedAt: new Date(),
               })
               .where(
@@ -7949,6 +8791,8 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
                 error: null,
                 hubLastReplyMessageId: boundItem.id,
                 lastReplyAt: hubMessageTime(boundItem),
+                firstReplyAt: dispatch.firstReplyAt ?? hubMessageTime(boundItem),
+                landedAt: new Date(),
                 attachmentsSyncedAt:
                   imported.attachmentFailures.length === 0
                     ? new Date()
@@ -8165,6 +9009,7 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
             .set({
               status: "processing",
               hubReplyMessageId: reply.id,
+              firstReplyAt: hubMessageTime(reply),
               updatedAt: new Date(),
             })
             .where(
@@ -8248,6 +9093,7 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
             // Leave unstamped when a download failed so the backfill
             // pass retries it instead of losing the file.
             attachmentsSyncedAt: failures.length === 0 ? new Date() : null,
+            landedAt: new Date(),
             error:
               failures.length > 0
                 ? `附件补拉失败：${failures.join("、")}`
@@ -8309,6 +9155,9 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
               hubLastReplyMessageId: follow.lastReplyHubMessageId,
               lastReplyAt: follow.lastReplyAt,
               followUpClosedAt: follow.closed ? new Date() : null,
+              ...(follow.attachmentFailures > 0
+                ? { attachmentsSyncedAt: null }
+                : {}),
               updatedAt: new Date(),
             })
             .where(
@@ -8356,7 +9205,7 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
         );
       }
     }
-  }
+  }));
   if (settledFailures > 0) {
     // 失败结算立刻推进流水线/讨论（停链、表态计票），不等下一轮。
     await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
@@ -8366,7 +9215,7 @@ async function syncHubReplies(ctx: Ctx): Promise<number> {
   if (landed > 0 || settledFailures > 0 || changedAny) {
     ctx.invalidateQueries();
   }
-  return landed;
+  return { landed, awaiting: awaiting.length };
 }
 
 // 成员的 1v1 会话（Hub 单聊往来同步的落点）：已有复用，没有
@@ -8590,6 +9439,7 @@ async function syncHubInbound(ctx: Ctx): Promise<number> {
             sessionId: targetSessionId,
             messageId: userMessageId,
             dataBase64: file.dataBase64,
+          bytes: file.bytes,
             filename: file.filename,
             mimeType: file.mimeType,
             origin: "hub",
@@ -8634,12 +9484,12 @@ async function syncHubInbound(ctx: Ctx): Promise<number> {
         nextItem.sender_type === "agent" &&
         nextItem.sender_id === agent.id
       ) {
-        landed += await syncHubReplies(ctx).catch(backgroundError("Hub 回复同步", 0));
+        landed += (await syncHubReplies(ctx).catch(backgroundError("Hub 回复同步", { landed: 0, awaiting: 0 }))).landed;
       }
     }
     // 提问的回复走统一派发拉取（绑定/失败/迟到同一套逻辑）。
     if (imported > 0) {
-      landed += await syncHubReplies(ctx).catch(backgroundError("Hub 回复同步", 0));
+      landed += (await syncHubReplies(ctx).catch(backgroundError("Hub 回复同步", { landed: 0, awaiting: 0 }))).landed;
     }
     // 第二遍：没被派发绑定的成员消息 = 主动推送，直接导入。
     if (agentItems.length > 0) {
@@ -12141,6 +12991,7 @@ if (claudeOutstanding.length > 0 && hubConfigured(config) && session) {
       userMessageId: messageId,
       session,
       seats: claudeOutstanding,
+      currentContent: message.content,
       executionIds: new Map([...executions.entries()].map(([id,row])=>[id,row.id])),
       messageRevision: message.revision ?? 1,
       assemblies: new Map(
@@ -12656,6 +13507,9 @@ async function performSend(
         isExternalConnected(member),
       );
       let contextAssemblies: Assembly[] = [];
+      // 组装完成时刻（延迟分步时间戳）：组装段结束时刷新，
+      // 随派发落 hub_dispatches.assembled_at 供复测拆段。
+      let assembledAt = new Date();
       let sessionHistory: (MessageRow & { attachments: AttachmentInfo[] })[] =
         [];
       const globalContext = await loadGlobalContext(ctx);
@@ -12765,6 +13619,7 @@ async function performSend(
             ),
           })
           .where(eq(schema.messages.id, inserted.id));
+        assembledAt = new Date();
         // 上下文账本影子记录（只记录不生效）：后台执行不阻塞发送
         // 返回，失败只记日志。
         void recordContextLedgerShadow(ctx, {
@@ -13062,12 +13917,6 @@ async function performSend(
         const stoppedIds = new Set<number>();
         let imageDeliveredCount = 0;
         let imageDeliveryFailedCount = 0;
-        let deliveredImageFiles: {
-          attachmentId: number;
-          filename: string;
-          sizeBytes: number;
-          sha256: string;
-        }[] = [];
         // Hub 里找不到成员 / 逐座位发送失败：不进总管中转（发送
         // 结果未知时中转会重复派活），移出结算集合并如实说明。
         const hubUndeliveredIds = new Set<number>();
@@ -13078,6 +13927,7 @@ async function performSend(
               userMessageId: inserted.id,
               session,
               seats: preclaimedSeats,
+              currentContent: args.content,
               preclaimIds,
               assemblies: new Map(
                 contextAssemblies
@@ -13088,12 +13938,12 @@ async function performSend(
               chainAttempt: args.chainAttempt,
               executionIds: new Map([...executions.entries()].map(([id,row])=>[id,row.id])),
               messageRevision: inserted.revision ?? 1,
+              assembledAt,
             });
             dispatchedSeats = [...alreadyDispatchingSeats, ...result.dispatched];
             for (const seat of result.stopped) stoppedIds.add(seat.id);
             imageDeliveredCount = result.imageDelivery.delivered;
             imageDeliveryFailedCount = result.imageDelivery.failed;
-            deliveredImageFiles = result.imageFiles;
             for (const seat of result.missing) hubUndeliveredIds.add(seat.id);
             for (const entry of result.failed) {
               hubUndeliveredIds.add(entry.member.id);
@@ -13173,56 +14023,20 @@ async function performSend(
             senderType: "system",
             memberId: null,
             senderName: "系统",
-            content: `已直发 Hub 给 ${dispatchedSeats.map(seatLabel).join("、")}${slimDispatched.length > 0 ? `（${slimDispatched.map((seat) => seat.name).join("、")} 近期生成失败过，这次降级上下文派发）` : ""}，等他们回复后会以各自身份显示在这里。${imageDeliveredCount > 0 ? `其中 ${imageDeliveredCount} 张图片 Hub 附件解析不了、成员看不到图，已请总管转交原图文件下载链接+sha256 到本会话，成员下载落工作区校验后再以原图为参考开工。` : ""}`,
+            content: `已直发 Hub 给 ${dispatchedSeats.map(seatLabel).join("、")}${slimDispatched.length > 0 ? `（${slimDispatched.map((seat) => seat.name).join("、")} 近期生成失败过，这次降级上下文派发）` : ""}，等他们回复后会以各自身份显示在这里。${imageDeliveredCount > 0 ? `其中 ${imageDeliveredCount} 张原图已随派发附到成员所在 Hub 频道，派发里带 hubctl fetch 命令+sha256，成员端到端取文件落工作区校验（不经第三方）。` : ""}`,
             targetMemberIds: "[]",
             hostStatus: null,
             replyToId: inserted.id,
           });
         }
-        // 原图文件转交（2026-12-20 实证）：Hub 媒体下载需登录
-        // （未登录 401），成员在自己工作区 curl 下不了原图，
-        // 只能看图。带图派发给 Hub 成员时自动唤醒总管：取原图
-        // 字节生成可下载链接发回本会话点名成员，成员下载落
-        // workspace/your_files/ 校验 sha256 后以原图为唯一参考。
-        const hubImageAttachments = [
-          ...new Map(
-            contextAssemblies
-              .filter((entry) =>
-                dispatchedSeats.some((seat) => seat.id === entry.memberId),
-              )
-              .flatMap((entry) => entry.attachments)
-              .filter((attachment) => attachment.kind === "image")
-              .map((attachment) => [attachment.id, attachment]),
-          ).values(),
-        ];
-        const transferFiles = hubImageAttachments.map((attachment) => {
-          const delivered = deliveredImageFiles.find(
-            (file) => file.attachmentId === attachment.id,
-          );
-          return {
-            attachmentId: attachment.id,
-            filename: attachment.filename,
-            sizeBytes: attachment.sizeBytes,
-            sha256: delivered?.sha256 ?? "",
-          };
-        });
-        if (dispatchedSeats.length > 0 && transferFiles.length > 0) {
-          await db.insert(schema.messages).values({
-            sessionId: session.id,
-            senderType: "system",
-            memberId: null,
-            senderName: "系统",
-            content: `原图文件转交：Hub 媒体下载需要登录、成员在自己工作区直下不了，已请总管另行把 ${transferFiles.length} 张原图的文件下载链接发到本会话（带 sha256 校验），${dispatchedSeats.map(seatLabel).join("、")} 收到链接后下载落 workspace/your_files/ 校验一致再以原图为参考开工。`,
-            targetMemberIds: "[]",
-            hostStatus: null,
-            replyToId: inserted.id,
-          });
-          void notifyConsole(
-            ctx,
-            `AI 圆桌空间（slug: ai-yuan-zhuo-kong-jian）原图文件转交任务：会话「${session.title}」（sessionId: ${session.id}）刚把带图片的任务直发 Hub 给 ${dispatchedSeats.map(seatLabel).join("、")}。Hub 媒体下载需要登录（未登录 401），成员在自己工作区下不了原图文件、只能看图，做生图/视频参考必须拿到文件本体。请立即：1）对每个附件用 getAttachmentImage(attachmentId) 取原图字节：${transferFiles.map((file) => `附件${file.attachmentId} ${file.filename}（${file.sizeBytes} 字节${file.sha256 ? `，sha256 ${file.sha256}` : "，sha256 请取图后自行计算并写进消息"}）`).join("；")}；2）把原图文件放到成员能真正下载的渠道并生成任何人凭链接可下载的分享链接（链接不可枚举）。注意实证：muse.ai 域名临时文件链接与 Google Drive 链接都被执行号 VM 代理隧道 403 拒绝、浏览器通道也被拦截，这两个域名不要用；优先选成员 VM 可达的渠道（如直接把文件发进成员的 Muse 对话 your_files/、或成员能访问的文件托管），发链接前先自测未登录可下载；若没有可达渠道，明确在会话里报告 Wang 需要在 Muse 对话里直接把原图文件发给该成员，不要假装已交付；3）用 sendMessage 在 sessionId ${session.id} 发一条消息 @${dispatchedSeats.map((seat) => seatLabel(seat)).join(" @")}，写清：原图文件下载链接、文件名、sha256，要求先 curl -L 下载到 workspace/your_files/<文件名> 并校验大小与 sha256 一致，一致后以该文件为唯一参考继续原任务，下载/校验失败明确报告、禁止按描述复刻冒充；4）提醒 Wang 成员确认收到后可删除 Drive 上的转交文件。不要替成员做原任务本身。`,
-            `roundtable-file-transfer-${inserted.id}`,
-          ).catch(backgroundError("原图文件转交通知总管", false));
-        }
+        // 原图文件端到端交付（2026-12-20 改）：原图随派发附到
+        // 成员所在 Hub 频道，派发文本带 hubctl fetch 命令+
+        // sha256，成员凭自己的 scoped 凭证经 Hub agent-bridge
+        // 下载落工作区。旧自动化（带图派发一律唤醒总管找下载
+        // 渠道、曾自选第三方无密码分享）已删除：禁止任何第三
+        // 方文件托管/无密码分享链接，没有 Wang 明确指令不得
+        // 把文件传出我们自己的系统；普通看图聊天不触发转交，
+        // 明确需要文件本体时派发文本才强指令先下载校验。
         if (dispatchError) {
           await db.insert(schema.messages).values({
             sessionId: session.id,
@@ -16470,6 +17284,10 @@ export const Actions = {
       pendingHostCount: z.number(),
       totalPendingHostCount: z.number(),
       pendingImageRegenCount: z.number().default(0),
+      // 近 30 分钟内首条回复已到、还在跟随同轮结论的 Hub 派发
+      // 数：前端据此保持 1 秒 syncHub 快轮询，过程话之后的结论
+      // 不等 30 秒空闲轮（回流提速）。
+      hubFollowUpActiveCount: z.number().default(0),
       approvals: z.array(approvalSchema),
       pendingApprovalCount: z.number(),
       tasks: z.array(taskSchema),
@@ -17187,6 +18005,23 @@ export const Actions = {
             );
           return rows.length;
         })(),
+        hubFollowUpActiveCount: await (async () => {
+          const rows = await db
+            .select({ id: schema.hubDispatches.id })
+            .from(schema.hubDispatches)
+            .where(
+              and(
+                eq(schema.hubDispatches.status, "done"),
+                isNull(schema.hubDispatches.followUpClosedAt),
+                gt(
+                  schema.hubDispatches.lastReplyAt,
+                  new Date(Date.now() - 30 * 60_000),
+                ),
+              ),
+            )
+            .limit(60);
+          return rows.length;
+        })(),
         approvals: approvalRows.map((row) => toApproval(row, members)),
         pendingApprovalCount: pendingCountRow?.n ?? pendingApprovals.length,
         tasks: taskRows.map((row) => toTask(row, members)),
@@ -17506,7 +18341,7 @@ export const Actions = {
   sendMessage: defineAction({
     description:
       "用户在某个会话里发一条消息（sessionId 指定会话）：@成员（可用账号名，如 @liangzaizhenshuai；@Muse 只指总管；@GLM/@智谱GLM 叫智谱 GLM、@OpenAI 叫 OpenAI 文本座位、@Gemini 叫 Gemini 文本座位、@OpenAI生图/@Gemini生图 叫对应生图座位，均用当前所选模型，@GLM-5.3/@GPT-6.3-Astra/@gpt-image-2.6-flare/@gemini-nano-banana-3 这类带模型名的写法按该模型调用这一次）优先于回复者选择面板的点选，可多选，都没选时默认由 Muse 总管接，1v1 会话默认叫该成员。可选模型的成员（GLM、DeepSeek、OpenAI、Gemini 及两个生图座位）当次所选模型会记进消息快照，待处理队列里该成员 modelName 即为所选模型。叫到总管、执行号或已接入的外部模型时消息进入待处理队列：执行号经 Muse Hub 直达，已填 API Key 的外部座位由空间后端直连并行调用（思考开、推理默认 high，谁先回谁先显示），没填 Key 的外部座位由总管调用其真实 API 中转写回并标注实际模型，生图座位同理直连或中转生成图片后以该成员身份发回会话（用户带的图片附件是图生图/改图参考）；直连失败会如实提示并可一键改走总管中转重试；待接入成员只留系统提示，不伪造回复。调用外部模型时按会话上下文设置（范围/置顶/压缩摘要）组装上下文并存快照供发送预览，超压缩阈值自动请求总管生成摘要。可带多引用回复（quotes 数组上限 8 条/段，quoteMessageId + quoteExcerpt 为单引用兼容）：全部引用关系持久化、新消息顶部逐个显示引用块可跳回原消息，全部引用原文与图片标明出处进外部 API 上下文与发送预览，Hub 直发也带全部引用块。自动命名的会话会用第一条用户消息生成标题。链式流水线（接力）按 @ 位置判定：连续 @（@Gemini @GLM 你们怎么看，中间只有分隔无指令）= 并行同时叫到；@ 之间隔着实质指令（@Gemini 写提示词，@执行一号 去生成）= 按 @ 出现顺序自动接力执行（最多 6 步），不再要求然后/按提示词等先后依赖词；混合式「@A @B 做X，@C 做Y」= 第一步 A、B 并行、都完成后 C 接力；箭头语法「@Gemini 写提示词 → @Muse 二号 出图」保留。上一步全部成员的回复全文与图片附件自动作为下一步输入并标注出处，每步只派给该步指定的成员（上一步回复里写的 @某某 不会额外叫人），会话里不显示中间步骤卡，只依次呈现原命令与各成员回复（回复旁 x/y 小徽标，中间步骤发送预览从原命令处进入，全文仍传送给成员），某步失败停链可从该步重试（只重试失败成员）；总管不参与编排。chainMode 可手动纠正判定：relay 强制每个 @ 按序接力、parallel 强制并行、auto（默认）按 @ 位置自动识别。普通消息行为不变。技能包：skillId 手动指定（/skill）或 skillAuto（默认开）按触发词自动匹配，指令注入外部文本座位 system 并记进消息与发送快照（内置生图提示词/代码审查/深度研究/中文润色/数据分析，指挥台可增删改）；Muse 座位自带技能、生图座位不加载；接力时每步按该步指令匹配。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       sessionId: z.number().int().positive(),
       content: z.string().trim().max(4000).default(""),
@@ -17549,7 +18384,7 @@ export const Actions = {
   retryHostRequest: defineAction({
     description:
       "重试一条还在队列里的用户消息：默认按原路线重试（Muse 座位 Hub 直发、已填 Key 的外部座位后端直连并行调用、没填 Key 的提醒总管中转）；viaManager=true 时把还没回复的外部座位改走总管中转（直连失败后的一键兜底），总管并行调用 API 写回。已回复的座位不会重复调用。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       messageId: z.number().int().positive(),
       viaManager: z.boolean().default(false),
@@ -17567,7 +18402,7 @@ export const Actions = {
   editMessage: defineAction({
     description:
       "像 Codex 一样编辑一条已发送的用户消息并从这里重新生成：旧内容存入编辑历史，该消息之后的旧回复标记为旧版本（保留可查看、不进新上下文），按原回复者（或 targetMemberIds 指定的新回复者）重新派发——Hub 成员重新直发、直连座位重新直连、中转座位重新排队。摘要若覆盖到这条消息会清除重算。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       messageId: z.number().int().positive(),
       content: z.string().trim().min(1, "编辑后的内容不能为空").max(4000),
@@ -18038,7 +18873,7 @@ export const Actions = {
   regenerateReply: defineAction({
     description:
       "重新生成一位成员的回复：旧回复标记为旧版本保留查看，按原问题只重新派发给这位成员（Hub 直发/直连/中转按其路线），其他成员的回复不受影响。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({ messageId: z.number().int().positive() }),
     response: z.object({ ok: z.literal(true), hostStatus: hostStatusSchema }),
     async handler(ctx, args): Promise<{ ok: true; hostStatus: "pending" | "failed" | "replied" }> {
@@ -19039,6 +19874,8 @@ export const Actions = {
       // true 时向 Hub 上传一张 1px 测试图探文件交付路径（不调
       // 模型、不烧余额）：上传响应字段、未登录下载、登录下载哈希。
       probeUpload: z.boolean().default(false),
+      // >0 时改传同尺寸零填充 .mp4 探针，测 Hub 大文件上传阈值。
+      probeUploadSizeKb: z.number().int().min(0).max(10240).default(0),
       // true 时在 Hub 探附件字段变体与成员令牌接口（专用探针
       // 频道发无 @ 测试消息，不触发任何成员、不烧额度）。
       probeHubChannel: z.boolean().default(false),
@@ -19069,7 +19906,7 @@ export const Actions = {
       hubMediaPaths: z.array(z.string()),
       note: z.string(),
     }),
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const rows = await db
@@ -19143,7 +19980,7 @@ export const Actions = {
             : member.providerType === "muse"
               ? member.isHost
                 ? "总管（队列 attachments + getAttachmentImage 取图）"
-                : "Hub 派发（图片随 Hub 消息附件）"
+                : "Hub 派发（原图附到成员频道，hubctl fetch 端到端取文件）"
               : member.apiKeyCipher
                 ? "API 直连（image_url 内容块）"
                 : "总管中转（队列 attachments + getAttachmentImage 取图）",
@@ -19205,9 +20042,12 @@ export const Actions = {
           }
           if (args.probeUpload && config) {
             try {
-              const probe = await probeHubMediaUpload(ctx);
+              const probe = await probeHubMediaUpload(
+                ctx,
+                args.probeUploadSizeKb * 1024,
+              );
               hubMediaPaths.push(
-                `POST /api/media/upload 1px 测试图 -> file_id=${probe.fileId ? "有" : "无"}，响应字段=[${probe.responseKeys.join(",")}]，url 形态=${probe.urlShape}`,
+                `POST /api/media/upload ${args.probeUploadSizeKb > 0 ? `${args.probeUploadSizeKb}KB 零填充探针` : "1px 测试图"} -> file_id=${probe.fileId ? "有" : "无"}，响应字段=[${probe.responseKeys.join(",")}]，url 形态=${probe.urlShape}`,
               );
               if (probe.fileId) {
                 const unauthReal = await ctx.executePrivileged(privileged.apiHttp, {
@@ -19226,7 +20066,7 @@ export const Actions = {
                   `GET /api/media/<真实file_id> 未登录 -> ${unauthReal.status}（200=成员可直接 curl 下载；401=成员下不了）`,
                 );
                 const authed = await fetchHubMedia(ctx, probe.fileId);
-                const hash = await sha256HexOfBase64(authed.bodyBase64);
+                const hash = await sha256HexOfBytes(authed.bytes);
                 hubMediaPaths.push(
                   `GET /api/media/<真实file_id> 登录下载 -> 成功，sha256=${hash.slice(0, 16)}…（与上传字节比对由调用方核）`,
                 );
@@ -19296,7 +20136,7 @@ export const Actions = {
         attachments,
         members,
         hubMediaPaths,
-        note: "bytesReadable=true 表示服务端能读到图片字节，直连 image_url 内容块与生图参考图都会带上本体；vision=no 的座位不发图并在文本里诚实标注。",
+        note: "bytesReadable=true 表示服务端能读到图片字节，直连 image_url 内容块与生图参考图都会带上本体；vision=no 的座位不发图并在文本里诚实标注。Hub 成员原图文件经 agent-bridge 端到端交付（成员 VM 里 hubctl.py fetch <file_id>），不经第三方文件托管。",
       };
     },
   }),
@@ -19719,7 +20559,7 @@ export const Actions = {
   postHostMessage: defineAction({
     description:
       "供总管 agent 使用：以 Muse 总管（主持人）身份把回复发回被回复消息所在的会话（replyToMessageId 决定会话，sessionId 作校验/无回复目标时指定）。若该消息还叫了执行号或已接入外部模型且他们还没回复，队列保持 processing，remainingTargetNames 列出还差谁。不要发到用户当前打开的会话。若这条是链式流水线的一步，回复落地后空间会自动把成果发给下一步成员，不需要总管再转交。executionId 必须传 listPendingMessages 该条 pending 的 executions 里总管 memberId 对应的 executionId，只传 revision 不算数；返回 accepted:false 且带 executionId 时不要重新生成，把同一份 content 带上返回值里的 executionId 原样重试一次即可，accepted:true 才算写回成功。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       content: z.string().trim().min(1).max(8000),
       replyToMessageId: z.number().int().positive().nullable().default(null),
@@ -19749,7 +20589,7 @@ export const Actions = {
   postMemberMessage: defineAction({
     description:
       "供总管 agent 使用：把一位成员的真实回复以该成员身份写回被回复消息所在的会话（链式流水线的某一步回复落地后，空间会自动把这条成果全文与图片发给下一步成员，总管不要再手动转交下一步）（memberId 指定成员，replyToMessageId 决定会话）——Muse 执行号（liangzaizhenshuai / xiaocaozhenshuai）经 Muse Hub 的回复，已接入外部模型（智谱 GLM、DeepSeek、OpenAI、Gemini，connectionStatus=connected）由总管调用其 API 得到的回复，或生图座位（OpenAI 生图 / Gemini 生图，requestKind=image）由总管调用生图 API 真实生成的图片。生图回发：images 传 [{dataBase64: 生成图片文件的 base64, filename, mimeType: image/png 等}]（最多 4 张、单张 8MB 内），图片存空间自己的存储、随消息显示可点开大图可下载，content 可留空或写一句简短说明；生图失败时不要传 images、不要伪造图片，用 content 以该成员身份如实说明失败原因。可选模型的成员回复会自动标注当次所选模型（如 GLM-5.3-Flash / GPT Image 2.6 Flare / Nano Banana 3），content 不要自己加模型名前缀。待接入（pending）成员不能用它冒充回复。被叫成员全部回复后队列自动标记 replied，remainingTargetNames 列出还差谁，attachmentIds 是这次存下的图片附件 id。executionId 必须传 listPendingMessages 该条 pending 的 executions 里该 memberId 对应的 executionId，只传 revision 不算数；返回 accepted:false 且带 executionId 时不要重新调用上游模型/执行号，把同一份内容（含 images、usage）带上返回值里的 executionId 原样重试一次即可，accepted:true 才算写回成功。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       memberId: z.number().int().positive(),
       content: z.string().trim().max(8000).default(""),
@@ -19827,7 +20667,7 @@ export const Actions = {
   markHandled: defineAction({
     description:
       "供总管 agent 使用：把一条待处理的用户消息标记为正在处理（processing）或已处理（handled）。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       messageId: z.number().int().positive(),
       status: z.enum(["processing", "handled"]).default("handled"),
@@ -20053,6 +20893,225 @@ export const Actions = {
           dataBase64: "",
           error:
             error instanceof Error ? error.message.slice(0, 200) : "读取失败",
+        };
+      }
+    },
+  }),
+
+  prepareHubStreamTest: defineAction({
+    description:
+      "Hub 直链流式播放小范围测试：把单个视频附件（空间侧 ≤64MB）同步到自托管 Hub 媒体库（已同步过不重复上传），签发 60 秒短时效下载票据，返回播放器可直接 Range 边下边播的直链。默认播放链不变，只有用户点「Hub 直链测试」才调用；管理员凭证不下发前端，票据过期失效。Hub 服务端上传上限目前硬编码 10MB（无配置项），未在服务器调大时超过 10MB 的视频会收到 Hub 的 413 并如实报错。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      streamUrl: z.string(),
+      expiresInSeconds: z.number(),
+      syncedNow: z.boolean(),
+      sizeBytes: z.number(),
+      error: z.string().nullable(),
+    }),
+    privileged: [
+      privileged.hubHttp,
+      privileged.secretCrypto,
+      privileged.hubUpload,
+      privileged.hubMediaDownload,
+    ],
+    async handler(ctx, args) {
+      const fail = (error: string, sizeBytes = 0) => ({
+        ok: false,
+        streamUrl: "",
+        expiresInSeconds: 0,
+        syncedNow: false,
+        sizeBytes,
+        error,
+      });
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.id, args.attachmentId))
+        .limit(1);
+      if (!row) return fail("找不到这个附件");
+      const mimeType = mediaMimeOf(row.filename, row.mimeType);
+      if (!mimeType.startsWith("video/")) {
+        return fail("直链测试只对视频附件开放", row.sizeBytes);
+      }
+      if (row.sizeBytes > HUB_UPLOAD_MAX_BYTES) {
+        return fail(
+          `这个视频 ${(row.sizeBytes / 1024 / 1024).toFixed(1)}MB，超过空间侧同步上限 64MB，同步不了直链测试`,
+          row.sizeBytes,
+        );
+      }
+      const config = await loadHubConfig(ctx);
+      if (!hubConfigured(config) || !config) {
+        return fail("还没有完成 Hub 直连设置，先在指挥台连上 Hub", row.sizeBytes);
+      }
+      try {
+        const map = await loadHubStreamTestMap(ctx);
+        const existing = map[String(row.id)];
+        let fileId =
+          existing && existing.sizeBytes === row.sizeBytes
+            ? existing.fileId
+            : "";
+        let syncedNow = false;
+        if (!fileId) {
+          // blob 引用上传：base64 载荷过特权传输层上限会
+          // ECONNRESET（3MB 文件实证），handler 直接读文件。
+          fileId = await uploadHubMedia(ctx, {
+            filename: row.filename,
+            mimeType,
+            blobRef: {
+              spaceDir: ctx.spaceDir,
+              blobKey: row.blobKey,
+              expectedSize: row.sizeBytes,
+              expectedMtimeMs: row.createdAt ? row.createdAt.getTime() : 0,
+            },
+          });
+          syncedNow = true;
+          await saveHubStreamTestEntry(ctx, row.id, {
+            fileId,
+            filename: row.filename,
+            sizeBytes: row.sizeBytes,
+            syncedAt: Date.now(),
+          });
+        }
+        const { ticket, expiresInSeconds } =
+          await mintHubDownloadTicket(ctx);
+        return {
+          ok: true,
+          streamUrl: hubMediaTicketUrl(config, fileId, ticket),
+          expiresInSeconds,
+          syncedNow,
+          sizeBytes: row.sizeBytes,
+          error: null,
+        };
+      } catch (error) {
+        return fail(
+          error instanceof Error
+            ? error.message.slice(0, 300)
+            : "Hub 直链准备失败",
+          row.sizeBytes,
+        );
+      }
+    },
+  }),
+
+  probeHubStreamTest: defineAction({
+    description:
+      "只读实证 Hub 直链播放通路（不派发、不烧额度）：对已同步到 Hub 的测试视频做三路探针——无票据 Range 请求应被拒（401）、带 60 秒下载票据的头部 Range 与尾部 Range 应返回 206 与 Content-Range，并报告 CORS 头。返回结果不含票据与直链。先对该视频点一次「Hub 直链测试」完成同步再探针。",
+    request: z.object({
+      attachmentId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      filename: z.string(),
+      sizeBytes: z.number(),
+      noTicketStatus: z.number(),
+      headRangeStatus: z.number(),
+      headContentRange: z.string(),
+      headAcceptRanges: z.string(),
+      headContentType: z.string(),
+      headCacheControl: z.string(),
+      headAccessControlAllowOrigin: z.string(),
+      headBytesRead: z.number(),
+      tailRangeStatus: z.number(),
+      tailContentRange: z.string(),
+      ticketExpiresInSeconds: z.number(),
+      error: z.string().nullable(),
+    }),
+    privileged: [
+      privileged.hubHttp,
+      privileged.secretCrypto,
+      privileged.hubMediaProbe,
+    ],
+    async handler(ctx, args) {
+      const blank = {
+        ok: false,
+        filename: "",
+        sizeBytes: 0,
+        noTicketStatus: 0,
+        headRangeStatus: 0,
+        headContentRange: "",
+        headAcceptRanges: "",
+        headContentType: "",
+        headCacheControl: "",
+        headAccessControlAllowOrigin: "",
+        headBytesRead: 0,
+        tailRangeStatus: 0,
+        tailContentRange: "",
+        ticketExpiresInSeconds: 0,
+        error: null as string | null,
+      };
+      const map = await loadHubStreamTestMap(ctx);
+      const entry = map[String(args.attachmentId)];
+      if (!entry) {
+        return {
+          ...blank,
+          error: "这个视频还没同步到 Hub，先点一次「Hub 直链测试」",
+        };
+      }
+      const config = await loadHubConfig(ctx);
+      if (!hubConfigured(config) || !config) {
+        return { ...blank, error: "还没有完成 Hub 直连设置" };
+      }
+      try {
+        const allowedHost = new URL(config.baseUrl).hostname;
+        const bareUrl = `${config.baseUrl.replace(/\/+$/, "")}/api/media/${encodeURIComponent(entry.fileId)}`;
+        const { ticket, expiresInSeconds } =
+          await mintHubDownloadTicket(ctx);
+        const ticketUrl = hubMediaTicketUrl(config, entry.fileId, ticket);
+        const tailStart = Math.max(0, entry.sizeBytes - 1024);
+        const [noTicket, head, tail] = await Promise.all([
+          ctx.executePrivileged(privileged.hubMediaProbe, {
+            url: bareUrl,
+            allowedHost,
+            range: "bytes=0-1023",
+            origin: null,
+          }),
+          ctx.executePrivileged(privileged.hubMediaProbe, {
+            url: ticketUrl,
+            allowedHost,
+            range: "bytes=0-1023",
+            origin: "https://probe.invalid",
+          }),
+          ctx.executePrivileged(privileged.hubMediaProbe, {
+            url: ticketUrl,
+            allowedHost,
+            range: `bytes=${tailStart}-`,
+            origin: null,
+          }),
+        ]);
+        return {
+          ok:
+            noTicket.status === 401 &&
+            head.status === 206 &&
+            tail.status === 206,
+          filename: entry.filename,
+          sizeBytes: entry.sizeBytes,
+          noTicketStatus: noTicket.status,
+          headRangeStatus: head.status,
+          headContentRange: head.contentRange,
+          headAcceptRanges: head.acceptRanges,
+          headContentType: head.contentType,
+          headCacheControl: head.cacheControl,
+          headAccessControlAllowOrigin: head.accessControlAllowOrigin,
+          headBytesRead: head.bytesRead,
+          tailRangeStatus: tail.status,
+          tailContentRange: tail.contentRange,
+          ticketExpiresInSeconds: expiresInSeconds,
+          error: null,
+        };
+      } catch (error) {
+        return {
+          ...blank,
+          filename: entry.filename,
+          sizeBytes: entry.sizeBytes,
+          error:
+            error instanceof Error
+              ? error.message.slice(0, 300)
+              : "探针失败",
         };
       }
     },
@@ -20654,7 +21713,7 @@ export const Actions = {
   enqueueSend: defineAction({
     description:
       "把一条消息排进服务端发送队列（等待生成时排下一条）：存在服务端、跨设备可见，本会话这轮回复齐了由后台同步自动按顺序发出，关页面也不丢。targetMemberIds 为排队时选的回复者（空 = 默认总管，@指定写在正文里照常生效）。chainMode 与 sendMessage 同义（auto 自动识别接力/并行，relay/parallel 为用户手动纠正），排队发出时照此判定。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       sessionId: z.number().int().positive(),
       content: z.string().trim().min(1, "先写点什么再排队").max(4000),
@@ -20757,7 +21816,7 @@ export const Actions = {
   stopChain: defineAction({
     description:
       "停止一条正在执行的链式流水线：取消当前步的等待（直连取消后即使 API 返回也不写回、Hub 不再拉回、中转移出队列），后面的步骤不再自动执行。已完成的步骤成果保留在会话里。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({ chainId: z.number().int().positive() }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
@@ -20850,7 +21909,7 @@ export const Actions = {
   retryChainStep: defineAction({
     description:
       "从失败的那一步重试链式流水线：重新派发该步（上一步成果全文与图片照常带上，第一步重试带回原附件），成功后自动继续后面的步骤。若该步其实已收到回复（改走中转后落地）或还在等待中，不重复调用，直接续跑/继续等。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({ chainId: z.number().int().positive() }),
     response: z.object({ ok: z.literal(true) }),
     async handler(ctx, args): Promise<{ ok: true }> {
@@ -20940,7 +21999,7 @@ export const Actions = {
   startDiscussion: defineAction({
     description:
       "开启一场自主讨论：Wang 选参与成员（2–6 位文本座位，总管主持不下场）、话题、轮数（默认 3 轮）、token 上限与时长上限。总管先开场界定问题、拆子问题、按成员特长分配视角角色（乐观/怀疑/实操/证据/逻辑/成本/用户派）并给出聚焦问题；第一轮并行独立发言，第二轮起轮流点名反驳补充，每人每轮 300–500 字；每轮后主持人短评共识/分歧并判定继续/提前收尾（趋同省成本）/建议加轮（等 Wang 确认不自动加）；终局总管结构化总结（结论/共识/分歧/猜测与待查证/行动清单/风险，只引用发言原文标出处）后成员逐个表态投票（表态派发后 3 分钟未回复的成员按未表态处理、取消其等待并以已有票数计票收尾、点名未表态者，不卡住整场）。开始前预估用量，token/时长任一触顶自动转总结；联网开关决定成员能否查证带来源。同一会话同时只跑一场。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       sessionId: z.number().int().positive(),
       topic: z.string().trim().min(1, "先写讨论话题").max(1000),
@@ -21056,7 +22115,7 @@ export const Actions = {
   controlDiscussion: defineAction({
     description:
       "控制一场自主讨论：steer 插话转向（text 为插话内容，立即显示在会话里并注入下一回合，最高优先级）；end 提前结束并总结（在跑的回合落地后直接总结）；extend 延长一轮（主持人建议加轮时确认，或跑动中主动加，最多 6 轮）；stop 直接停止不总结（取消等待，后续回合不再执行，已发言保留）；retry 重试失败的主持人回合或整轮无人发言的轮次。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       discussionId: z.number().int().positive(),
       action: z.enum(["steer", "end", "extend", "stop", "retry", "addBudget"]),
@@ -21947,7 +23006,7 @@ export const Actions = {
   decideApproval: defineAction({
     description:
       "用户在指挥台批准或拒绝一条审批事项（可附备注）：带 pending 条件的单次 CAS 抢决定，并发双决定只有一方成功、另一方看到真实结果；Hub 卡先持久化唯一决定与待同步事件再同步 Hub，失败可按 decisionId 重试对账；普通决定进入转发队列并通知总管。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       id: z.number().int().positive(),
       decision: z.enum(["approved", "rejected"]),
@@ -22044,7 +23103,7 @@ export const Actions = {
 
   retryApprovalDecisionSync: defineAction({
     description: "重试把已保存的审批决定同步到 Hub：先 GET Hub 审批列表对账，Hub 已是同一决定只补本地记录不再发送，Hub 仍待处理才发送，冲突或查不到不盲发并记为待人工确认；不会重新决定。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({ approval: approvalSchema }),
     async handler(ctx, args) {
@@ -22199,7 +23258,7 @@ export const Actions = {
   saveSoul: defineAction({
     description:
       "保存一位成员的灵魂/角色文本。Muse 座位保存后进入同步队列并通知总管，由总管同步到对应账号（Hub 角色/SOUL 设置）；已接入的外部模型（如 DeepSeek）保存在空间里，总管下次调用其 API 时作为 system/角色文本传入；待接入成员先保存在空间里，接入后生效。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       memberId: z.number().int().positive(),
       soulText: z.string().max(8000),
@@ -22309,7 +23368,7 @@ export const Actions = {
   createTask: defineAction({
     description:
       "往任务看板加一条任务（title、detail、assigneeMemberId 指派成员、status 状态）。总管派活时用它登记；用户在指挥台新建时传 notifyManager=true 通知总管派发。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       title: z.string().trim().min(1, "请填写任务标题").max(160),
       detail: z.string().trim().max(2000).default(""),
@@ -22389,7 +23448,7 @@ export const Actions = {
   updateTask: defineAction({
     description:
       "更新任务看板上的一条任务：标题、说明、指派成员或状态（todo 待派 / doing 进行中 / done 已完成）。总管派活和收尾时用它同步看板。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       id: z.number().int().positive(),
       title: z.string().trim().min(1).max(160).optional(),
@@ -23096,7 +24155,7 @@ export const Actions = {
   syncDirect: defineAction({
     description:
       "执行等待中的 API 直连派发并发出到期的服务端排队消息：认领已填 Key 座位的待调用消息并行调用各家 API（原生多轮 role 发送，思考开、推理默认 high），谁先回复谁先以该成员身份写回原会话；直连凭据解不开或被 SSRF/DNS 网络守卫误杀时自动改走总管中转并通知总管，其他失败如实写系统提示，用户可改走总管中转重试。派发与前端轮询解耦：发送后后台立即执行，另有每分钟定时任务调用本 action，关页面也能跑完并把排队消息按顺序发出；前端打开时 2 秒轮询照常加速。",
-    privileged: [privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubHttp, privileged.hubUpload],
+    privileged: [privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubHttp, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({}),
     response: z.object({
       executed: z.number(),
@@ -23129,7 +24188,7 @@ export const Actions = {
   saveHubConfig: defineAction({
     description:
       "保存 Hub 直连设置：Hub 地址、管理员用户名与密码（密码只输入一次，服务端加密保存、永不回显；留空表示沿用已保存的密码）。保存前会真实测试健康检查、登录、成员与频道列表，全部通过才算接通；接通后 @ Muse 成员直达 Hub，不再经总管传话。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       baseUrl: z.string().trim().min(1, "请填写 Hub 地址").max(500),
       username: z.string().trim().min(1).max(64).default("admin"),
@@ -23175,10 +24234,26 @@ export const Actions = {
     },
   }),
 
+  repairHubFollowUpReplies: defineAction({
+    description:
+      "恢复被误折成「旧版本」的同轮后续消息：旧版首条回复结算执行后，同一轮的后续文字/附件被判迟到折叠。只恢复能确证是同轮后续的（问题未编辑、执行已 replied 且未被新执行取代、Hub 派发已 done 并绑定该执行、已有正常首条回复），真迟到（编辑/停止/被取代）与判定不了的不动；重复折叠只恢复一条、副本删除，误报的系统说明一并清除。幂等，syncHub 也会节流自愈。",
+    request: z.object({}),
+    response: z.object({
+      recovered: z.number(),
+      recoveredMessageIds: z.array(z.number()),
+      removedDuplicates: z.number(),
+      skipped: z.number(),
+    }),
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      return repairMisFoldedHubFollowUps(ctx);
+    },
+  }),
+
   syncHub: defineAction({
     description:
       "与 Hub 直连同步一次：拉取被 @ 成员的真实回复（含回复带的图片/文件附件，转存进空间存储绑到回复消息；历史回复丢的附件也会补拉）写回各自会话；成员一轮多条（过程话、用工具后的结论、附件各一条）持续跟随补入原会话直到下一派发/真人新消息/生成失败划界或静默超时，被抢进 1v1 的结论搬回原会话；Hub 里生成失败会立即结算并说明原因，超时后迟到的回复自动补入原会话；Wang 在 Hub 单聊里直接与成员的往来、成员主动推送同步进各自 1v1 会话（新成员入座后全部未同步往来一并补入，定时任务通知不导入）；并刷新成员在线状态/额度、审批中心与任务看板。前端在打开空间、打开指挥台或审批抽屉时立即调用，之后定时调用（右侧审批面板靠它自动出现新审批）；Hub 未配置时直接返回 configured=false，离线或密码错误时如实返回 error，不伪造数据。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({ console: z.boolean().default(false) }),
     response: z.object({
       configured: z.boolean(),
@@ -23188,11 +24263,11 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       await ensureSeed(ctx);
-      await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
-  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
-      await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
       const config = await loadHubConfig(ctx);
       if (!hubConfigured(config)) {
+        await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+        await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+        await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
         return {
           configured: false,
           repliesLanded: 0,
@@ -23203,18 +24278,39 @@ export const Actions = {
       let repliesLanded = 0;
       let mediaRepaired = 0;
       let error: string | null = null;
+      // 回流优先（2026-12-20 实测回流中位 12.5s）：先拉回复
+      // 落地，再推进链/计划/讨论（下一步派发吃到刚落地的回复，
+      // 不等下一轮）；入站扫描/附件补拉/媒体自愈这类重活尾巴
+      // 有在途派发时 defer 到空闲轮（前端空闲 30 秒轮询 + 每
+      // 分钟定时同步兜底），不占等待期的同步轮次。回复同步
+      // 本身失败时推进照常跑（外部座位链不被 Hub 健康拖住）。
+      let awaiting = 0;
+      let syncError: unknown = null;
       try {
-        repliesLanded = await syncHubReplies(ctx);
-        // Hub 单聊入站：Wang 在 Hub 里直接与成员的往来、成员
-        // 主动推送同步进各自 1v1 会话（新成员全部未同步往来
-        // 一并补入）。入站失败不挡已落地回复，下次同步再试。
-        repliesLanded += await syncHubInbound(ctx).catch(backgroundError("Hub 入站同步", 0));
-        // 历史回复丢的附件补拉（已检查过的派发不会反复扫）。
-        await backfillHubAttachments(ctx).catch(() => 0);
-        // 旧版文本解码损坏的视频/音频/PDF 附件自愈重拉。
-        mediaRepaired = await repairCorruptedHubMediaAttachments(ctx).catch(
-          backgroundError("损坏媒体附件自愈", 0),
-        );
+        const result = await syncHubReplies(ctx);
+        repliesLanded = result.landed;
+        awaiting = result.awaiting;
+      } catch (replyError) {
+        syncError = replyError;
+      }
+      await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+      await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+      await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
+      try {
+        if (syncError) throw syncError;
+        if (awaiting === 0) {
+          // Hub 单聊入站：Wang 在 Hub 里直接与成员的往来、成员
+          // 主动推送同步进各自 1v1 会话（新成员全部未同步往来
+          // 一并补入）。入站失败不挡已落地回复，下次同步再试。
+          repliesLanded += await syncHubInbound(ctx).catch(backgroundError("Hub 入站同步", 0));
+          // 历史回复丢的附件补拉（已检查过的派发不会反复扫）。
+          await backfillHubAttachments(ctx).catch(() => 0);
+          await cleanupResolvedHubAttachmentNotes(ctx).catch(() => 0);
+          // 旧版文本解码损坏的视频/音频/PDF 附件自愈重拉。
+          mediaRepaired = await repairCorruptedHubMediaAttachments(ctx).catch(
+            backgroundError("损坏媒体附件自愈", 0),
+          );
+        }
         // Hub 回复齐了的会话，把服务端排队的下一条发出去（关页
         // 面时靠每分钟定时 syncHub/syncDirect 兜底）。
         const queuedSent = await flushQueuedSends(ctx).catch(backgroundError("排队发送发出", 0));
@@ -23224,13 +24320,14 @@ export const Actions = {
         // Console facts are heavier (quota calls); refresh them when
         // asked, or at most every 30s in the background — frequent
         // enough that a new Hub approval card lands in the right-hand
-        // panel within about half a minute.
+        // panel within about half a minute. 等待期也照常刷：审批
+        // 卡常常正是生成卡住的原因，不能 defer。
         const lastSync = config?.lastSyncAt?.getTime() ?? 0;
         if (args.console || Date.now() - lastSync > 30_000) {
           await syncHubConsole(ctx);
         }
-      } catch (syncError) {
-        error = await noteHubError(ctx, syncError);
+      } catch (caught) {
+        error = await noteHubError(ctx, caught);
       }
       if (repliesLanded > 0 || mediaRepaired > 0) ctx.invalidateQueries();
       return {
@@ -23245,7 +24342,7 @@ export const Actions = {
   diagnoseHubInbound: defineAction({
     description:
       "供总管 agent 诊断 Hub 回复没接收进空间的问题（只读、不发消息、不烧额度）：列出 Hub 全部频道（群聊与各成员单聊），给出每个频道最近消息摘录，并附全频道消息清单 allMessages（每条的 id/发送者/主动推送标记/附件数/派发标记/失败指向，至多最近 1000 条）供与空间消息逐条对账，定位回复落在哪个频道、是否绑定空间派发、有没有丢失或串话。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({}),
     response: z.object({
       configured: z.boolean(),
@@ -23359,10 +24456,287 @@ export const Actions = {
     },
   }),
 
+  auditDirectLatency: defineAction({
+    description:
+      "供总管 agent 做直连座位延迟分布测量（只读现有记录、不调用任何模型、不烧额度）：按外部座位统计 api-direct 回复的样本量、总耗时中位/p90（durationMs 口径为认领后解密+组装+API 调用+工具循环到定稿，不含排队等待；首字延迟无记录）、输入/输出 token 量级、输入量级分桶耗时、实际调用工具与未调用的差异、带图与不带图差异、模型分拆、排队等待（派发落行到认领，仅一次认领样本）、直连派发状态计数。Wang 问直连为什么慢、先测分布再优化时跑这个。",
+    request: z.object({}),
+    response: z.object({
+      checkedAt: z.string(),
+      seats: z.array(
+        z.object({
+          memberId: z.number(),
+          name: z.string(),
+          providerType: z.string(),
+          endpointHost: z.string(),
+          reasoningEffort: z.string(),
+          samples: z.number(),
+          durationMedianMs: z.number().nullable(),
+          durationP90Ms: z.number().nullable(),
+          durationMeanMs: z.number().nullable(),
+          inputTokensSamples: z.number(),
+          inputTokensMedian: z.number().nullable(),
+          inputTokensP90: z.number().nullable(),
+          outputTokensMedian: z.number().nullable(),
+          byInputBucket: z.array(
+            z.object({
+              bucket: z.string(),
+              samples: z.number(),
+              durationMedianMs: z.number().nullable(),
+            }),
+          ),
+          toolsUsedSamples: z.number(),
+          toolsUsedDurationMedianMs: z.number().nullable(),
+          toolStepsMedian: z.number().nullable(),
+          noToolsSamples: z.number(),
+          noToolsDurationMedianMs: z.number().nullable(),
+          withImageSamples: z.number(),
+          withImageDurationMedianMs: z.number().nullable(),
+          withoutImageSamples: z.number(),
+          withoutImageDurationMedianMs: z.number().nullable(),
+          byModel: z.array(
+            z.object({
+              model: z.string(),
+              samples: z.number(),
+              durationMedianMs: z.number().nullable(),
+              durationP90Ms: z.number().nullable(),
+            }),
+          ),
+          queueWaitSamples: z.number(),
+          queueWaitMedianMs: z.number().nullable(),
+          queueWaitP90Ms: z.number().nullable(),
+          dispatchStatusCounts: z.record(z.string(), z.number()),
+          relaySamples: z.number(),
+          relayDurationMedianMs: z.number().nullable(),
+        }),
+      ),
+      notes: z.array(z.string()),
+    }),
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const percentile = (values: number[], q: number): number | null => {
+        if (values.length === 0) return null;
+        const sorted = [...values].sort((a, b) => a - b);
+        const index = Math.min(
+          sorted.length - 1,
+          Math.max(0, Math.ceil(q * sorted.length) - 1),
+        );
+        return Math.round(sorted[index] ?? 0);
+      };
+      const median = (values: number[]) => percentile(values, 0.5);
+      const memberRows = await db.select().from(schema.members);
+      const seats = memberRows.filter(
+        (member) =>
+          member.kind === "ai" &&
+          member.providerType !== "muse" &&
+          member.providerType !== "user",
+      );
+      const replyRows = await db
+        .select({
+          id: schema.messages.id,
+          memberId: schema.messages.memberId,
+          senderModel: schema.messages.senderModel,
+          replyToId: schema.messages.replyToId,
+          durationMs: schema.messages.durationMs,
+          route: schema.messages.route,
+          usageInputTokens: schema.messages.usageInputTokens,
+          usageOutputTokens: schema.messages.usageOutputTokens,
+          toolTrace: schema.messages.toolTrace,
+          supersededAt: schema.messages.supersededAt,
+        })
+        .from(schema.messages)
+        .where(eq(schema.messages.senderType, "member"));
+      const imageMessageIds = new Set<number>();
+      const attachmentRows = await db
+        .select({
+          messageId: schema.attachments.messageId,
+          kind: schema.attachments.kind,
+        })
+        .from(schema.attachments);
+      for (const row of attachmentRows) {
+        if (row.kind === "image" && row.messageId !== null) {
+          imageMessageIds.add(row.messageId);
+        }
+      }
+      const dispatchRows = await db
+        .select({
+          memberId: schema.directDispatches.memberId,
+          status: schema.directDispatches.status,
+          attempts: schema.directDispatches.attempts,
+          createdAt: schema.directDispatches.createdAt,
+          startedAt: schema.directDispatches.startedAt,
+        })
+        .from(schema.directDispatches);
+      const toolStepsOf = (trace: string): number => {
+        if (!trace) return 0;
+        try {
+          const parsed = JSON.parse(trace) as unknown;
+          return Array.isArray(parsed) ? parsed.length : 0;
+        } catch {
+          return 0;
+        }
+      };
+      const buckets: { label: string; test: (tokens: number) => boolean }[] = [
+        { label: "<2k", test: (t) => t < 2_000 },
+        { label: "2k-8k", test: (t) => t >= 2_000 && t < 8_000 },
+        { label: "8k-20k", test: (t) => t >= 8_000 && t < 20_000 },
+        { label: "20k+", test: (t) => t >= 20_000 },
+      ];
+      const seatStats = seats.map((member) => {
+        const mine = replyRows.filter(
+          (row) => row.memberId === member.id && row.supersededAt === null,
+        );
+        const direct = mine.filter(
+          (row) => row.route === "api-direct" && row.durationMs !== null,
+        );
+        const relay = mine.filter(
+          (row) => row.route === "relay" && row.durationMs !== null,
+        );
+        const durations = direct.map((row) => row.durationMs ?? 0);
+        const inputs = direct
+          .map((row) => row.usageInputTokens)
+          .filter((value): value is number => value !== null);
+        const outputs = direct
+          .map((row) => row.usageOutputTokens)
+          .filter((value): value is number => value !== null);
+        const withTools = direct.filter(
+          (row) => toolStepsOf(row.toolTrace) > 0,
+        );
+        const withoutTools = direct.filter(
+          (row) => toolStepsOf(row.toolTrace) === 0,
+        );
+        const withImage = direct.filter(
+          (row) =>
+            row.replyToId !== null && imageMessageIds.has(row.replyToId),
+        );
+        const withoutImage = direct.filter(
+          (row) =>
+            row.replyToId === null || !imageMessageIds.has(row.replyToId),
+        );
+        const modelGroups = new Map<string, number[]>();
+        for (const row of direct) {
+          const model = row.senderModel || "(未标注)";
+          const list = modelGroups.get(model) ?? [];
+          list.push(row.durationMs ?? 0);
+          modelGroups.set(model, list);
+        }
+        const myDispatches = dispatchRows.filter(
+          (row) => row.memberId === member.id,
+        );
+        const statusCounts: Record<string, number> = {};
+        for (const row of myDispatches) {
+          statusCounts[row.status] = (statusCounts[row.status] ?? 0) + 1;
+        }
+        const queueWaits = myDispatches
+          .filter(
+            (row) =>
+              row.attempts === 1 &&
+              row.startedAt !== null &&
+              row.status === "done",
+          )
+          .map(
+            (row) =>
+              (row.startedAt?.getTime() ?? 0) - row.createdAt.getTime(),
+          )
+          .filter((value) => value >= 0 && value < 10 * 60_000);
+        let endpointHost = "";
+        try {
+          endpointHost = new URL(
+            member.apiKeyEndpointUrl || member.endpointUrl || "",
+          ).hostname;
+        } catch {
+          endpointHost = "";
+        }
+        return {
+          memberId: member.id,
+          name: member.name,
+          providerType: member.providerType,
+          endpointHost,
+          reasoningEffort: member.apiReasoningEffort,
+          samples: direct.length,
+          durationMedianMs: median(durations),
+          durationP90Ms: percentile(durations, 0.9),
+          durationMeanMs:
+            durations.length > 0
+              ? Math.round(
+                  durations.reduce((sum, value) => sum + value, 0) /
+                    durations.length,
+                )
+              : null,
+          inputTokensSamples: inputs.length,
+          inputTokensMedian: median(inputs),
+          inputTokensP90: percentile(inputs, 0.9),
+          outputTokensMedian: median(outputs),
+          byInputBucket: buckets.map((bucket) => {
+            const rows = direct.filter(
+              (row) =>
+                row.usageInputTokens !== null &&
+                bucket.test(row.usageInputTokens),
+            );
+            return {
+              bucket: bucket.label,
+              samples: rows.length,
+              durationMedianMs: median(
+                rows.map((row) => row.durationMs ?? 0),
+              ),
+            };
+          }),
+          toolsUsedSamples: withTools.length,
+          toolsUsedDurationMedianMs: median(
+            withTools.map((row) => row.durationMs ?? 0),
+          ),
+          toolStepsMedian: median(
+            withTools.map((row) => toolStepsOf(row.toolTrace)),
+          ),
+          noToolsSamples: withoutTools.length,
+          noToolsDurationMedianMs: median(
+            withoutTools.map((row) => row.durationMs ?? 0),
+          ),
+          withImageSamples: withImage.length,
+          withImageDurationMedianMs: median(
+            withImage.map((row) => row.durationMs ?? 0),
+          ),
+          withoutImageSamples: withoutImage.length,
+          withoutImageDurationMedianMs: median(
+            withoutImage.map((row) => row.durationMs ?? 0),
+          ),
+          byModel: [...modelGroups.entries()]
+            .map(([model, values]) => ({
+              model,
+              samples: values.length,
+              durationMedianMs: median(values),
+              durationP90Ms: percentile(values, 0.9),
+            }))
+            .sort((a, b) => b.samples - a.samples),
+          queueWaitSamples: queueWaits.length,
+          queueWaitMedianMs: median(queueWaits),
+          queueWaitP90Ms: percentile(queueWaits, 0.9),
+          dispatchStatusCounts: statusCounts,
+          relaySamples: relay.length,
+          relayDurationMedianMs: median(
+            relay.map((row) => row.durationMs ?? 0),
+          ),
+        };
+      });
+      return {
+        checkedAt: new Date().toISOString(),
+        seats: seatStats,
+        notes: [
+          "durationMs 口径：直连认领后解密+组装+API 调用（含工具循环、流式生成）到定稿；不含发送到认领的排队等待（queueWait 单列）。",
+          "首字延迟（TTFT）没有记录：流式增量只落 partialContent/stage，不落首片时间戳，无法从现有记录算。",
+          "reasoningEffort 是座位当前设置，不是每条回复的历史快照；历史样本的思考档位无法逐条还原。",
+          "工具差异按回复 toolTrace 是否实际调用工具分；开了联网但模型没调工具的样本计入未调用组。",
+          "带图判定按被回复的用户消息是否挂图片附件；上下文历史图片也可能随组装发送，该判定只覆盖当条带图。",
+          "已作废旧版本（superseded）不计入，避免编辑重生重复计数。",
+        ],
+      };
+    },
+  }),
+
   auditHubSync: defineAction({
     description:
       "供总管 agent 做 Hub 同步对账（只读、不发消息、不烧额度）：把 Hub 全部频道的消息与空间消息、派发绑定逐条比对，只报告差异——成员回复没进空间的（区分真丢失/待跟随补入/按设计不导入的机器推送与群聊无绑定发言）、单聊提问没导入的、派发卡住的（pending 太久/认领残留/失败可迟到补拉但没补/已回复跟随未关门且有未补消息）、绑定串话嫌疑（回复落错会话或错绑问题）、附件没同步的。Wang 说回复断断续续、没接收、重复或串话时先跑这个，再决定修法；全部干净时 issues 为空。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({}),
     response: z.object({
       configured: z.boolean(),
@@ -23790,7 +25164,7 @@ export const Actions = {
   getMemberSoul: defineAction({
     description:
       "读取一位 Muse 成员当前在 Hub 里的 SOUL.md 全文（直连已配置时），供灵魂编辑器打开时显示真实内容；未配置或读不到时返回 source=local 与空间里保存的文本。",
-    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({ memberId: z.number().int().positive() }),
     response: z.object({
       soulText: z.string(),
@@ -24392,6 +25766,97 @@ export const Actions = {
     },
   }),
 
+  redeliverHubImageFiles: defineAction({
+    description:
+      "把会话里已有的图片附件原图文件端到端补发给一位 Muse（Hub）成员：克隆附件随一条补发消息正常派发，原图附到成员所在 Hub 频道、派发带 hubctl fetch 命令+sha256，成员凭自己的 scoped 凭证经 Hub agent-bridge 下载落 workspace/your_files/ 校验后回报。全程只经空间/Hub/成员工作区，禁止任何第三方文件托管或无密码分享链接。requestKey 传了则幂等（同 key 不重复补发、不重复烧成员额度）。",
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
+    request: z.object({
+      sessionId: z.number().int().positive(),
+      memberId: z.number().int().positive(),
+      attachmentIds: z.array(z.number().int().positive()).min(1).max(6),
+      requestKey: z.string().trim().max(120).default(""),
+    }),
+    response: z.object({
+      messageId: z.number(),
+      sessionId: z.number(),
+      targetMemberIds: z.array(z.number()),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadSession(ctx, args.sessionId);
+      const members = await loadMembers(ctx);
+      const member = members.find((row) => row.id === args.memberId);
+      if (!member || !isClaudeSeat(member)) {
+        throw new Error("补发对象必须是 Muse（Hub）成员");
+      }
+      if (args.requestKey) {
+        const [existing] = await db
+          .select()
+          .from(schema.messages)
+          .where(
+            eq(
+              schema.messages.sourceKey,
+              `client:${args.sessionId}:${args.requestKey}`,
+            ),
+          )
+          .limit(1);
+        if (existing) {
+          return {
+            messageId: existing.id,
+            sessionId: existing.sessionId ?? args.sessionId,
+            targetMemberIds: parseTargetIds(existing.targetMemberIds),
+          };
+        }
+      }
+      const sources = await db
+        .select()
+        .from(schema.attachments)
+        .where(inArray(schema.attachments.id, args.attachmentIds))
+        .orderBy(asc(schema.attachments.id));
+      if (
+        sources.length !== args.attachmentIds.length ||
+        sources.some((row) => row.kind !== "image")
+      ) {
+        throw new Error("有附件没找到或不是图片，补发已取消");
+      }
+      const cloneIds: number[] = [];
+      for (const source of sources) {
+        const [created] = await db
+          .insert(schema.attachments)
+          .values({
+            messageId: null,
+            sessionId: args.sessionId,
+            blobKey: source.blobKey,
+            filename: source.filename,
+            mimeType: source.mimeType,
+            sizeBytes: source.sizeBytes,
+            kind: source.kind,
+            textContent: source.textContent,
+            origin: "reference",
+          })
+          .returning({ id: schema.attachments.id });
+        if (!created) throw new Error("补发附件克隆失败，请再试一次");
+        cloneIds.push(created.id);
+      }
+      const result = await performSend(ctx, {
+        sessionId: args.sessionId,
+        content: `【原图文件补发 · 端到端】@${member.name} 这 ${sources.length} 张原图文件本体补发给你：原图已随本条派发附到你所在的 Hub 频道，请先按派发末尾「图片文件交付」的 hubctl fetch 命令把每张原图下载到 workspace/your_files/ 并校验 sha256 与派发里一致，然后回报每张的 sha256 确认拿到原图文件，再继续之前需要原图的任务（如有）。下载或校验失败明确报告卡点；禁止把文件上传到任何第三方文件托管或生成无密码分享链接。`,
+        targetMemberIds: [member.id],
+        attachmentIds: cloneIds,
+        quoteMessageId: null,
+        quoteExcerpt: "",
+        roundKind: "",
+        chainMode: "parallel",
+        clientRequestKey: args.requestKey || undefined,
+      });
+      return {
+        messageId: result.messageId,
+        sessionId: result.sessionId,
+        targetMemberIds: result.targetMemberIds,
+      };
+    },
+  }),
+
   markPicked: defineAction({
     description:
       "选优标记：把一条成员回复标为本轮最佳（picked=true）或取消标记；同一问题下其他回复的标记会被清除。",
@@ -24866,7 +26331,7 @@ export const Actions = {
 
   controlPlan: defineAction({
     description: "控制计划：confirm 确认执行、pause 暂停后续步骤（上游已开始仍可能计费）、cancel 取消、retryStep 只重试失败步骤、addBudget 追加预算后继续。",
-    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload],
+    privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       planId: z.number().int().positive(),
       action: z.enum(["confirm", "pause", "cancel", "retryStep", "addBudget"]),
