@@ -1228,6 +1228,11 @@ export const planRuns = sqliteTable("plan_runs", {
   skillId: integer("skill_id"),
   skillAuto: integer("skill_auto", { mode: "boolean" }).notNull().default(true),
   actualEstimated: integer("actual_estimated", { mode: "boolean" }).notNull().default(false),
+  // 记账账本基线（第六轮审查）：actualTokens = 基线 + 全部终态
+  // 执行明细按统一公式重算，基线在 0043 迁移时按当时实际值与
+  // 明细差额落定，之后对账可重复执行、中断可自愈，不再靠增量
+  // 累加（写标记与累加之间中断会漏记）。
+  accountingBaselineTokens: integer("accounting_baseline_tokens").notNull().default(0),
   // 自动检查点创建失败留痕（第三轮审查）：界面可补建，不静默吞错。
   checkpointError: text("checkpoint_error").notNull().default(""),
   // 保存中状态（第四轮审查）：编辑保存先认领 saving 租约、步骤
@@ -1273,6 +1278,11 @@ export const planSteps = sqliteTable("plan_steps", {
   // 改输入后旧成果处置（第五轮审查）：'' 未选 / reuse 保留旧成果
   // 只补未完成 / rerun 按新指令重跑全部，随配置版本一起保存。
   outputMode: text("output_mode").notNull().default(""),
+  // 允许贡献成果的成功执行名单（第六轮审查）：整步重跑清空、
+  // 只补失败成员保留成功者。只有名单内（或当前尝试）执行的
+  // 后续消息/附件能更新成果清单、检查点与下游材料；旧执行
+  // 迟到的附件只留在聊天里，不让成员被误判已完成而跳过。
+  reusableExecutionIds: text("reusable_execution_ids").notNull().default("[]"),
   // 中断恢复（审查 09）：尝试编号+稳定请求键+认领有效期。
   attempt: integer("attempt").notNull().default(0),
   // 历史归档行（第四轮审查）：0040 把重复步骤改负序号 cancelled
@@ -1308,4 +1318,26 @@ export const checkpoints = sqliteTable("checkpoints", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
   index("checkpoints_session_idx").on(table.sessionId, table.id),
+]);
+
+// AGENTS 式配置版本库（2026-12-21 Wang 要求完整一套）：仅 API
+// 座位（Muse 成员有自己的运行文件，不走这里）。每位成员
+// IDENTITY/SOUL/AGENTS/MEMORY 各一份，USER 与全局 AGENTS 全局
+// 一份（scope=global、member_id=0）。只存用户保存过的版本；
+// 初始种子模板由 actions 层按成员/名单确定性生成记为 v0，
+// 第一次保存落 v1，回滚到任一旧版（含 v0 种子）都生成新版本，
+// 历史永不删除。注入顺序固定 IDENTITY→SOUL→USER→AGENTS
+// （全局→成员）→MEMORY→任务。
+export const agentsConfigVersions = sqliteTable("agents_config_versions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  scope: text("scope", { enum: ["global", "member"] }).notNull(),
+  memberId: integer("member_id").notNull().default(0),
+  kind: text("kind", { enum: ["identity", "soul", "user", "agents", "memory"] }).notNull(),
+  version: integer("version").notNull(),
+  content: text("content").notNull().default(""),
+  source: text("source", { enum: ["save", "rollback", "restore_seed", "append"] }).notNull().default("save"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (table) => [
+  uniqueIndex("agents_config_versions_unique").on(table.scope, table.memberId, table.kind, table.version),
+  index("agents_config_versions_lookup_idx").on(table.scope, table.memberId, table.kind, table.version),
 ]);

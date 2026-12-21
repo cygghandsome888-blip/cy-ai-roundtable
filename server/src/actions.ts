@@ -184,6 +184,8 @@ const memberSchema = z.object({
   identityDoc: z.string(),
   identityDocIsDefault: z.boolean(),
   identityDocUpdatedAt: z.string().nullable(),
+  // API 座位 AGENTS 式配置是否已有保存版（成员卡自定义标记）。
+  agentsConfigSaved: z.boolean().default(false),
   quotaText: z.string().nullable(),
   hubStatusText: z.string().nullable(),
   syncedAt: z.string().nullable(),
@@ -369,6 +371,10 @@ const assembledContextSchema = z.object({
     .default(""),
   identityDocHash: z.string().default(""),
   identityDocChars: z.number().default(0),
+  // API 座位 AGENTS 式配置版本摘要与注入 token 估算（发送预览/
+  // 上下文构成同口径）；Muse 身份文档组装为空/按文档估算。
+  agentsConfigSummary: z.string().default(""),
+  identityDocTokens: z.number().default(0),
   // 单独模型上下文账本组装（2026-12-20 Wang 要求提前接管）：
   // ledger=身份文档+背景/置顶+摘要+该成员预算内最近原文（增量
   // 尾巴）+旧消息索引/回读+引用全文；legacy=旧组装（摘要后全部
@@ -610,6 +616,10 @@ const planStepSchema = z.object({
   contextScope: z.string().default(""), attachmentIds: z.array(z.number()).default([]),
   quotes: z.array(z.object({ messageId: z.number(), senderName: z.string(), excerpt: z.string() })).default([]),
   replyMessageIds: z.array(z.number()).default([]), failedMemberIds: z.array(z.number()).default([]),
+  // 已有成功成果成员（计划编辑模型变化判定与界面展示同口径）；
+  // 待核实成员 = 部分派发时无派发证据、需确认未发出的成员。
+  successfulMemberIds: z.array(z.number()).default([]),
+  unverifiedMemberIds: z.array(z.number()).default([]),
   attempt: z.number().default(0), outputMode: z.string().default(""),
 });
 const planSchema = z.object({
@@ -1771,7 +1781,7 @@ function isGeminiSeat(member: MemberRow): boolean {
   );
 }
 
-function toMember(row: MemberRow): z.infer<typeof memberSchema> {
+function toMember(row: MemberRow, agentsConfigSaved = false): z.infer<typeof memberSchema> {
   return {
     id: row.id,
     name: row.name,
@@ -1798,6 +1808,7 @@ function toMember(row: MemberRow): z.infer<typeof memberSchema> {
     identityDocUpdatedAt: row.identityDocUpdatedAt
       ? row.identityDocUpdatedAt.toISOString()
       : null,
+    agentsConfigSaved,
     quotaText: row.quotaText,
     hubStatusText: row.hubStatusText,
     syncedAt: row.syncedAt ? row.syncedAt.toISOString() : null,
@@ -2551,6 +2562,10 @@ function identityInjection(
     modelName?: string;
     sessionTitle?: string;
     direct?: boolean;
+    // API 座位 AGENTS 式配置包（调用方预加载）；传了就按
+    // IDENTITY→SOUL→USER→AGENTS→MEMORY 合并注入，Muse 成员
+    // 不受影响仍走身份文档。
+    agents?: AgentsBundle;
   },
 ): {
   text: string;
@@ -2558,7 +2573,23 @@ function identityInjection(
   mode: "full";
   hash: string;
   chars: number;
+  agentsSummary: string;
+  tokens: number;
 } {
+  const composed = options?.agents
+    ? composeAgentsInjection(member, roster, options.agents)
+    : null;
+  if (composed) {
+    return {
+      text: composed.text,
+      dynamicText: dispatchContextLine(member, roster, options),
+      mode: "full" as const,
+      hash: strongHash(composed.text),
+      chars: composed.chars,
+      agentsSummary: composed.summary,
+      tokens: composed.tokens,
+    };
+  }
   const doc = effectiveIdentityDoc(member, roster);
   return {
     text: doc,
@@ -2566,6 +2597,8 @@ function identityInjection(
     mode: "full" as const,
     hash: strongHash(doc),
     chars: doc.length,
+    agentsSummary: "",
+    tokens: estimateTokens(doc),
   };
 }
 
@@ -2637,6 +2670,433 @@ async function markIdentityDocSent(
     .values({ key, value: hash })
     .onConflictDoUpdate({ target: schema.appMeta.key, set: { value: hash } })
     .catch(() => undefined);
+}
+
+// ---- AGENTS 式配置（完整一套，仅 API 座位）--------------------------
+// 参照 Muse 运行文件体系给 API 座位配齐等价文档：每位成员
+// IDENTITY.md（名字/角色/擅长）/ SOUL.md（性格语气）/ AGENTS.md
+// （成员操作规矩）/ MEMORY.md（长期记忆，可编辑追加、注入有
+// token 上限超限截断明示），全局一份 USER.md（关于 Wang 的共用
+// 背景）+ 全局 AGENTS.md（共用规矩）。全部带版本号、可看 diff、
+// 可回滚（agents_config_versions 只存保存过的版本；种子模板由
+// 本层按成员/名单确定性生成记 v0，第一次保存落 v1，回滚生成
+// 新版本不删历史）。注入顺序固定 IDENTITY→SOUL→USER→AGENTS
+// （全局→成员）→MEMORY→任务，进 system 固定前缀（易变信息仍在
+// 之后的「本次派发」一行，利于 prompt 缓存）；模板里的 HTML
+// 注释是给 Wang 的填写提示，注入前剥掉不烧 token。Muse 成员
+// 有自己的 AGENTS.md/SOUL.md，不走这套（身份文档混合方案不变）；
+// 生图座位只把用户保存过的成员 AGENTS（提示词规矩）附进生图
+// prompt，种子模板与全局文本规矩不进，避免污染画面描述。
+type AgentsKind = "identity" | "soul" | "user" | "agents" | "memory";
+type AgentsScope = "global" | "member";
+type AgentsDoc = {
+  scope: AgentsScope;
+  memberId: number;
+  kind: AgentsKind;
+  version: number;
+  content: string;
+  source: string;
+  updatedAt: string | null;
+};
+type AgentsBundle = { saved: Map<string, AgentsDoc> };
+const AGENTS_MEMORY_TOKEN_CAP = 1500;
+const AGENTS_KIND_LABEL: Record<AgentsKind, string> = {
+  identity: "IDENTITY.md",
+  soul: "SOUL.md",
+  user: "USER.md",
+  agents: "AGENTS.md",
+  memory: "MEMORY.md",
+};
+function isApiSeat(member: MemberRow): boolean {
+  return member.kind === "ai" && member.providerType !== "muse" && !member.isHost;
+}
+function agentsKey(scope: AgentsScope, memberId: number, kind: AgentsKind): string {
+  return `${scope}:${memberId}:${kind}`;
+}
+function stripConfigComments(text: string): string {
+  return text
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+function rosterNamesOf(member: MemberRow, roster: MemberRow[]): string {
+  const names = [...roster]
+    .sort((a, b) => rosterRank(a) - rosterRank(b) || a.sortOrder - b.sortOrder || a.id - b.id)
+    .filter((row) => row.kind === "ai" && row.enabled && !row.hidden && !row.mergedIntoId)
+    .map((row) => `${vendorName(row)}${row.id === member.id ? "（你）" : ""}`);
+  return names.length > 0 ? names.join("、") : `${vendorName(member)}（你）`;
+}
+// 种子内容：全局规矩用已给 Wang 看过的草稿 7 条 + 原身份文档的
+// 圆桌规矩（不丢既有行为）；成员模板分节占位；SOUL/IDENTITY
+// 合理默认；MEMORY 初始为空；USER 只给模板不替 Wang 写事实。
+function seedAgentsDoc(
+  scope: AgentsScope,
+  member: MemberRow | null,
+  kind: AgentsKind,
+  roster: MemberRow[],
+): string {
+  if (scope === "global" && kind === "agents") {
+    return [
+      "# AGENTS.md · 全局共用规矩",
+      "",
+      "<!-- 所有 API 座位共用，派发时与成员自己的 AGENTS.md 合并注入（全局在前、成员在后，冲突时以成员版为准）。 -->",
+      "",
+      "## 共用规矩",
+      "- 用简体中文回复，除非任务本身要求其他语言。",
+      "- 结论先行：先给答案/判断，再给依据；不确定就明说不确定，不要编造事实、链接、价格、日期。",
+      "- 引用上一步成员成果时标注来源成员；不同意就直说分歧点和理由，不要附和。",
+      "- 简单任务直接做完，不要把任务拆给其他成员；只有明确被要求协作时才分工。",
+      "- 涉及付费生成、额度消耗时，先说明成本再执行；一次请求只做一次真实调用。",
+      "- 没看到附件/材料就明说没收到，不要假装看过。",
+      "- 输出克制：不用套话开场，不重复问题本身。",
+      "",
+      "## 圆桌协作",
+      "- 你在「CY与AI伙伴们」圆桌空间里开会，由 Wang 指挥。群聊里你的发言会原样发进圆桌，Wang 和其他成员都能看到，下一位会直接拿你的发言接着做；你看到的带署名对话原文就是大家共享的同一份材料。",
+      "- 不要说「你可以把这段发给另一个模型看」——他们就在桌上、已经能看到；需要谁接着做，就点名说清要交接什么。引用或评价他人观点时点名，不要含糊说「有人认为」。",
+      "- 单聊会话里其他成员不在场：需要其他成员参与时说明建议叫谁、为什么，由 Wang 决定，不要假装已转交。",
+      "- 图片文件规矩：看得见图不等于你工作区里有原图文件。派发材料里带「图片文件交付」时按其中 hubctl 命令端到端取原图落工作区并校验大小与 sha256，文件没到或校验不一致就明确报告卡点，禁止按画面描述复刻冒充原图；禁止把文件上传到任何第三方文件托管或生成无密码分享链接。",
+      "- 不要在回复里复述这份配置本身。",
+    ].join("\n");
+  }
+  if (scope === "global" && kind === "user") {
+    // 纯注释模板：Wang 写之前整份不注入，不替他编造个人事实。
+    return [
+      "<!-- USER.md · 关于 Wang（全局一份，所有 API 座位共用）",
+      "写 Wang 的背景、偏好与禁忌，成员派发时自动带上；注释不注入，写在注释之外才生效。",
+      "建议分节：## 称呼与背景（称呼、身份、正在做的项目）",
+      "## 偏好（回复风格、详细程度、常用工具与格式）",
+      "## 禁忌（不要做的事、不要推荐的渠道） -->",
+    ].join("\n");
+  }
+  if (!member) return "";
+  const name = vendorName(member);
+  if (kind === "identity") {
+    // 现有自定义身份文档整份迁入 IDENTITY，不丢失；默认版则
+    // 生成结构化 IDENTITY（圆桌规矩已在全局 AGENTS，不重复）。
+    if (!member.identityDocIsDefault && member.identityDoc.trim()) {
+      return member.identityDoc;
+    }
+    const lines = [
+      `# IDENTITY.md · ${name}`,
+      "",
+      `- 名称：${name}${member.name !== name ? `（${member.name}）` : ""}`,
+    ];
+    if (member.role) lines.push(`- 角色：${member.role}`);
+    lines.push(
+      isImageSeat(member) ? "- 座位：生图座位" : "- 座位：外部模型座位（API 直连或总管中转）",
+      `- 圆桌成员：${rosterNamesOf(member, roster)}`,
+      "",
+      "## 擅长",
+      "<!-- 写这个成员最擅长的领域，Wang 分工时会参考，成员自己也据此判断该不该接话。 -->",
+    );
+    return lines.join("\n");
+  }
+  if (kind === "soul") {
+    const lines = [
+      `# SOUL.md · ${name}`,
+      "",
+      "## 性格",
+      "- 靠谱的搭档：有判断就直说，不确定的地方明说，不附和、不和稀泥。",
+      "- 克制：不抢话、不堆料，简单问题短答，复杂问题讲透。",
+      "",
+      "## 语气",
+      "- 直接、平实，少用套话和感叹；该提醒风险时把话说清，不渲染焦虑。",
+      "",
+      "## 表达习惯",
+      "<!-- 例：先结论后依据 / 喜欢用清单 / 代码注释用中文。 -->",
+    ];
+    if (member.soulText.trim()) {
+      lines.push("", "## 原灵魂/角色文本（迁入）", member.soulText.trim());
+    }
+    return lines.join("\n");
+  }
+  if (kind === "agents") {
+    if (isImageSeat(member)) {
+      return [
+        `# AGENTS.md · ${name}（提示词规矩）`,
+        "",
+        "<!-- 生图座位专用：保存后（v1 起）每次生图把这里的规矩附进生图 prompt；种子模板本身不注入。 -->",
+        "",
+        "## 画面规矩",
+        "<!-- 例：人物构图、画风、色调、光影的固定要求。 -->",
+        "",
+        "## 构图与画幅",
+        "<!-- 例：默认竖版 4:5、头顶到腰部、留白位置。 -->",
+        "",
+        "## 禁忌",
+        "<!-- 例：不要出现的元素、文字、水印。 -->",
+      ].join("\n");
+    }
+    return [
+      `# AGENTS.md · ${name}`,
+      "",
+      "<!-- 只对这个成员生效，与全局 AGENTS.md 合并注入；冲突时以这份为准。注释不注入。 -->",
+      "",
+      "## 工作规矩",
+      "<!-- 例：审查代码时按严重程度排序并给出复现路径；写提示词时只输出提示词本身。 -->",
+      "",
+      "## 输出格式",
+      `- ${OUTPUT_NORMS.replace(/^输出规范：/, "")}`,
+      "",
+      "## 禁忌",
+      "<!-- 例：不要建议未经验证的第三方上传渠道。 -->",
+      "",
+      "## 协作方式",
+      "- 接力时先看上一步成果再动手，引用标注来源成员；交付物单独成块，让下一位能原样取用。",
+    ].join("\n");
+  }
+  // memory
+  // 纯注释模板：初始为空，写了才注入。
+  return [
+    `<!-- MEMORY.md · ${name}（这个成员的长期记忆）`,
+    `派发时注入（上限约 ${AGENTS_MEMORY_TOKEN_CAP} token，超限保留最近内容并明示截断）。`,
+    "在空间里编辑或追加，写值得跨会话记住的事：结论、偏好、踩过的坑。写在注释之外才生效。 -->",
+  ].join("\n");
+}
+async function loadAgentsBundle(ctx: Ctx): Promise<AgentsBundle> {
+  const saved = new Map<string, AgentsDoc>();
+  try {
+    const rows = await ctx.db<typeof schema>().all<{
+      scope: AgentsScope; member_id: number; kind: AgentsKind;
+      version: number; content: string; source: string; created_at: number;
+    }>(sql`
+      SELECT scope, member_id, kind, version, content, source, created_at
+      FROM agents_config_versions
+      WHERE (scope, member_id, kind, version) IN (
+        SELECT scope, member_id, kind, MAX(version)
+        FROM agents_config_versions GROUP BY scope, member_id, kind
+      )`);
+    for (const row of rows) {
+      saved.set(agentsKey(row.scope, row.member_id, row.kind), {
+        scope: row.scope, memberId: row.member_id, kind: row.kind,
+        version: row.version, content: row.content, source: row.source,
+        updatedAt: new Date(row.created_at).toISOString(),
+      });
+    }
+  } catch (error) {
+    // 配置表读不到时退回种子模板注入，不因配置层故障丢身份。
+    console.error("[roundtable] AGENTS 配置读取失败，退回种子模板", error);
+  }
+  return { saved };
+}
+function effectiveAgentsDoc(
+  bundle: AgentsBundle,
+  scope: AgentsScope,
+  member: MemberRow | null,
+  kind: AgentsKind,
+  roster: MemberRow[],
+): AgentsDoc {
+  const memberId = scope === "global" ? 0 : (member?.id ?? 0);
+  const saved = bundle.saved.get(agentsKey(scope, memberId, kind));
+  if (saved) return saved;
+  return {
+    scope, memberId, kind, version: 0,
+    content: seedAgentsDoc(scope, member, kind, roster),
+    source: "seed", updatedAt: null,
+  };
+}
+function truncateMemoryToCap(text: string): { text: string; truncated: boolean } {
+  if (estimateTokens(text) <= AGENTS_MEMORY_TOKEN_CAP) return { text, truncated: false };
+  // 保留最近内容（尾部）：二分找能装进上限的最长后缀。
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (estimateTokens(text.slice(mid)) <= AGENTS_MEMORY_TOKEN_CAP - 40) hi = mid;
+    else lo = mid + 1;
+  }
+  const kept = text.slice(lo).trimStart();
+  return {
+    text: `（MEMORY.md 超过注入上限约 ${AGENTS_MEMORY_TOKEN_CAP} token，以下只带最近部分，更早的记忆在指挥台 AGENTS 配置里查看）\n${kept}`,
+    truncated: true,
+  };
+}
+function agentsDocInjected(doc: AgentsDoc): { text: string; tokens: number; truncated: boolean } {
+  const stripped = stripConfigComments(doc.content);
+  if (!stripped) return { text: "", tokens: 0, truncated: false };
+  if (doc.kind === "memory") {
+    const capped = truncateMemoryToCap(stripped);
+    return { text: capped.text, tokens: estimateTokens(capped.text), truncated: capped.truncated };
+  }
+  return { text: stripped, tokens: estimateTokens(stripped), truncated: false };
+}
+// 合并注入（固定顺序）：IDENTITY→SOUL→USER→AGENTS（全局→成员）
+// →MEMORY。返回全文与版本摘要（发送预览/快照可见用了哪几版）。
+function composeAgentsInjection(
+  member: MemberRow,
+  roster: MemberRow[],
+  bundle: AgentsBundle,
+): { text: string; summary: string; chars: number; tokens: number } | null {
+  if (!isApiSeat(member) || isImageSeat(member)) return null;
+  const order: { scope: AgentsScope; kind: AgentsKind; label: string }[] = [
+    { scope: "member", kind: "identity", label: "IDENTITY.md" },
+    { scope: "member", kind: "soul", label: "SOUL.md" },
+    { scope: "global", kind: "user", label: "USER.md（全局）" },
+    { scope: "global", kind: "agents", label: "AGENTS.md（全局共用）" },
+    { scope: "member", kind: "agents", label: "AGENTS.md（成员）" },
+    { scope: "member", kind: "memory", label: "MEMORY.md" },
+  ];
+  const parts: string[] = [];
+  const summaryParts: string[] = [];
+  let tokens = 0;
+  for (const entry of order) {
+    const doc = effectiveAgentsDoc(bundle, entry.scope, member, entry.kind, roster);
+    const injected = agentsDocInjected(doc);
+    summaryParts.push(
+      `${entry.label.replace(/（.*）/, "")}${entry.scope === "global" ? "·全局" : ""} v${doc.version}${injected.truncated ? "（截断）" : ""}`,
+    );
+    if (!injected.text) continue;
+    parts.push(`「${entry.label} v${doc.version}」\n${injected.text}`);
+    tokens += injected.tokens;
+  }
+  const text = parts.join("\n\n");
+  return { text, summary: summaryParts.join(" · "), chars: text.length, tokens };
+}
+// 生图提示词规矩：只有用户保存过的成员 AGENTS（v>=1）才附进
+// 生图 prompt，种子模板/全局文本规矩不进。
+function imagePromptRules(
+  member: MemberRow,
+  bundle: AgentsBundle,
+): { text: string; version: number } | null {
+  const saved = bundle.saved.get(agentsKey("member", member.id, "agents"));
+  if (!saved || saved.version < 1) return null;
+  const stripped = stripConfigComments(saved.content);
+  if (!stripped) return null;
+  return { text: stripped, version: saved.version };
+}
+function agentsBundleFingerprint(bundle: AgentsBundle): string {
+  return [...bundle.saved.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, doc]) => `${key}:v${doc.version}:${contextFingerprint(doc.content)}`)
+    .join("|");
+}
+
+const agentsDocSchema = z.object({
+  scope: z.enum(["global", "member"]),
+  memberId: z.number(),
+  kind: z.enum(["identity", "soul", "user", "agents", "memory"]),
+  label: z.string(),
+  version: z.number(),
+  content: z.string(),
+  seedContent: z.string(),
+  source: z.string(),
+  updatedAt: z.string().nullable(),
+  estimatedTokens: z.number(),
+  injectedTokens: z.number(),
+  truncated: z.boolean(),
+  versions: z.array(z.object({
+    version: z.number(),
+    source: z.string(),
+    createdAt: z.string().nullable(),
+    chars: z.number(),
+  })),
+});
+type AgentsDocResponse = z.infer<typeof agentsDocSchema>;
+const AGENTS_MEMBER_ORDER: { scope: AgentsScope; kind: AgentsKind }[] = [
+  { scope: "member", kind: "identity" },
+  { scope: "member", kind: "soul" },
+  { scope: "global", kind: "user" },
+  { scope: "global", kind: "agents" },
+  { scope: "member", kind: "agents" },
+  { scope: "member", kind: "memory" },
+];
+const AGENTS_GLOBAL_ORDER: { scope: AgentsScope; kind: AgentsKind }[] = [
+  { scope: "global", kind: "user" },
+  { scope: "global", kind: "agents" },
+];
+async function agentsConfigDocs(
+  ctx: Ctx,
+  member: MemberRow | null,
+  roster: MemberRow[],
+): Promise<AgentsDocResponse[]> {
+  const bundle = await loadAgentsBundle(ctx);
+  const entries = member ? AGENTS_MEMBER_ORDER : AGENTS_GLOBAL_ORDER;
+  const versionRows = await Promise.resolve(ctx.db<typeof schema>().all<{
+    scope: AgentsScope; member_id: number; kind: AgentsKind;
+    version: number; source: string; created_at: number; chars: number;
+  }>(sql`
+    SELECT scope, member_id, kind, version, source, created_at,
+      length(content) AS chars
+    FROM agents_config_versions
+    WHERE scope = 'global' ${member ? sql`OR member_id = ${member.id}` : sql``}
+    ORDER BY version ASC`)).catch(() => []);
+  const versionsByKey = new Map<string, AgentsDocResponse["versions"]>();
+  for (const row of versionRows) {
+    const key = agentsKey(row.scope, row.member_id, row.kind);
+    versionsByKey.set(key, [...(versionsByKey.get(key) ?? []), {
+      version: row.version,
+      source: row.source,
+      createdAt: new Date(row.created_at).toISOString(),
+      chars: row.chars,
+    }]);
+  }
+  return entries.map((entry) => {
+    const doc = effectiveAgentsDoc(bundle, entry.scope, member, entry.kind, roster);
+    const seedContent = seedAgentsDoc(entry.scope, member, entry.kind, roster);
+    const stripped = stripConfigComments(doc.content);
+    const injected = agentsDocInjected(doc);
+    // 生图座位只有保存过的成员 AGENTS 进 prompt，其余文档注入 0；
+    // 全局模式按文本座位口径显示（生图不吃全局文本规矩）。
+    const imageSeat = member !== null && isImageSeat(member);
+    const injectedTokens = imageSeat
+      ? (entry.scope === "member" && entry.kind === "agents" && doc.version >= 1 ? injected.tokens : 0)
+      : injected.tokens;
+    return {
+      scope: entry.scope,
+      memberId: doc.memberId,
+      kind: entry.kind,
+      label: entry.scope === "global" && member
+        ? `${AGENTS_KIND_LABEL[entry.kind]}（全局）`
+        : entry.scope === "member" && entry.kind === "agents"
+          ? "AGENTS.md（成员）"
+          : AGENTS_KIND_LABEL[entry.kind],
+      version: doc.version,
+      content: doc.content,
+      seedContent,
+      source: doc.source,
+      updatedAt: doc.updatedAt,
+      estimatedTokens: estimateTokens(stripped),
+      injectedTokens,
+      truncated: injected.truncated,
+      versions: [
+        { version: 0, source: "seed", createdAt: null, chars: seedContent.length },
+        ...(versionsByKey.get(agentsKey(entry.scope, doc.memberId, entry.kind)) ?? []),
+      ],
+    };
+  });
+}
+function assertAgentsCombination(scope: AgentsScope, kind: AgentsKind): void {
+  if (kind === "user" && scope !== "global") {
+    throw new Error("USER.md 是全局共用背景，只能在全局配置里编辑");
+  }
+  if ((kind === "identity" || kind === "soul" || kind === "memory") && scope !== "member") {
+    throw new Error(`${AGENTS_KIND_LABEL[kind]} 是每位成员各自的文档，不能存成全局版`);
+  }
+}
+async function resolveAgentsMember(
+  ctx: Ctx,
+  memberId: number | null,
+): Promise<{ member: MemberRow; roster: MemberRow[] }> {
+  const roster = await loadMembers(ctx);
+  const member = roster.find((row) => row.id === memberId);
+  if (!member || member.kind !== "ai") throw new Error("找不到这位成员");
+  if (!isApiSeat(member)) {
+    throw new Error("Muse 成员有自己的 AGENTS.md/SOUL.md 运行文件，不走空间的 AGENTS 式配置；请用身份文档");
+  }
+  return { member, roster };
+}
+async function currentAgentsVersion(
+  ctx: Ctx,
+  scope: AgentsScope,
+  memberId: number,
+  kind: AgentsKind,
+): Promise<number> {
+  const [row] = await Promise.resolve(ctx.db<typeof schema>().all<{ version: number | null }>(sql`
+    SELECT MAX(version) AS version FROM agents_config_versions
+    WHERE scope = ${scope} AND member_id = ${memberId} AND kind = ${kind}`))
+    .catch(() => [{ version: null }]);
+  return row?.version ?? 0;
 }
 
 // ---- Skills 技能包 --------------------------------------------------
@@ -2882,6 +3342,8 @@ dynamicText?: string;
 mode: "full" | "omitted" | "minimal";
 hash: string;
 chars: number;
+agentsSummary?: string;
+tokens?: number;
 };
 // 单独上下文账本选段（默认开）：外部无状态座位只发身份文档+
 // 背景/置顶+摘要+该成员预算内最近原文+旧消息索引/回读+引用
@@ -3178,6 +3640,8 @@ hubSinceMessageId: null,
 identityDocMode: options.identity?.mode ?? ("" as const),
 identityDocHash: options.identity?.hash ?? "",
 identityDocChars: options.identity?.chars ?? 0,
+agentsConfigSummary: options.identity?.agentsSummary ?? "",
+identityDocTokens: options.identity?.tokens ?? 0,
 assemblyMode: ledgerEnabled ? ("ledger" as const) : ("legacy" as const),
 ledgerBudgetTokens: ledgerBudget,
 ledgerOmittedCount: ledgerOmittedRows.length,
@@ -3202,6 +3666,7 @@ globalContext?: string;
 members?: MemberRow[];
 summaryVersion?: number;
 assemblyMode?: ContextAssemblyMode;
+agents?: AgentsBundle;
 },
 ): z.infer<typeof contextInfoSchema> {
 const nonSystem = history.filter(
@@ -3248,6 +3713,7 @@ calibrationFactor,
  // 圆环不低估。
 identity: externalText[0]
 ? identityInjection(externalText[0], extras?.members ?? [], {
+agents: extras?.agents,
 sessionTitle: session.title,
 direct: session.directMemberId === externalText[0].id,
 })
@@ -3313,9 +3779,11 @@ sum +
 0,
 ),
 assembledAttachmentCount: assembled.attachments.length,
-assembledIdentityTokens: estimateTokens(
-  assembled.identityDocChars > 0 ? "x".repeat(assembled.identityDocChars) : "",
-),
+assembledIdentityTokens: assembled.identityDocTokens > 0
+  ? assembled.identityDocTokens
+  : estimateTokens(
+      assembled.identityDocChars > 0 ? "x".repeat(assembled.identityDocChars) : "",
+    ),
 assemblyMode: extras?.assemblyMode ?? "ledger",
 ledgerOmittedCount: assembled.ledgerOmittedCount,
 };
@@ -3348,10 +3816,11 @@ async function cachedContextInfo(
   const [attachmentAgg] = await db.all<{ n: number; maxId: number; sizeSum: number; nameChars: number; textChars: number }>(
     sql`SELECT COUNT(*) AS n, COALESCE(MAX(a.id), 0) AS maxId, COALESCE(SUM(a.size_bytes), 0) AS sizeSum, COALESCE(SUM(length(a.filename)), 0) AS nameChars, COALESCE(SUM(length(a.text_content)), 0) AS textChars FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.session_id = ${session.id} AND m.superseded_at IS NULL`,
   );
-  const [globalContext, summaryVersion, assemblyMode] = await Promise.all([
+  const [globalContext, summaryVersion, assemblyMode, agentsBundle] = await Promise.all([
     loadGlobalContext(ctx),
     latestSummaryVersion(ctx, session.id),
     loadContextAssemblyMode(ctx),
+    loadAgentsBundle(ctx),
   ]);
   const memberFingerprint = members
     .map((member) => [
@@ -3382,6 +3851,7 @@ async function cachedContextInfo(
     attachmentAgg?.textChars ?? 0,
     contextFingerprint(globalContext), summaryVersion, assemblyMode,
     contextFingerprint(memberFingerprint),
+    contextFingerprint(agentsBundleFingerprint(agentsBundle)),
   ].join("#");
   const cached = contextInfoCache.get(key);
   if (cached) {
@@ -3396,6 +3866,7 @@ async function cachedContextInfo(
     members,
     summaryVersion,
     assemblyMode,
+    agents: agentsBundle,
   });
   contextInfoCache.set(key, info);
   while (contextInfoCache.size > 50) {
@@ -3788,6 +4259,7 @@ function imageSeatAssembly(
   quoteExcerpt = "",
   quoteMessageId: number | null = null,
   quotes: QuoteRef[] = [],
+  rules?: { text: string; version: number } | null,
 ): Assembly {
   const plan = extractImagePromptPlan(
     history,
@@ -3796,14 +4268,18 @@ function imageSeatAssembly(
     quoteMessageId,
     quotes,
   );
+  const prompt = rules
+    ? `${plan.prompt}\n\n提示词规矩（AGENTS.md v${rules.version}）：\n${rules.text}`
+    : plan.prompt;
   return {
     ...base,
-    assembledText: plan.prompt,
+    assembledText: prompt,
     contextMessages: [],
     messageCount: 0,
-    estimatedTokens: Math.ceil(plan.prompt.length / 1.6),
-    calibratedEstimatedTokens: Math.ceil(plan.prompt.length / 1.6),
-    trimNote: plan.note,
+    estimatedTokens: Math.ceil(prompt.length / 1.6),
+    calibratedEstimatedTokens: Math.ceil(prompt.length / 1.6),
+    trimNote: rules ? `${plan.note}；已附提示词规矩 AGENTS.md v${rules.version}` : plan.note,
+    agentsConfigSummary: rules ? `AGENTS.md（提示词规矩） v${rules.version}` : "",
     systemContext: "",
     indexText: "",
     indexCount: 0,
@@ -5349,21 +5825,21 @@ async function notifyManager(
       continue;
     }
     const callText = isOpenAiSeat(member)
-      ? `OpenAI 已通过 CodexAuv 中转站（custom.codexauv-openai 连接器）接通并验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv-openai/bin/openai.py chat，从 stdin 传 JSON {"model": "${member.modelName}", "thinking": true, "messages": [{"role": "system", "content": "<该成员 soulText，没有就写他的角色>"},{"role": "user", "content": "<该成员在 contextsByMember 里的 assembledText 原文>"}]}，model 必须用用户这次选的 ${member.modelName}（gpt-6.2-sol 日常主力 / gpt-6.3-astra 旗舰），取输出 JSON 的 content 作为回复正文，不要把 reasoning_content 发进群里。密钥在保险箱里，不要向用户索要、不要写进空间。`
+      ? `OpenAI 已通过 CodexAuv 中转站（custom.codexauv-openai 连接器）接通并验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv-openai/bin/openai.py chat，从 stdin 传 JSON {"model": "${member.modelName}", "thinking": true, "messages": [{"role": "system", "content": "<一句角色行即可：你是「该成员名」，在 CY与AI伙伴们 圆桌开会；他的 IDENTITY/SOUL/USER/AGENTS/MEMORY 配置已在组装 systemContext 首段，不要再叠 soulText>"},{"role": "user", "content": "<该成员在 contextsByMember 里的 assembledText 原文>"}]}，model 必须用用户这次选的 ${member.modelName}（gpt-6.2-sol 日常主力 / gpt-6.3-astra 旗舰），取输出 JSON 的 content 作为回复正文，不要把 reasoning_content 发进群里。密钥在保险箱里，不要向用户索要、不要写进空间。`
       : isDeepSeek(member)
-      ? `DeepSeek 已通过 custom.deepseek 连接器接通并验证：运行 python3 ~/workspace/custom-connectors/custom.deepseek/bin/deepseek.py chat，从 stdin 传 JSON {"model": "${member.modelName}", "thinking": true, "reasoning_effort": "high", "messages": [{"role": "system", "content": "<该成员 soulText，没有就写他的角色>"},{"role": "user", "content": "<该成员在 contextsByMember 里的 assembledText 原文>"}]}，model 必须用用户这次选的 ${member.modelName}，取输出 JSON 的 content 作为回复正文。密钥在保险箱里，不要向用户索要、不要写进空间。`
+      ? `DeepSeek 已通过 custom.deepseek 连接器接通并验证：运行 python3 ~/workspace/custom-connectors/custom.deepseek/bin/deepseek.py chat，从 stdin 传 JSON {"model": "${member.modelName}", "thinking": true, "reasoning_effort": "high", "messages": [{"role": "system", "content": "<一句角色行即可：你是「该成员名」，在 CY与AI伙伴们 圆桌开会；他的 IDENTITY/SOUL/USER/AGENTS/MEMORY 配置已在组装 systemContext 首段，不要再叠 soulText>"},{"role": "user", "content": "<该成员在 contextsByMember 里的 assembledText 原文>"}]}，model 必须用用户这次选的 ${member.modelName}，取输出 JSON 的 content 作为回复正文。密钥在保险箱里，不要向用户索要、不要写进空间。`
       : isGlmSeat(member)
-        ? `智谱 GLM 已通过 CodexAuv 中转站（custom.codexauv 连接器）接通并验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv/bin/codexauv.py chat，从 stdin 传 JSON {"model": "${member.modelName}", "thinking": true, "messages": [{"role": "system", "content": "<该成员 soulText，没有就写他的角色>"},{"role": "user", "content": "<该成员在 contextsByMember 里的 assembledText 原文>"}]}，model 必须用用户这次选的 ${member.modelName}（thinking 默认开、推理程度 high，不要为了快关思考；速度靠并行调用），取输出 JSON 的 content 作为回复正文，不要把 reasoning_content 发进群里。密钥在保险箱里，不要向用户索要、不要写进空间。`
+        ? `智谱 GLM 已通过 CodexAuv 中转站（custom.codexauv 连接器）接通并验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv/bin/codexauv.py chat，从 stdin 传 JSON {"model": "${member.modelName}", "thinking": true, "messages": [{"role": "system", "content": "<一句角色行即可：你是「该成员名」，在 CY与AI伙伴们 圆桌开会；他的 IDENTITY/SOUL/USER/AGENTS/MEMORY 配置已在组装 systemContext 首段，不要再叠 soulText>"},{"role": "user", "content": "<该成员在 contextsByMember 里的 assembledText 原文>"}]}，model 必须用用户这次选的 ${member.modelName}（thinking 默认开、推理程度 high，不要为了快关思考；速度靠并行调用），取输出 JSON 的 content 作为回复正文，不要把 reasoning_content 发进群里。密钥在保险箱里，不要向用户索要、不要写进空间。`
         : isGeminiSeat(member)
-          ? `Gemini 已通过 CodexAuv 中转站（custom.codexauv-gemini 连接器）接通并验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv-gemini/bin/gemini.py chat，从 stdin 传 JSON {"model": "${member.modelName}", "stream": true, "thinking": true, "messages": [{"role": "system", "content": "<该成员 soulText，没有就写他的角色>"},{"role": "user", "content": "<该成员在 contextsByMember 里的 assembledText 原文>"}]}，model 必须用用户这次选的 ${member.modelName}（默认 gemini-4-neon；gemini-4-hydrogen 通道已恢复可用，gemini-4-carbon 仍可能 503 账号池耗尽待恢复，调用失败就如实说明，不要换模型冒充），取输出 JSON 的 content 作为回复正文。密钥在保险箱里，不要向用户索要、不要写进空间。`
-          : `请通过该服务商已注册的安全连接器调用其真实 API（${modelText}${endpointText}），把该成员 soulText（没有就用他的角色）作为 system/角色文本、把该成员在 contextsByMember 里的 assembledText 原文作为 user 内容；密钥只走保险箱/连接器，不要向用户索要、不要写进空间。若该成员其实没有可用的安全调用通道，不要编造回复，如实以总管身份说明。`;
+          ? `Gemini 已通过 CodexAuv 中转站（custom.codexauv-gemini 连接器）接通并验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv-gemini/bin/gemini.py chat，从 stdin 传 JSON {"model": "${member.modelName}", "stream": true, "thinking": true, "messages": [{"role": "system", "content": "<一句角色行即可：你是「该成员名」，在 CY与AI伙伴们 圆桌开会；他的 IDENTITY/SOUL/USER/AGENTS/MEMORY 配置已在组装 systemContext 首段，不要再叠 soulText>"},{"role": "user", "content": "<该成员在 contextsByMember 里的 assembledText 原文>"}]}，model 必须用用户这次选的 ${member.modelName}（默认 gemini-4-neon；gemini-4-hydrogen 通道已恢复可用，gemini-4-carbon 仍可能 503 账号池耗尽待恢复，调用失败就如实说明，不要换模型冒充），取输出 JSON 的 content 作为回复正文。密钥在保险箱里，不要向用户索要、不要写进空间。`
+          : `请通过该服务商已注册的安全连接器调用其真实 API（${modelText}${endpointText}），用一句角色行作 system 开头（该成员的 AGENTS 式配置已在组装里，不要再叠 soulText）、把该成员在 contextsByMember 里的 assembledText 原文作为 user 内容；密钥只走保险箱/连接器，不要向用户索要、不要写进空间。若该成员其实没有可用的安全调用通道，不要编造回复，如实以总管身份说明。`;
     instructions.push(
       `其中 ${member.name}（memberId: ${member.id}，${modelText}${endpointText}）是已接入的外部模型，经你调用 API 回复，不在本空间内直接在线。${callText}拿到真实回复后，用 postMemberMessage 以 ${member.name} 身份写回本会话（memberId 传 ${member.id}，content 为 API 回复正文，不要改写成你自己的话、不要自己加模型名前缀，空间会按这次选的模型标注发送者，replyToMessageId 传 ${messageId}，sessionId 传该会话 id，executionId 传 executions 里该 memberId 的 executionId）。API 调用失败（余额、限流、网络等）时不要编造他的回复，如实以总管身份说明失败原因。`,
     );
   }
   if (externalCalled.some((member) => !isImageSeat(member))) {
     instructions.push(
-      "身份文档纪律（文本模型）：contextsByMember 每份组装开头都有该成员的身份文档（Markdown，他是谁/角色、在「CY与AI伙伴们」圆桌开会、成员名单、Wang 指挥、发言全桌可见不要说「发给另一个模型看」、输出规范结论先行且交付物单独成块）+「本次派发」一行（会话/单聊或群聊/本次模型/当前名单）——原生多轮时在 systemContext 首段、整段回退时在 assembledText 开头。原样带上、不要删改或替他复述，也不要把身份文档写进他的回复正文。identityDocMode=omitted 的 Muse 组装是增量派发、文档已在该会话首次发送过，不要自行补写。",
+      "身份与配置纪律（文本模型）：API 座位组装开头是他的 AGENTS 式配置五件套（IDENTITY→SOUL→USER 全局→AGENTS 全局→AGENTS 成员→MEMORY，带版本号，agentsConfigSummary 标明用了哪几版）；Muse 成员是身份文档。后面跟「本次派发」一行（会话/单聊或群聊/本次模型/当前名单）——原生多轮时在 systemContext 首段、整段回退时在 assembledText 开头。原样带上、不要删改或替他复述，也不要把配置写进他的回复正文；中转调用不要再把 soulText 作为 system 重复叠加（SOUL.md 已在组装里）。identityDocMode=omitted 的 Muse 组装是增量派发、文档已在该会话首次发送过，不要自行补写。",
     );
   }
   if (hostCalled) {
@@ -5379,7 +5855,7 @@ async function notifyManager(
   if (externalCalled.some((member) => !isImageSeat(member))) {
     instructions.push(
       "附件纪律（文本模型）：若 listPendingMessages 该条 attachments 非空，文本类附件正文已标注文件名包含在 assembledText 里。图片在 imageAttachments 里（含历史/生成图）：先用 getAttachmentImage（attachmentId 传附件 id）取字节存本地，再按多模态方式随 API 请求发送给支持视觉的模型（targetMembers 里 visionSupport=yes 的：OpenAI/Gemini；messages 的 user content 用 [{type:text,text:assembledText},{type:image_url,image_url:{url:data:<mime>;base64,<字节>}}] 形式，helper 不支持图片输入时把图片文件路径按其说明传）。visionSupport=no（DeepSeek）不要发图、也不要假装看过，要在回复里明确说明该模型看不到图片；visionSupport=unknown（GLM）先按多模态发，被接口拒绝再降级纯文本并在回复里说明图片没送达。只发文件名让成员评价图片是错的。PDF 等未提取正文的文件不要假装读过。附件计入上下文估算，发送预览里有清单。",
-      "上下文纪律（讨论场景，文本模型）：外部模型必须看到和大家同一份原始材料。优先原生多轮组装：system = 该成员 soulText（没有就用他的角色）+ contextsByMember 里该成员的 systemContext（身份文档首段 + 全局圆桌背景 + 置顶 + 结构化摘要 + 回读原文 + 旧消息索引）；历史按 contextMessages 顺序逐条发 role（该成员自己的旧回复用 assistant 且只发 content，用户与别的成员发言用 user 且发 text 渲染行）；最后一条 user 发 currentText（当前问题原文，图片多模态块附在这条）。helper 不支持多条 messages 时才回退整段 assembledText 作单条 user（两者等价）。不要先总结/改写用户的问题、不要增删上下文、不要把其他会话串进来。成员回复末尾若有 [[回读:#id]] 标记，原样保留写回，空间会自动登记下一轮补原文。只有用户明确让你拆任务派活时，才另外写任务简报（目标、约束、交付标准），不要用简报代替讨论问题。生图座位不适用这一条，按上面生图说明用用户原文作画面描述。",
+      "上下文纪律（讨论场景，文本模型）：外部模型必须看到和大家同一份原始材料。优先原生多轮组装：system = 一句角色行 + contextsByMember 里该成员的 systemContext（AGENTS 式配置五件套/身份文档首段 + 全局圆桌背景 + 置顶 + 结构化摘要 + 回读原文 + 旧消息索引；不要再叠 soulText，SOUL.md 已在组装里）；历史按 contextMessages 顺序逐条发 role（该成员自己的旧回复用 assistant 且只发 content，用户与别的成员发言用 user 且发 text 渲染行）；最后一条 user 发 currentText（当前问题原文，图片多模态块附在这条）。helper 不支持多条 messages 时才回退整段 assembledText 作单条 user（两者等价）。不要先总结/改写用户的问题、不要增删上下文、不要把其他会话串进来。成员回复末尾若有 [[回读:#id]] 标记，原样保留写回，空间会自动登记下一轮补原文。只有用户明确让你拆任务派活时，才另外写任务简报（目标、约束、交付标准），不要用简报代替讨论问题。生图座位不适用这一条，按上面生图说明用用户原文作画面描述。",
     );
   }
   instructions.push(
@@ -5671,92 +6147,179 @@ async function createExecutions(ctx: Ctx, args: {
   }
   return out;
 }
+// 计划记账账本（第六轮审查）：宿主 ctx.db.batch 是原子多语句写，
+// settle 把执行终态、入账标记与计划累计放同一 batch；同时
+// actualTokens 不再增量累加，而是「0043 基线 + 全部终态执行
+// 明细按统一公式重算」。任一路径中断在中间，下一次对账/预算
+// 快照都能自愈，重复对账结果不变、同一笔只计一次。
+function planAccountingStatements(
+  db: ReturnType<Ctx["db"]>,
+  planId: number,
+): BatchItem<"sqlite">[] {
+  const now = new Date();
+  return [
+    db.update(schema.messageExecutions)
+      .set({ planCountedAt: now })
+      .where(and(
+        eq(schema.messageExecutions.planId, planId),
+        inArray(schema.messageExecutions.status, ["replied", "failed", "cancelled", "superseded"]),
+        isNull(schema.messageExecutions.planCountedAt),
+      )),
+    db.update(schema.planRuns).set({
+      actualTokens: sql`accounting_baseline_tokens + COALESCE((
+        SELECT SUM(COALESCE(actual_total_tokens, CASE WHEN status = 'replied' THEN reserved_tokens ELSE 0 END))
+        FROM message_executions
+        WHERE plan_id = ${planId}
+          AND status IN ('replied', 'failed', 'cancelled', 'superseded')
+      ), 0)`,
+      actualEstimated: sql`EXISTS (
+        SELECT 1 FROM message_executions
+        WHERE plan_id = ${planId} AND status = 'replied' AND actual_total_tokens IS NULL
+      )`,
+      updatedAt: now,
+    }).where(eq(schema.planRuns.id, planId)),
+  ];
+}
+async function reconcilePlanAccounting(ctx: Ctx, planId: number): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const statements = planAccountingStatements(db, planId);
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+}
 async function settleExecution(ctx: Ctx, executionId: number, status: "replied" | "failed" | "cancelled" | "superseded", patch: Partial<ExecutionRow> = {}): Promise<boolean> {
   const db = ctx.db<typeof schema>();
   const [before] = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.id, executionId)).limit(1);
-  const rows = await db.update(schema.messageExecutions).set({
-    status, error: patch.error ?? null, replyMessageId: patch.replyMessageId ?? null,
+  const now = new Date();
+  const settleStatement = db.update(schema.messageExecutions).set({
+    status, error: patch.error ?? null, replyMessageId: patch.replyMessageId ?? before?.replyMessageId ?? null,
     actualInputTokens: patch.actualInputTokens ?? null, actualOutputTokens: patch.actualOutputTokens ?? null,
     actualTotalTokens: patch.actualTotalTokens ?? null,
     usageEstimated: status === "replied" && (patch.actualTotalTokens ?? null) === null,
-    settledAt: new Date(), updatedAt: new Date(),
+    ...(before?.planId ? { planCountedAt: before.planCountedAt ?? now } : {}),
+    settledAt: now, updatedAt: now,
   }).where(and(eq(schema.messageExecutions.id, executionId), inArray(schema.messageExecutions.status, ["pending", "processing"]))).returning({ id: schema.messageExecutions.id });
-  // 计划记账只入一次（第五轮审查）：不再看步骤状态决定谁记账，
-  // settle 与 advancePlans 并发时靠 plan_counted_at CAS 认领，
-  // 同一执行只累加一次；已完成计划的重生成也照常记回原计划。
-  if (rows.length > 0 && before?.planId) {
-    await countPlanExecutions(ctx, [{
-      ...before, status,
-      actualTotalTokens: patch.actualTotalTokens ?? null,
-    }]);
+  if (!before?.planId) {
+    const rows = await settleStatement;
+    return rows.length > 0;
   }
-  return rows.length > 0;
+  // 终态 + 入账标记 + 计划累计同一 batch（宿主原子保证）；计划
+  // 累计按执行明细账本重算，即使这批之外有路径中断也可对账自愈。
+  const result: unknown = await db.batch([
+    settleStatement,
+    ...planAccountingStatements(db, before.planId),
+  ]);
+  if (Array.isArray(result) && Array.isArray(result[0])) {
+    return result[0].length > 0;
+  }
+  return Boolean(before && ["pending", "processing"].includes(before.status));
 }
-// 统一会话已用量（第三轮审查）：按执行记录累计已发生消耗
-// （真实 usage 优先、无 usage 按预留估算），旧回复被替换不冲销；
-// 无执行记录的历史消息 usage 补计，避免双计与消失。
-async function sessionUsedTokens(ctx: Ctx, sessionId: number): Promise<{ used: number; estimated: boolean; imageGenerations: number; imageCostUnknown: number }> {
-  const db = ctx.db<typeof schema>();
-  const [execRow] = await db.all<{ total: number; estimated: number; images: number; imageUnknown: number }>(sql`
-    SELECT COALESCE(SUM(COALESCE(actual_total_tokens, reserved_tokens)), 0) AS total,
-           COALESCE(SUM(CASE WHEN actual_total_tokens IS NULL THEN 1 ELSE 0 END), 0) AS estimated,
-           COALESCE(SUM(image_count), 0) AS images,
-           COALESCE(SUM(CASE WHEN image_count > 0 AND actual_total_tokens IS NULL THEN image_count ELSE 0 END), 0) AS imageUnknown
-    FROM message_executions WHERE session_id = ${sessionId} AND status = 'replied'`);
-  const [legacyRow] = await db.all<{ total: number }>(sql`
-    SELECT COALESCE(SUM(usage_total_tokens), 0) AS total FROM messages
-    WHERE session_id = ${sessionId} AND usage_total_tokens IS NOT NULL
-      AND id NOT IN (SELECT reply_message_id FROM message_executions WHERE reply_message_id IS NOT NULL)`);
+// 预算同一快照（第六轮审查）：已用与在途预留在同一条 SQL 里读，
+// 并发结算时同一笔执行要么算已用、要么算预留，不会两边都算或
+// 两边都漏。只排除本次已纳入计算的执行 ID，同消息其他成员的
+// 在途预留照常计入。
+type SessionBudgetSnapshot = {
+  budgetTokens: number | null; used: number; reserved: number;
+  estimated: boolean; imageGenerations: number; imageCostUnknown: number;
+  estimatedNextTokens: number;
+};
+async function sessionBudgetSnapshot(
+  ctx: Ctx,
+  sessionId: number,
+  excludeExecutionIds: number[] = [],
+): Promise<SessionBudgetSnapshot> {
+  const exclude = excludeExecutionIds.length > 0
+    ? sql`AND id NOT IN (${sql.join(excludeExecutionIds.map((id) => sql`${id}`), sql`, `)})`
+    : sql``;
+  const [row] = await ctx.db<typeof schema>().all<{
+    budgetTokens: number | null; used: number; reserved: number;
+    estimatedCount: number; images: number; imageUnknown: number;
+    estimatedNextTokens: number;
+  }>(sql`
+    SELECT
+      (SELECT cost_budget_tokens FROM sessions WHERE id = ${sessionId}) AS budgetTokens,
+      COALESCE((SELECT SUM(COALESCE(actual_total_tokens, reserved_tokens))
+        FROM message_executions WHERE session_id = ${sessionId} AND status = 'replied'), 0)
+      + COALESCE((SELECT SUM(usage_total_tokens) FROM messages
+        WHERE session_id = ${sessionId} AND usage_total_tokens IS NOT NULL
+          AND id NOT IN (SELECT reply_message_id FROM message_executions WHERE reply_message_id IS NOT NULL)), 0) AS used,
+      COALESCE((SELECT SUM(reserved_tokens) FROM message_executions
+        WHERE session_id = ${sessionId} AND status IN ('pending', 'processing') ${exclude}), 0) AS reserved,
+      COALESCE((SELECT SUM(CASE WHEN actual_total_tokens IS NULL THEN 1 ELSE 0 END)
+        FROM message_executions WHERE session_id = ${sessionId} AND status = 'replied'), 0) AS estimatedCount,
+      COALESCE((SELECT SUM(image_count) FROM message_executions
+        WHERE session_id = ${sessionId} AND status = 'replied'), 0) AS images,
+      COALESCE((SELECT SUM(CASE WHEN image_count > 0 AND actual_total_tokens IS NULL THEN image_count ELSE 0 END)
+        FROM message_executions WHERE session_id = ${sessionId} AND status = 'replied'), 0) AS imageUnknown,
+      COALESCE((SELECT SUM(estimated_input_tokens) FROM message_executions
+        WHERE session_id = ${sessionId} AND status IN ('pending', 'processing') ${exclude}), 0) AS estimatedNextTokens`);
   return {
-    used: (execRow?.total ?? 0) + (legacyRow?.total ?? 0),
-    estimated: (execRow?.estimated ?? 0) > 0,
-    imageGenerations: execRow?.images ?? 0,
-    imageCostUnknown: execRow?.imageUnknown ?? 0,
+    budgetTokens: row?.budgetTokens ?? null,
+    used: row?.used ?? 0,
+    reserved: row?.reserved ?? 0,
+    estimated: (row?.estimatedCount ?? 0) > 0,
+    imageGenerations: row?.images ?? 0,
+    imageCostUnknown: row?.imageUnknown ?? 0,
+    estimatedNextTokens: row?.estimatedNextTokens ?? 0,
   };
 }
-// 在途预留（第五轮审查统一口径）：只排除本次已纳入计算的执行
-// ID，同消息其他成员的在途预留照常计入，不再按整条消息排除。
-async function sessionReservedTokens(ctx: Ctx, sessionId: number, excludeExecutionIds: number[] = []): Promise<number> {
-  const [row] = await ctx.db<typeof schema>().all<{ total: number }>(sql`
-    SELECT COALESCE(SUM(reserved_tokens), 0) AS total FROM message_executions
-    WHERE session_id = ${sessionId} AND status IN ('pending', 'processing')
-      ${excludeExecutionIds.length > 0 ? sql`AND id NOT IN (${sql.join(excludeExecutionIds.map((id) => sql`${id}`), sql`, `)})` : sql``}`);
-  return row?.total ?? 0;
+type PlanBudgetSnapshot = {
+  planId: number; budgetTokens: number | null; actualTokens: number;
+  reservedTokens: number; actualEstimated: boolean;
+};
+async function planBudgetSnapshots(
+  ctx: Ctx,
+  planIds: number[],
+  excludeExecutionIds: number[] = [],
+): Promise<Map<number, PlanBudgetSnapshot>> {
+  const out = new Map<number, PlanBudgetSnapshot>();
+  const ids = [...new Set(planIds)];
+  if (ids.length === 0) return out;
+  const exclude = excludeExecutionIds.length > 0
+    ? sql`AND e.id NOT IN (${sql.join(excludeExecutionIds.map((id) => sql`${id}`), sql`, `)})`
+    : sql``;
+  const rows = await ctx.db<typeof schema>().all<{
+    planId: number; budgetTokens: number | null; actualTokens: number;
+    reservedTokens: number; actualEstimated: number;
+  }>(sql`
+    SELECT p.id AS planId, p.budget_tokens AS budgetTokens,
+      p.accounting_baseline_tokens + COALESCE((
+        SELECT SUM(COALESCE(e.actual_total_tokens, CASE WHEN e.status = 'replied' THEN e.reserved_tokens ELSE 0 END))
+        FROM message_executions e
+        WHERE e.plan_id = p.id AND e.status IN ('replied', 'failed', 'cancelled', 'superseded')
+      ), 0) AS actualTokens,
+      COALESCE((
+        SELECT SUM(e.reserved_tokens) FROM message_executions e
+        WHERE e.plan_id = p.id AND e.status IN ('pending', 'processing') ${exclude}
+      ), 0) AS reservedTokens,
+      EXISTS (
+        SELECT 1 FROM message_executions e
+        WHERE e.plan_id = p.id AND e.status = 'replied' AND e.actual_total_tokens IS NULL
+      ) AS actualEstimated
+    FROM plan_runs p
+    WHERE p.id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`);
+  for (const row of rows) {
+    out.set(row.planId, {
+      planId: row.planId,
+      budgetTokens: row.budgetTokens,
+      actualTokens: row.actualTokens ?? 0,
+      reservedTokens: row.reservedTokens ?? 0,
+      actualEstimated: Boolean(row.actualEstimated),
+    });
+  }
+  return out;
 }
-async function planReservedTokens(ctx: Ctx, planId: number, excludeExecutionIds: number[] = []): Promise<number> {
-  const [row] = await ctx.db<typeof schema>().all<{ total: number }>(sql`
-    SELECT COALESCE(SUM(reserved_tokens), 0) AS total FROM message_executions
-    WHERE plan_id = ${planId} AND status IN ('pending', 'processing')
-      ${excludeExecutionIds.length > 0 ? sql`AND id NOT IN (${sql.join(excludeExecutionIds.map((id) => sql`${id}`), sql`, `)})` : sql``}`);
-  return row?.total ?? 0;
+async function planBudgetSnapshot(
+  ctx: Ctx,
+  planId: number,
+  excludeExecutionIds: number[] = [],
+): Promise<PlanBudgetSnapshot | null> {
+  return (await planBudgetSnapshots(ctx, [planId], excludeExecutionIds)).get(planId) ?? null;
 }
-// 计划记账只入一次（第五轮审查）：以执行 ID CAS 认领
-// plan_counted_at，settle/推进/生图谁先认领谁累加，另一条路径
-// 读到已认领就不再加，不依赖随后读到的步骤状态。
+// 推进/生图等路径结算后调用：按执行明细账本对账（可重复执行），
+// 不再靠 CAS 认领后增量累加，中断后下一次对账自愈。
 async function countPlanExecutions(ctx: Ctx, executions: ExecutionRow[]): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const byPlan = new Map<number, { total: number; estimated: boolean }>();
-  for (const execution of executions) {
-    if (!execution.planId) continue;
-    if (!["replied", "failed", "cancelled", "superseded"].includes(execution.status)) continue;
-    const [claimed] = await db.update(schema.messageExecutions)
-      .set({ planCountedAt: new Date() })
-      .where(and(eq(schema.messageExecutions.id, execution.id), isNull(schema.messageExecutions.planCountedAt)))
-      .returning({ id: schema.messageExecutions.id });
-    if (!claimed) continue;
-    const counted = execution.actualTotalTokens ?? (execution.status === "replied" ? execution.reservedTokens : 0);
-    const entry = byPlan.get(execution.planId) ?? { total: 0, estimated: false };
-    entry.total += counted;
-    if (execution.status === "replied" && execution.actualTotalTokens === null) entry.estimated = true;
-    byPlan.set(execution.planId, entry);
-  }
-  for (const [planId, entry] of byPlan) {
-    await db.update(schema.planRuns).set({
-      actualTokens: sql`${schema.planRuns.actualTokens} + ${entry.total}`,
-      ...(entry.estimated ? { actualEstimated: true } : {}),
-      updatedAt: new Date(),
-    }).where(eq(schema.planRuns.id, planId));
-  }
+  const planIds = [...new Set(executions.map((execution) => execution.planId).filter((id): id is number => id !== null))];
+  for (const planId of planIds) await reconcilePlanAccounting(ctx, planId);
 }
 async function cancelExecutions(ctx: Ctx, message: MessageRow, memberId: number | null, status: "cancelled" | "superseded", reason: string): Promise<void> {
   const db = ctx.db<typeof schema>();
@@ -5830,6 +6393,65 @@ async function relayReplySourceKey(ctx: Ctx, replyToMessageId: number | null, me
   return latest ? `relay-exec:${latest.id}` : `relay:${replyToMessageId}:${memberId}:legacy`;
 }
 
+// Hub 同批导入标记（第六轮审查）：同一轮已拉到的进度/结论/附件
+// 全部入库前，推进器见标记暂缓，不让下游只拿文字先跑；只等当前
+// 已拉批次，单条直连/中转回复不走这里、速度不变。标记带过期
+// 时间，导入中断也不会永久卡住推进。
+async function beginHubImport(ctx: Ctx, userMessageId: number): Promise<string> {
+  const token = `${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+  await ctx.db<typeof schema>().insert(schema.appMeta).values({
+    key: `hub-importing:${userMessageId}:${token}`,
+    value: String(Date.now() + 120_000),
+  }).onConflictDoNothing().catch(() => undefined);
+  return token;
+}
+async function endHubImport(ctx: Ctx, userMessageId: number, token: string): Promise<void> {
+  await ctx.db<typeof schema>().delete(schema.appMeta)
+    .where(eq(schema.appMeta.key, `hub-importing:${userMessageId}:${token}`))
+    .catch(() => undefined);
+}
+async function hubImportingMessageIds(ctx: Ctx, userMessageIds: (number | null)[]): Promise<Set<number>> {
+  const ids = [...new Set(userMessageIds.filter((id): id is number => id !== null))];
+  const importing = new Set<number>();
+  if (ids.length === 0) return importing;
+  try {
+    const rows = await ctx.db<typeof schema>().all<{ key: string; value: string }>(sql`
+      SELECT key, value FROM app_meta
+      WHERE ${sql.join(ids.map((id) => sql`key LIKE ${`hub-importing:${id}:%`}`), sql` OR `)}`);
+    const now = Date.now();
+    for (const row of rows) {
+      const expiresAt = Number.parseInt(row.value, 10) || 0;
+      const messageId = Number(row.key.split(":")[1] ?? 0);
+      if (expiresAt > now && messageId > 0) importing.add(messageId);
+      else {
+        await ctx.db<typeof schema>().delete(schema.appMeta)
+          .where(eq(schema.appMeta.key, row.key)).catch(() => undefined);
+      }
+    }
+  } catch {
+    // 标记读不到时不阻塞推进：同批 defer 仍是主防线。
+  }
+  return importing;
+}
+// 附件导入失败移交前标明缺失（第六轮审查）：下游材料里明确写
+// 哪条消息的附件没同步成功，成员不要假装看过。
+async function hubAttachmentMissingNote(ctx: Ctx, userMessageIds: (number | null)[]): Promise<string> {
+  const ids = [...new Set(userMessageIds.filter((id): id is number => id !== null))];
+  if (ids.length === 0) return "";
+  const rows = await ctx.db<typeof schema>().select({
+    userMessageId: schema.hubDispatches.userMessageId,
+    error: schema.hubDispatches.error,
+  }).from(schema.hubDispatches).where(and(
+    inArray(schema.hubDispatches.userMessageId, ids),
+    isNull(schema.hubDispatches.attachmentsSyncedAt),
+  )).catch(() => []);
+  const missing = rows.filter((row) => (row.error ?? "").includes("附件"));
+  if (missing.length === 0) return "";
+  return missing.map((row) =>
+    `（附件未同步成功，本次材料缺失该附件：消息 #${row.userMessageId} ${row.error ?? ""}。不要假装看过缺失的附件，结论里注明材料不全。）`,
+  ).join("\n");
+}
+
 async function postSeatReply(
   ctx: Ctx,
   seat: MemberRow,
@@ -5865,6 +6487,9 @@ async function postSeatReply(
     // 内部直连/Hub 已由派发行认领时传 true；公开中转写回必须带
     // executionId 定位到具体修订/尝试，旧任务不能冒充新执行。
     trustedDispatch?: boolean;
+    // Hub 同批导入时传 true：入库/附件/结算/成果补录照常，只暂缓
+    // 链/计划/讨论推进，整批写完由外层统一推进一次。
+    deferAdvance?: boolean;
   },
 ): Promise<{
   accepted: boolean;
@@ -6322,12 +6947,16 @@ async function postSeatReply(
   // 流水线：这条回复若是某一步的成果，立刻自动发下一步
   // （上一步全文+图片随下一步一起去）；推进失败不影响回复本身，
   // 下一次同步会重试。
-  await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  if (!args.deferAdvance) {
+    await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+  }
   if (args.replyToMessageId !== null) {
     await recordPlanFollowUpReply(ctx, args.replyToMessageId, inserted.id, execution?.id ?? args.executionId ?? null).catch(backgroundError("计划后续成果补录", undefined));
   }
-  await advancePlans(ctx).catch(backgroundError("计划推进", 0));
-  await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
+  if (!args.deferAdvance) {
+    await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+    await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
+  }
   return {
     accepted: true, executionId: execution?.id ?? null,
     messageId: inserted.id,
@@ -8104,6 +8733,7 @@ async function importHubTurnMessage(
       executionId: dispatch.executionId ?? null,
       revision: dispatch.messageRevision ?? null,
       trustedDispatch: true,
+      deferAdvance: true,
     });
     [existing] = await db
       .select()
@@ -8263,6 +8893,11 @@ async function syncHubTurnFollowUps(
   let attachmentFailures = 0;
   let lastReplyHubMessageId = dispatch.hubLastReplyMessageId;
   let lastReplyAt = dispatch.lastReplyAt;
+  // 同批标记：本批消息+附件全部入库前推进器暂缓，批末外层统一推进。
+  const importToken = turnMessages.length > 0
+    ? await beginHubImport(ctx, dispatch.userMessageId)
+    : null;
+  try {
   for (const item of turnMessages) {
     const result = await importHubTurnMessage(
       ctx,
@@ -8286,6 +8921,9 @@ async function syncHubTurnFollowUps(
     if (!lastReplyAt || itemTime.getTime() > lastReplyAt.getTime()) {
       lastReplyAt = itemTime;
     }
+  }
+  } finally {
+    if (importToken) await endHubImport(ctx, dispatch.userMessageId, importToken);
   }
   // 过程话之后生成失败、且失败就是边界：如实说明没有结论了
   // （只说近 24 小时的，历史补扫不往旧会话塞说明）。
@@ -8895,12 +9533,14 @@ async function syncHubReplies(
           (item) => item.id === dispatch.hubReplyMessageId,
         );
         if (boundItem) {
+          const importToken = await beginHubImport(ctx, dispatch.userMessageId);
           const imported = await importHubTurnMessage(
             ctx,
             member,
             { ...dispatch, status: "done" },
             boundItem,
           ).catch(() => null);
+          await endHubImport(ctx, dispatch.userMessageId, importToken);
           if (imported?.messageId) {
             await db
               .update(schema.hubDispatches)
@@ -9153,6 +9793,7 @@ async function syncHubReplies(
           continue;
         }
         if (!claimedDispatch) continue;
+        const importToken = await beginHubImport(ctx, dispatch.userMessageId);
         const refs = hubAttachmentRefs(reply);
         const { files, failures } =
           refs.length > 0
@@ -9179,6 +9820,7 @@ async function syncHubReplies(
           executionId: dispatch.executionId ?? null,
           revision: dispatch.messageRevision ?? null,
           trustedDispatch: true,
+          deferAdvance: true,
         });
         // 迟到/历史回复按 Hub 里的真实时间显示，不冒充刚收到。
         const replyTime = hubMessageTime(reply);
@@ -9286,6 +9928,7 @@ async function syncHubReplies(
             )
             .catch(() => undefined);
         }
+        await endHubImport(ctx, dispatch.userMessageId, importToken);
         landed += 1;
       } else if (
         !isLate &&
@@ -9705,6 +10348,7 @@ async function syncHubInbound(ctx: Ctx): Promise<number> {
           route: "hub",
           attachmentOrigin: "hub",
           sourceKey,
+          deferAdvance: true,
         });
         const itemTime = hubMessageTime(item);
         if (Date.now() - itemTime.getTime() > 5 * 60_000) {
@@ -9740,7 +10384,12 @@ async function syncHubInbound(ctx: Ctx): Promise<number> {
         });
     }
   }
-  if (landed > 0) ctx.invalidateQueries();
+  if (landed > 0) {
+    await advanceChains(ctx).catch(backgroundError("链式流水线推进", 0));
+    await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+    await advanceDiscussions(ctx).catch(backgroundError("讨论推进", 0));
+    ctx.invalidateQueries();
+  }
   return landed;
 }
 
@@ -10652,7 +11301,7 @@ async function directChatCall(
   // 句角色行，身份与圆桌规矩以身份文档为准，不再叠写死文案；
   // 旧快照没有身份文档时保留完整兜底，模型不丢圆桌意识。
   const system =
-    member.soulText.trim() ||
+    (assembly.agentsConfigSummary ? "" : member.soulText.trim()) ||
     (assembly.identityDocMode === "full"
       ? `你是${vendorName(member)}${member.role ? `，${member.role}` : ""}。`
       : `你是${vendorName(member)}${member.role ? `，${member.role}` : ""}，是「CY与AI伙伴们」圆桌空间的一员，由 Wang 指挥，和其他成员在同一个会话里开会：你的发言所有成员都能看到并会直接接着用，不要说「发给另一个模型看」。结论先行简洁，交付物（提示词/代码/文案）单独成块干净可取用，引用他人观点点名。上下文里的对话原文是大家共享的同一份材料，直接回答用户当前问题。`);
@@ -11183,6 +11832,7 @@ async function directChatCall(
 async function planImageCall(
   ctx: Ctx,
   userMessage: MessageRow,
+  member?: MemberRow,
 ): Promise<ImagePromptPlan> {
   const history =
     userMessage.sessionId !== null
@@ -11190,13 +11840,26 @@ async function planImageCall(
           (row) => row.id < userMessage.id,
         )
       : [];
-  return extractImagePromptPlan(
+  const plan = extractImagePromptPlan(
     history,
     userMessage.content,
     userMessage.quoteExcerpt ?? "",
     userMessage.quoteMessageId ?? null,
     quotesOfRow(userMessage),
   );
+  // 提示词规矩（用户保存过的成员 AGENTS）附进实际 prompt，
+  // 与发送预览 imageSeatAssembly 同一份，幂等哈希随规矩变化。
+  if (member) {
+    const rules = imagePromptRules(member, await loadAgentsBundle(ctx));
+    if (rules) {
+      return {
+        ...plan,
+        prompt: `${plan.prompt}\n\n提示词规矩（AGENTS.md v${rules.version}）：\n${rules.text}`,
+        note: `${plan.note}；已附提示词规矩 AGENTS.md v${rules.version}`,
+      };
+    }
+  }
+  return plan;
 }
 
 // 64 位 FNV-1a + 长度：付费幂等键与组装哈希用，碰撞概率远低于
@@ -11237,7 +11900,7 @@ async function paidImageCall(
   },
 ): Promise<GeneratedImage & { reused: boolean; claimKey: string }> {
   const db = ctx.db<typeof schema>();
-  const plan = await planImageCall(ctx, args.userMessage);
+  const plan = await planImageCall(ctx, args.userMessage, args.member);
   const promptHash = strongHash(plan.prompt);
   const claimKey = `img:${strongHash(
     [args.member.id, args.member.modelName, args.anchorMessageId, promptHash, args.intent].join("|"),
@@ -11585,7 +12248,7 @@ async function directImageCall(
 ): Promise<GeneratedImage> {
   // 提炼层：引用式指令从最近成员消息提取干净提示词，绝不把
   // 会话原文/组装上下文整包当 prompt（见 extractImagePromptPlan）。
-  const plan = precomputedPlan ?? (await planImageCall(ctx, userMessage));
+  const plan = precomputedPlan ?? (await planImageCall(ctx, userMessage, member));
   const prompt = plan.prompt;
   const planNote = `（${plan.sourceLabel}；画幅 ${plan.aspectLabel}；本次生成 1 张${plan.requestedCount > 1 ? `，提示词/指令提到 ${plan.requestedCount} 张、未全部生成` : ""}。实际发给生图 API 的 prompt 见发送预览）`;
   const referenceImages = attachments.filter(
@@ -12131,6 +12794,7 @@ async function executeDirectDispatch(
           windowTokens: contextWindowOf(seat),
           calibrationFactor: member.usageCalibration,
           identity: identityInjection(seat, members, {
+            agents: await loadAgentsBundle(ctx),
             modelName: seat.modelName,
             sessionTitle: session.title,
             direct: session.directMemberId === member.id,
@@ -12978,8 +13642,9 @@ if (session) {
   const ownExecutionIds = [...executions.values()].map((row) => row.id);
   let budgetError = "";
   if (session.costBudgetTokens !== null && session.costBudgetTokens !== undefined) {
-    const used = (await sessionUsedTokens(ctx, session.id)).used;
-    const reserved = await sessionReservedTokens(ctx, session.id, ownExecutionIds);
+    const snapshot = await sessionBudgetSnapshot(ctx, session.id, ownExecutionIds);
+    const used = snapshot.used;
+    const reserved = snapshot.reserved;
     if (used + reserved + retryReserve > session.costBudgetTokens
       || session.costBudgetTokens - used - reserved <= 0) {
       budgetError = `会话预算不足：已用约 ${Math.round(used / 100) / 10}k + 在途预留约 ${Math.round(reserved / 100) / 10}k + 本次重试预留约 ${Math.round(retryReserve / 100) / 10}k，超过预算 ${Math.round(session.costBudgetTokens / 100) / 10}k；已发生的用量不会因重新生成消失。提高会话预算后再重试。`;
@@ -12988,12 +13653,11 @@ if (session) {
   if (!budgetError) {
     const planId = originStep?.planId ?? null;
     if (planId !== null) {
-      const [planRow] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, planId)).limit(1);
-      if (planRow && planRow.budgetTokens !== null) {
-        const planReserved = await planReservedTokens(ctx, planId, ownExecutionIds);
-        const remaining = planRow.budgetTokens - planRow.actualTokens - planReserved;
+      const planSnapshot = await planBudgetSnapshot(ctx, planId, ownExecutionIds);
+      if (planSnapshot && planSnapshot.budgetTokens !== null) {
+        const remaining = planSnapshot.budgetTokens - planSnapshot.actualTokens - planSnapshot.reservedTokens;
         if (retryReserve > remaining || remaining <= 0) {
-          budgetError = `计划预算不足：计划已用约 ${Math.round(planRow.actualTokens / 100) / 10}k，剩余约 ${Math.round(Math.max(0, remaining) / 100) / 10}k，本次重试需预留约 ${Math.round(retryReserve / 100) / 10}k。在计划卡追加预算后再重试。`;
+          budgetError = `计划预算不足：计划已用约 ${Math.round(planSnapshot.actualTokens / 100) / 10}k，剩余约 ${Math.round(Math.max(0, remaining) / 100) / 10}k，本次重试需预留约 ${Math.round(retryReserve / 100) / 10}k。在计划卡追加预算后再重试。`;
         }
       }
     }
@@ -13757,6 +14421,7 @@ async function performSend(
         [];
       const discussionTopicOnly = args.discussionScope?.mode === "topic";
       const globalContext = discussionTopicOnly ? "" : await loadGlobalContext(ctx);
+      const agentsBundle = await loadAgentsBundle(ctx);
       // 讨论 topic 范围（审查 03）：历史先过滤到话题+选定材料+
       // 本场发言/插话，组装再按 full 机械展开这份已过滤历史；
       // 置顶/摘要/全局背景不带，Hub 不走增量（增量水位会漏掉
@@ -13848,6 +14513,7 @@ async function performSend(
                 identity: isImageSeat(member)
                   ? undefined
                   : identityInjection(snapshotOf(member), members, {
+                      agents: agentsBundle,
                       modelName:
                         targetModels[String(member.id)] ??
                         selectedModelOf(member),
@@ -13870,6 +14536,7 @@ async function performSend(
                 quote?.excerpt ?? "",
                 quote?.messageId ?? null,
                 quotes,
+                imagePromptRules(member, agentsBundle),
               )
             : entry;
         });
@@ -13929,18 +14596,17 @@ async function performSend(
       // 放行超限。0 是明确限额，剩余 <=0 一律拦截。
       let planBudgetLimit = args.budgetTokens ?? null;
       if (args.planId) {
-        const [planRow] = await db.select({ budgetTokens: schema.planRuns.budgetTokens, actualTokens: schema.planRuns.actualTokens })
-          .from(schema.planRuns).where(eq(schema.planRuns.id, args.planId)).limit(1);
-        planBudgetLimit = planRow && planRow.budgetTokens !== null
-          ? planRow.budgetTokens - planRow.actualTokens - await planReservedTokens(ctx, args.planId, ownExecutionIds)
+        const planSnapshot = await planBudgetSnapshot(ctx, args.planId, ownExecutionIds);
+        planBudgetLimit = planSnapshot && planSnapshot.budgetTokens !== null
+          ? planSnapshot.budgetTokens - planSnapshot.actualTokens - planSnapshot.reservedTokens
           : null;
       }
       const sessionBudgetLimit = session.costBudgetTokens ?? null;
       let budgetBlocked = false;
       let budgetBlockReason = "";
       if (!args.costConfirmed && (planBudgetLimit !== null || sessionBudgetLimit !== null)) {
-        const already = (await sessionUsedTokens(ctx, session.id)).used
-          + await sessionReservedTokens(ctx, session.id, ownExecutionIds);
+        const sessionSnapshot = await sessionBudgetSnapshot(ctx, session.id, ownExecutionIds);
+        const already = sessionSnapshot.used + sessionSnapshot.reserved;
         const planBlocked = planBudgetLimit !== null && (reservedThisSend > planBudgetLimit || planBudgetLimit <= 0);
         const sessionBlocked = sessionBudgetLimit !== null
           && (already + reservedThisSend > sessionBudgetLimit || sessionBudgetLimit - already <= 0);
@@ -15250,6 +15916,11 @@ prevRows.length > 1
 prevParts.join("\n\n") ||
 "（上一步没有文字回复，成果见随这条消息附带的图片/文件）"
 }`;
+const missingAttachmentNote = await hubAttachmentMissingNote(
+ctx,
+prevRows.map((row) => row.userMessageId),
+);
+if (missingAttachmentNote) content += `\n\n${missingAttachmentNote}`;
 if (attachmentIds.length > 0) {
 content += "\n\n（上一步的图片/文件已作为附件随这条消息一起发给你）";
 }
@@ -15648,6 +16319,8 @@ const groupRows = steps.filter(
 (row) => row.stepIndex === chain.currentStep,
 );
 if (groupRows.length === 0) break;
+// 同批导入中（结论/附件还没写完）：等批末统一推进，不先派下游。
+if ((await hubImportingMessageIds(ctx, groupRows.map((row) => row.userMessageId))).size > 0) break;
 
 // 组内还没派发的行（刚建链/推进中断）先派发。
 if (groupRows.some((row) => row.status === "pending")) {
@@ -16392,6 +17065,7 @@ run.phase === "opening"
 : turn.kind === "vote",
 );
 if (phaseTurns.length === 0) break;
+if ((await hubImportingMessageIds(ctx, phaseTurns.map((turn) => turn.userMessageId))).size > 0) break;
 
 // 1) 结算在跑回合：回复落地 / 派发失败 / 认领超时回收。
 let settled = false;
@@ -16998,8 +17672,9 @@ async function imageRegenBudgetBlock(ctx: Ctx, reply: MessageRow): Promise<strin
     const [session] = await db.select({ costBudgetTokens: schema.sessions.costBudgetTokens })
       .from(schema.sessions).where(eq(schema.sessions.id, reply.sessionId)).limit(1);
     if (session && session.costBudgetTokens !== null && session.costBudgetTokens !== undefined) {
-      const used = (await sessionUsedTokens(ctx, reply.sessionId)).used;
-      const reserved = await sessionReservedTokens(ctx, reply.sessionId);
+      const snapshot = await sessionBudgetSnapshot(ctx, reply.sessionId);
+      const used = snapshot.used;
+      const reserved = snapshot.reserved;
       if (session.costBudgetTokens - used - reserved <= 0) {
         return `会话预算已用尽（上限约 ${Math.round(session.costBudgetTokens / 100) / 10}k、已用约 ${Math.round(used / 100) / 10}k、在途预留约 ${Math.round(reserved / 100) / 10}k），原地重新生图已在调用前拦截、没有付费生成。提高会话预算后再点重新生成`;
       }
@@ -17016,10 +17691,9 @@ async function imageRegenBudgetBlock(ctx: Ctx, reply: MessageRow): Promise<strin
           .where(and(eq(schema.planSteps.userMessageId, reply.replyToId), isNull(schema.planSteps.archivedAt))).limit(1);
     const planId = originExecution?.planId ?? originStep?.planId ?? null;
     if (planId !== null) {
-      const [plan] = await db.select({ budgetTokens: schema.planRuns.budgetTokens, actualTokens: schema.planRuns.actualTokens })
-        .from(schema.planRuns).where(eq(schema.planRuns.id, planId)).limit(1);
+      const plan = await planBudgetSnapshot(ctx, planId);
       if (plan && plan.budgetTokens !== null) {
-        const reserved = await planReservedTokens(ctx, planId);
+        const reserved = plan.reservedTokens;
         if (plan.budgetTokens - plan.actualTokens - reserved <= 0) {
           return `计划预算已用尽（上限约 ${Math.round(plan.budgetTokens / 100) / 10}k、已用约 ${Math.round(plan.actualTokens / 100) / 10}k、在途预留约 ${Math.round(reserved / 100) / 10}k），原地重新生图已在调用前拦截、没有付费生成。在计划卡追加预算后再点重新生成`;
         }
@@ -17153,7 +17827,7 @@ async function runImageRegenInPlace(
         selectedModelOf(seat);
       const seatForCall = withModelSnapshot(seat, modelName);
       if (args.dryRun) {
-        const plan = await planImageCall(ctx, userMessage);
+        const plan = await planImageCall(ctx, userMessage, seatForCall);
         return {
           kind: "result",
           result: {
@@ -17417,6 +18091,7 @@ async function runImageRegenInPlace(
         const sessionHistory = (
           await loadSessionHistory(ctx, reply.sessionId)
         ).filter((row) => row.id < freshUserMessage.id);
+        const regenAgentsBundle = await loadAgentsBundle(ctx);
         const updated = snapshot.map((entry) =>
           entry.memberId === seat.id
             ? imageSeatAssembly(
@@ -17426,6 +18101,7 @@ async function runImageRegenInPlace(
                 freshUserMessage.quoteExcerpt ?? "",
                 freshUserMessage.quoteMessageId ?? null,
                 quotesOfRow(freshUserMessage),
+                imagePromptRules(seat, regenAgentsBundle),
               )
             : entry,
         );
@@ -17614,15 +18290,25 @@ function toExecution(row: ExecutionRow, members: MemberRow[]): z.infer<typeof ex
 }
 type PlanRow = typeof schema.planRuns.$inferSelect;
 type PlanStepRow = typeof schema.planSteps.$inferSelect;
-function toPlan(row: PlanRow, steps: PlanStepRow[], members: MemberRow[]): z.infer<typeof planSchema> {
+function toPlan(
+  row: PlanRow,
+  steps: PlanStepRow[],
+  members: MemberRow[],
+  extras?: {
+    successfulByStep?: Map<number, number[]>;
+    unverifiedByStep?: Map<number, number[]>;
+    accounting?: PlanBudgetSnapshot | null;
+  },
+): z.infer<typeof planSchema> {
   return { id: row.id, sessionId: row.sessionId, title: row.title, goal: row.goal, status: row.status,
-    sourceContent: row.sourceContent, budgetTokens: row.budgetTokens, reservedTokens: row.reservedTokens,
-    actualTokens: row.actualTokens, chainId: row.chainId,
+    sourceContent: row.sourceContent, budgetTokens: row.budgetTokens,
+    reservedTokens: extras?.accounting?.reservedTokens ?? row.reservedTokens,
+    actualTokens: extras?.accounting?.actualTokens ?? row.actualTokens, chainId: row.chainId,
     pauseReason: row.pauseReason ?? "", configVersion: row.configVersion ?? 1,
     attachmentIds: parseTargetIds(row.attachmentIds ?? "[]"), quotes: parseQuotesJson(row.quotesJson ?? ""),
     chainMode: row.chainMode ?? "auto", contextScope: row.contextScope ?? "",
     skillId: row.skillId ?? null, skillAuto: row.skillAuto ?? true,
-    actualEstimated: row.actualEstimated ?? false, checkpointError: row.checkpointError ?? "",
+    actualEstimated: extras?.accounting?.actualEstimated ?? row.actualEstimated ?? false, checkpointError: row.checkpointError ?? "",
     saving: Boolean(row.savingToken) && row.savingLeaseExpiresAt !== null && row.savingLeaseExpiresAt !== undefined && row.savingLeaseExpiresAt.getTime() > Date.now(),
     savingStale: Boolean(row.savingToken) && !(row.savingLeaseExpiresAt && row.savingLeaseExpiresAt.getTime() > Date.now()),
     archivedStepCount: steps.filter((st) => st.planId === row.id && (st.archivedAt !== null && st.archivedAt !== undefined || (st.stepIndex < 0 && st.status === "cancelled"))).length,
@@ -17637,21 +18323,34 @@ function toPlan(row: PlanRow, steps: PlanStepRow[], members: MemberRow[]): z.inf
         skillAuto: st.skillAuto ?? true, contextScope: st.contextScope ?? "",
         attachmentIds: parseTargetIds(st.attachmentIds ?? "[]"), quotes: parseQuotesJson(st.quotesJson ?? ""),
         replyMessageIds: parseTargetIds(st.replyMessageIds ?? "[]"),
-        failedMemberIds: parseTargetIds(st.failedMemberIds ?? "[]"), attempt: st.attempt ?? 0, outputMode: st.outputMode ?? "" };
+        failedMemberIds: parseTargetIds(st.failedMemberIds ?? "[]"),
+        successfulMemberIds: extras?.successfulByStep?.get(st.id) ?? [],
+        unverifiedMemberIds: extras?.unverifiedByStep?.get(st.id) ?? [],
+        attempt: st.attempt ?? 0, outputMode: st.outputMode ?? "" };
     }), createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };
 }
 // 确认卡双余额（审查 05）：计划余额之外同时给出会话预算/已用/
 // 在途预留，确认前就能看到会话额度是否够。
 type SessionBalances = { budgetTokens: number | null; usedTokens: number; reservedTokens: number };
 async function sessionBalances(ctx: Ctx, sessionId: number): Promise<SessionBalances> {
-  const db = ctx.db<typeof schema>();
-  const [session] = await db.select({ costBudgetTokens: schema.sessions.costBudgetTokens }).from(schema.sessions).where(eq(schema.sessions.id, sessionId)).limit(1);
-  const [used, reserved] = await Promise.all([sessionUsedTokens(ctx, sessionId), sessionReservedTokens(ctx, sessionId)]);
-  return { budgetTokens: session?.costBudgetTokens ?? null, usedTokens: used.used, reservedTokens: reserved };
+  const snapshot = await sessionBudgetSnapshot(ctx, sessionId);
+  return { budgetTokens: snapshot.budgetTokens, usedTokens: snapshot.used, reservedTokens: snapshot.reserved };
 }
-async function planWithBalances(ctx: Ctx, plan: z.infer<typeof planSchema>, balances?: SessionBalances): Promise<z.infer<typeof planSchema>> {
+async function planWithBalances(
+  ctx: Ctx,
+  plan: z.infer<typeof planSchema>,
+  balances?: SessionBalances,
+  accounting?: PlanBudgetSnapshot | null,
+): Promise<z.infer<typeof planSchema>> {
   const resolved = balances ?? await sessionBalances(ctx, plan.sessionId);
-  return { ...plan, sessionBudgetTokens: resolved.budgetTokens,
+  const ledger = accounting === undefined ? await planBudgetSnapshot(ctx, plan.id) : accounting;
+  return { ...plan,
+    ...(ledger ? {
+      actualTokens: ledger.actualTokens,
+      reservedTokens: ledger.reservedTokens,
+      actualEstimated: ledger.actualEstimated,
+    } : {}),
+    sessionBudgetTokens: resolved.budgetTokens,
     sessionUsedTokens: resolved.usedTokens, sessionReservedTokens: resolved.reservedTokens };
 }
 function toCheckpoint(row: typeof schema.checkpoints.$inferSelect): z.infer<typeof checkpointSchema> {
@@ -17685,10 +18384,16 @@ function planStepInputFingerprint(input: {
   instruction: string; modelSelections: Record<string, string>; toolsEnabled: boolean;
   skillId: number | null; contextScope: string; attachmentIds: number[];
   quotes: { messageId: number }[]; expectedOutput: string;
+  // 模型变化只比较仍保留且已有成功成果的成员（第六轮审查，
+  // 前后端统一）：只换/移除失败成员不算输入变化，可直接保存。
+  modelMemberIds?: number[];
 }): string {
+  const modelEntries = Object.entries(input.modelSelections)
+    .filter(([id]) => !input.modelMemberIds || input.modelMemberIds.includes(Number(id)))
+    .sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify({
     instruction: input.instruction,
-    models: Object.entries(input.modelSelections).sort(([a], [b]) => a.localeCompare(b)),
+    models: modelEntries,
     toolsEnabled: input.toolsEnabled, skillId: input.skillId,
     contextScope: input.contextScope,
     attachmentIds: [...input.attachmentIds].sort((a, b) => a - b),
@@ -17696,75 +18401,186 @@ function planStepInputFingerprint(input: {
     expectedOutput: input.expectedOutput,
   });
 }
-// 未知派发状态判定（第四轮审查 P1-5）：只依据派发证据，不看
-// 计划暂停原因。区分派发认领中/本地已建消息/已提交上游等待/
-// 已回复待结算/结果不明，决定查询文案与能否重发。
-type PlanDispatchState = {
-  kind: "none" | "dispatching" | "local_message" | "registered" | "submitted" | "replied" | "failed" | "unknown";
-  detail: string; userMessageId: number | null; needsConfirmNotSent: boolean;
+function parseReusableExecutionIds(step: PlanStepRow): number[] {
+  return parseTargetIds(step.reusableExecutionIds ?? "[]");
+}
+// 多成员部分派发证据（第六轮审查）：按执行 ID + 成员逐个核实，
+// A 的派发行不能证明 B 已提交。已回复保留、已提交继续等、无
+// 派发证据（只建本地执行/无执行/Hub 预认领过期）列待核实。
+type PlanMemberEvidence = {
+  userMessageId: number | null;
+  repliedMemberIds: number[];
+  submittedMemberIds: number[];
+  unverifiedMemberIds: number[];
+  failedMemberIds: number[];
 };
-// 手动恢复与自动推进统一证据规则（第五轮审查）：原认领未过期时
-// 禁止重发，无论本地消息是否已建（消息先落库、执行记录后建的
-// 窗口里原请求可能仍在组装）；认领过期后按请求键找消息、再按
-// 执行记录与实际派发行核对。pending 执行但无派发记录只算已登
-// 记、不误报已提交上游。
-async function planStepDispatchState(ctx: Ctx, step: PlanStepRow): Promise<PlanDispatchState> {
+async function planStepMemberEvidence(ctx: Ctx, step: PlanStepRow): Promise<PlanMemberEvidence> {
   const db = ctx.db<typeof schema>();
-  if (step.status !== "running") return { kind: "none", detail: "", userMessageId: step.userMessageId, needsConfirmNotSent: false };
-  const leaseAlive = step.leaseExpiresAt !== null && step.leaseExpiresAt !== undefined && step.leaseExpiresAt.getTime() > Date.now();
+  const memberIds = parseTargetIds(step.memberIds);
   let userMessageId = step.userMessageId;
   if (userMessageId === null && step.requestKey) {
     const [sent] = await db.select({ id: schema.messages.id }).from(schema.messages)
       .where(eq(schema.messages.sourceKey, step.requestKey)).limit(1);
     if (sent) userMessageId = sent.id;
   }
-  const execs = userMessageId !== null
-    ? await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.userMessageId, userMessageId))
-    : [];
-  const activeExecs = execs.filter((e) => ["pending", "processing"].includes(e.status));
-  if (execs.some((e) => e.status === "replied") && activeExecs.length === 0) {
-    return { kind: "replied", detail: `查询状态：消息 #${userMessageId} 已有成员回复，成果待结算；点「继续」会结算并推进，不会重发`, userMessageId, needsConfirmNotSent: false };
+  const empty: PlanMemberEvidence = {
+    userMessageId,
+    repliedMemberIds: [],
+    submittedMemberIds: [],
+    unverifiedMemberIds: [...memberIds],
+    failedMemberIds: [],
+  };
+  if (userMessageId === null) return empty;
+  const [execs, directRows, hubRows, replies] = await Promise.all([
+    db.select().from(schema.messageExecutions)
+      .where(eq(schema.messageExecutions.userMessageId, userMessageId)),
+    db.select().from(schema.directDispatches)
+      .where(eq(schema.directDispatches.userMessageId, userMessageId)),
+    db.select().from(schema.hubDispatches)
+      .where(eq(schema.hubDispatches.userMessageId, userMessageId)),
+    db.select({ memberId: schema.messages.memberId }).from(schema.messages)
+      .where(and(
+        eq(schema.messages.replyToId, userMessageId),
+        eq(schema.messages.senderType, "member"),
+        isNull(schema.messages.supersededAt),
+      )),
+  ]);
+  const repliedIds = new Set(
+    replies.map((row) => row.memberId).filter((id): id is number => id !== null),
+  );
+  const latestByMember = new Map<number, ExecutionRow>();
+  for (const execution of execs) {
+    const prev = latestByMember.get(execution.memberId);
+    if (!prev || execution.id > prev.id) latestByMember.set(execution.memberId, execution);
   }
-  if (userMessageId !== null && activeExecs.length > 0) {
-    const [directRow] = await db.select({ id: schema.directDispatches.id }).from(schema.directDispatches)
-      .where(eq(schema.directDispatches.userMessageId, userMessageId)).limit(1);
-    const [hubRow] = await db.select({ id: schema.hubDispatches.id }).from(schema.hubDispatches)
-      .where(eq(schema.hubDispatches.userMessageId, userMessageId)).limit(1);
-    const dispatched = Boolean(directRow || hubRow) || activeExecs.some((e) => e.route !== "pending");
-    if (dispatched) {
-      return { kind: "submitted", detail: `查询状态：消息 #${userMessageId} 已提交上游，成员执行中/等待回复，不用重发；点「继续」恢复等待即可`, userMessageId, needsConfirmNotSent: false };
+  const result: PlanMemberEvidence = {
+    userMessageId,
+    repliedMemberIds: [],
+    submittedMemberIds: [],
+    unverifiedMemberIds: [],
+    failedMemberIds: [],
+  };
+  for (const memberId of memberIds) {
+    const execution = latestByMember.get(memberId);
+    if (repliedIds.has(memberId) || execution?.status === "replied") {
+      result.repliedMemberIds.push(memberId);
+      continue;
     }
-    if (leaseAlive) {
-      return { kind: "registered", detail: `查询状态：本地已建消息 #${userMessageId} 并登记执行，但还没见到派发记录，原请求可能仍在准备派发（认领未过期）；等认领过期后再查询，不要重试以免重复计费`, userMessageId, needsConfirmNotSent: false };
+    if (execution && ["failed", "cancelled", "superseded"].includes(execution.status)) {
+      result.failedMemberIds.push(memberId);
+      continue;
     }
-    return { kind: "registered", detail: `查询状态：本地已建消息 #${userMessageId} 并登记执行，但没有派发记录、认领已过期，原请求可能中断在派发前；确认未发出后重试才会重发，避免重复计费`, userMessageId, needsConfirmNotSent: true };
+    const directEvidence = directRows.some((row) =>
+      row.memberId === memberId
+      && (row.executionId === null || row.executionId === execution?.id)
+      && row.status !== "cancelled");
+    const hubEvidence = hubRows.some((row) => {
+      if (row.memberId !== memberId) return false;
+      if (row.executionId !== null && row.executionId !== execution?.id) return false;
+      // Hub 预认领行（hubMessageId=0）刚建时算派发准备中，过期
+      // 仍没真发进 Hub 就只是本地登记，不能证明已提交。
+      if (row.hubMessageId === 0) {
+        return Date.now() - row.updatedAt.getTime() < 3 * 60_000;
+      }
+      return row.status !== "cancelled";
+    });
+    const routeEvidence = Boolean(execution && execution.route !== "pending");
+    if (directEvidence || hubEvidence || routeEvidence) {
+      result.submittedMemberIds.push(memberId);
+    } else {
+      result.unverifiedMemberIds.push(memberId);
+    }
+  }
+  return result;
+}
+// 未知派发状态判定（第四轮审查 P1-5，第六轮按成员细化）：只依据
+// 派发证据，不看计划暂停原因。手动恢复与自动推进统一证据规则：
+// 原认领未过期时禁止重发；认领过期后已提交继续等、已完成保留、
+// 无证据成员待核实，确认后只重试缺失成员。
+type PlanDispatchState = {
+  kind: "none" | "dispatching" | "local_message" | "registered" | "submitted" | "partial" | "replied" | "failed" | "unknown";
+  detail: string; userMessageId: number | null; needsConfirmNotSent: boolean;
+  repliedMemberIds: number[]; submittedMemberIds: number[]; unverifiedMemberIds: number[];
+};
+async function planStepDispatchState(ctx: Ctx, step: PlanStepRow): Promise<PlanDispatchState> {
+  const db = ctx.db<typeof schema>();
+  const base = { repliedMemberIds: [] as number[], submittedMemberIds: [] as number[], unverifiedMemberIds: [] as number[] };
+  if (step.status !== "running") return { kind: "none", detail: "", userMessageId: step.userMessageId, needsConfirmNotSent: false, ...base };
+  const leaseAlive = step.leaseExpiresAt !== null && step.leaseExpiresAt !== undefined && step.leaseExpiresAt.getTime() > Date.now();
+  const evidence = await planStepMemberEvidence(ctx, step);
+  const userMessageId = evidence.userMessageId;
+  const members = await loadMembers(ctx);
+  const namesOf = (ids: number[]) => ids.map((id) => {
+    const member = resolveMember(members, id);
+    return member ? vendorName(member) : `#${id}`;
+  }).join("、");
+  const evidenceFields = {
+    repliedMemberIds: evidence.repliedMemberIds,
+    submittedMemberIds: evidence.submittedMemberIds,
+    unverifiedMemberIds: evidence.unverifiedMemberIds,
+  };
+  const memberIds = parseTargetIds(step.memberIds);
+  if (memberIds.length > 0 && evidence.repliedMemberIds.length === memberIds.length) {
+    return { kind: "replied", detail: `查询状态：消息 #${userMessageId} 已有成员回复，成果待结算；点「继续」会结算并推进，不会重发`, userMessageId, needsConfirmNotSent: false, ...evidenceFields };
+  }
+  if (evidence.unverifiedMemberIds.length > 0
+    && (evidence.submittedMemberIds.length > 0 || evidence.repliedMemberIds.length > 0)) {
+    const settledPart = [
+      evidence.repliedMemberIds.length > 0 ? `${namesOf(evidence.repliedMemberIds)} 已回复保留` : "",
+      evidence.submittedMemberIds.length > 0 ? `${namesOf(evidence.submittedMemberIds)} 已提交上游继续等` : "",
+    ].filter(Boolean).join("；");
+    return {
+      kind: "partial",
+      detail: leaseAlive
+        ? `查询状态：${settledPart}；${namesOf(evidence.unverifiedMemberIds)} 无派发证据待核实，但这一步认领未过期、原请求可能仍在准备派发，先等认领过期后再查询，不要重试以免重复计费`
+        : `查询状态：${settledPart}；${namesOf(evidence.unverifiedMemberIds)} 无派发证据待核实。确认未发出后只重试 ${namesOf(evidence.unverifiedMemberIds)}，不重复调用已提交/已回复成员`,
+      userMessageId,
+      needsConfirmNotSent: !leaseAlive,
+      ...evidenceFields,
+    };
+  }
+  if (evidence.submittedMemberIds.length > 0 && evidence.unverifiedMemberIds.length === 0) {
+    return { kind: "submitted", detail: `查询状态：消息 #${userMessageId} 已提交上游，成员执行中/等待回复，不用重发；点「继续」恢复等待即可`, userMessageId, needsConfirmNotSent: false, ...evidenceFields };
+  }
+  if (userMessageId !== null && evidence.unverifiedMemberIds.length > 0) {
+    const execs = await db.select({ id: schema.messageExecutions.id }).from(schema.messageExecutions)
+      .where(eq(schema.messageExecutions.userMessageId, userMessageId)).limit(1);
+    if (execs.length > 0) {
+      if (leaseAlive) {
+        return { kind: "registered", detail: `查询状态：本地已建消息 #${userMessageId} 并登记执行，但还没见到派发记录，原请求可能仍在准备派发（认领未过期）；等认领过期后再查询，不要重试以免重复计费`, userMessageId, needsConfirmNotSent: false, ...evidenceFields };
+      }
+      return { kind: "registered", detail: `查询状态：本地已建消息 #${userMessageId} 并登记执行，但没有派发记录、认领已过期，原请求可能中断在派发前；确认未发出后重试才会重发，避免重复计费`, userMessageId, needsConfirmNotSent: true, ...evidenceFields };
+    }
   }
   if (leaseAlive) {
     return { kind: "dispatching", detail: userMessageId !== null
       ? `查询状态：这一步派发认领未过期，本地已建消息 #${userMessageId} 但执行记录尚未建立，原请求可能仍在组装/发出中；等认领过期后再查询，不要重试以免重复计费`
-      : "查询状态：这一步派发认领未过期、本地还没找到已发出的消息，可能仍在发出中；等认领过期后再查询，不要重试以免重复计费", userMessageId, needsConfirmNotSent: false };
+      : "查询状态：这一步派发认领未过期、本地还没找到已发出的消息，可能仍在发出中；等认领过期后再查询，不要重试以免重复计费", userMessageId, needsConfirmNotSent: false, ...evidenceFields };
   }
   if (userMessageId === null) {
-    return { kind: "unknown", detail: "查询状态：认领已过期且本地没有这一步的消息记录，按派发顺序上游应尚未提交，但仍需你确认未发出后才会重发，避免重复计费", userMessageId: null, needsConfirmNotSent: true };
+    return { kind: "unknown", detail: "查询状态：认领已过期且本地没有这一步的消息记录，按派发顺序上游应尚未提交，但仍需你确认未发出后才会重发，避免重复计费", userMessageId: null, needsConfirmNotSent: true, ...evidenceFields };
   }
-  if (execs.length === 0) {
-    return { kind: "local_message", detail: `查询状态：本地已建消息 #${userMessageId}，但没有执行记录、认领已过期，无法确认是否已提交上游；确认未发出后重试才会重发，避免重复计费`, userMessageId, needsConfirmNotSent: true };
+  if (evidence.failedMemberIds.length > 0 && evidence.unverifiedMemberIds.length === 0) {
+    return { kind: "failed", detail: `查询状态：消息 #${userMessageId} 的执行已失败/取消；点「继续」会结算失败状态，不会盲目重发`, userMessageId, needsConfirmNotSent: false, ...evidenceFields };
   }
-  return { kind: "failed", detail: `查询状态：消息 #${userMessageId} 的执行已失败/取消；点「继续」会结算失败状态，不会盲目重发`, userMessageId, needsConfirmNotSent: false };
+  return { kind: "local_message", detail: `查询状态：本地已建消息 #${userMessageId}，但没有执行记录、认领已过期，无法确认是否已提交上游；确认未发出后重试才会重发，避免重复计费`, userMessageId, needsConfirmNotSent: true, ...evidenceFields };
 }
-// 同轮后续成果补录（第四轮审查 P0-3）：成员一轮多条（过程话、
-// 结论、附件）持续补进步骤成果清单；步骤已完成且下一步已发出
-// （或计划已结束）时，新材料不静默混入，提示由用户决定重跑。
+// 同轮后续成果补录（第四轮审查 P0-3，第六轮加授权名单）：成员
+// 一轮多条（过程话、结论、附件）持续补进步骤成果清单；只有
+// 允许复用的成功执行（整步重跑已清空、只补失败保留成功者）或
+// 当前尝试的后续消息能更新成果/检查点/下游。旧执行迟到的附件
+// 只留在聊天里，不让成员被误判已按新指令完成而跳过重跑。
 async function recordPlanFollowUpReply(ctx: Ctx, userMessageId: number, replyMessageId: number, executionId?: number | null): Promise<void> {
   const db = ctx.db<typeof schema>();
-  // 来源识别（第五轮审查）：优先按执行记录的计划/步骤/尝试号归
-  // 属——步骤部分重试后 userMessageId 已换新消息，早先尝试成功
-  // 成员迟到的附件按当前消息号反查会找不到步骤。查不到执行关
-  // 联才按步骤当前消息号兜底。
+  // 来源识别：优先按执行记录的计划/步骤归属——步骤部分重试后
+  // userMessageId 已换新消息，早先尝试成功成员迟到的附件按当前
+  // 消息号反查会找不到步骤。查不到执行关联才按步骤当前消息号兜底。
+  let execution: ExecutionRow | null = null;
   let step: PlanStepRow | undefined;
   if (executionId) {
-    const [execution] = await db.select({ planStepId: schema.messageExecutions.planStepId })
-      .from(schema.messageExecutions).where(eq(schema.messageExecutions.id, executionId)).limit(1);
+    const [row] = await db.select().from(schema.messageExecutions)
+      .where(eq(schema.messageExecutions.id, executionId)).limit(1);
+    execution = row ?? null;
     if (execution?.planStepId) {
       [step] = await db.select().from(schema.planSteps).where(eq(schema.planSteps.id, execution.planStepId)).limit(1);
     }
@@ -17774,18 +18590,82 @@ async function recordPlanFollowUpReply(ctx: Ctx, userMessageId: number, replyMes
       .where(eq(schema.planSteps.userMessageId, userMessageId)).limit(1);
   }
   if (!step || !isEffectivePlanStep(step)) return;
-  const existing = parseTargetIds(step.replyMessageIds ?? "[]");
-  if (existing.includes(replyMessageId)) return;
-  // 同执行追加说明两条都有效、都移交；重新生成替代的旧答案已
-  // superseded，补录新版时把旧版从成果清单剔除，下游与检查点
-  // 只拿到有效版本，不收到互相矛盾的新旧两份。
-  const candidateIds = [...new Set([...existing, replyMessageId])].sort((a, b) => a - b);
-  const candidateRows = await db.select({ id: schema.messages.id, supersededAt: schema.messages.supersededAt })
-    .from(schema.messages).where(inArray(schema.messages.id, candidateIds));
-  const merged = candidateRows.filter((row) => row.supersededAt === null).map((row) => row.id).sort((a, b) => a - b);
-  await db.update(schema.planSteps)
-    .set({ replyMessageIds: JSON.stringify(merged), replyMessageId: merged[merged.length - 1] ?? null, updatedAt: new Date() })
-    .where(eq(schema.planSteps.id, step.id));
+  // 编辑保存与补录并发：保存认领期间先等发布，再按新名单重新
+  // 判定（全员重跑保存后旧附件不再授权，只补失败则正常交接）。
+  const [planBefore] = await db.select({
+    savingToken: schema.planRuns.savingToken,
+    savingLeaseExpiresAt: schema.planRuns.savingLeaseExpiresAt,
+  }).from(schema.planRuns).where(eq(schema.planRuns.id, step.planId)).limit(1);
+  if (planBefore?.savingToken
+    && planBefore.savingLeaseExpiresAt
+    && planBefore.savingLeaseExpiresAt.getTime() > Date.now()) {
+    for (let i = 0; i < 50; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const [freshPlan] = await db.select({ savingToken: schema.planRuns.savingToken })
+        .from(schema.planRuns).where(eq(schema.planRuns.id, step.planId)).limit(1);
+      if (!freshPlan?.savingToken) break;
+    }
+    const [freshStep] = await db.select().from(schema.planSteps)
+      .where(eq(schema.planSteps.id, step.id)).limit(1);
+    if (!freshStep || !isEffectivePlanStep(freshStep)) return;
+    step = freshStep;
+  }
+  const authorize = async (current: PlanStepRow): Promise<boolean> => {
+    const reusableIds = parseReusableExecutionIds(current);
+    if (execution && reusableIds.includes(execution.id)) return true;
+    const waitingRerun = current.outputMode === "rerun"
+      && parseTargetIds(current.replyMessageIds ?? "[]").length === 0
+      && ["draft", "pending", "failed"].includes(current.status);
+    if (execution) {
+      if (["failed", "cancelled", "superseded"].includes(execution.status)) return false;
+      // 当前尝试：执行绑这一步，且它的问题消息就是步骤当前消息，
+      // 或问题消息的请求键就是步骤当前尝试键（派发刚落库、名单
+      // 还没合并的窗口）。
+      if (execution.planStepId === current.id && !waitingRerun) {
+        // 历史步骤名单为空且不是全员重跑：保留旧补录行为（早先
+        // 尝试成功成员迟到材料按执行归属补录）；名单一旦建立或
+        // 选了重跑，就只认名单/当前尝试。
+        if (reusableIds.length === 0 && current.outputMode !== "rerun") return true;
+        if (execution.userMessageId === current.userMessageId) return true;
+        if (current.requestKey) {
+          const [question] = await db.select({ sourceKey: schema.messages.sourceKey })
+            .from(schema.messages).where(eq(schema.messages.id, execution.userMessageId)).limit(1);
+          if (question?.sourceKey === current.requestKey) return true;
+        }
+      }
+      return false;
+    }
+    // 无执行 ID 兜底：只认步骤当前消息，且不在等待全员重跑状态。
+    return !waitingRerun && current.userMessageId === userMessageId;
+  };
+  if (!(await authorize(step))) return;
+  // CAS 写入：条件带原成果清单。并发保存改了名单/处置时写入
+  // 失败，重读步骤重新判定一次，不覆盖新配置。
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const existing = parseTargetIds(step.replyMessageIds ?? "[]");
+    if (existing.includes(replyMessageId)) return;
+    // 同执行追加说明两条都有效、都移交；重新生成替代的旧答案已
+    // superseded，补录新版时把旧版从成果清单剔除，下游与检查点
+    // 只拿到有效版本，不收到互相矛盾的新旧两份。
+    const candidateIds = [...new Set([...existing, replyMessageId])].sort((a, b) => a - b);
+    const candidateRows = await db.select({ id: schema.messages.id, supersededAt: schema.messages.supersededAt })
+      .from(schema.messages).where(inArray(schema.messages.id, candidateIds));
+    const merged = candidateRows.filter((row) => row.supersededAt === null).map((row) => row.id).sort((a, b) => a - b);
+    const [updated] = await db.update(schema.planSteps)
+      .set({ replyMessageIds: JSON.stringify(merged), replyMessageId: merged[merged.length - 1] ?? null, updatedAt: new Date() })
+      .where(and(
+        eq(schema.planSteps.id, step.id),
+        eq(schema.planSteps.replyMessageIds, step.replyMessageIds ?? "[]"),
+      ))
+      .returning({ id: schema.planSteps.id });
+    if (updated) break;
+    const [freshStep] = await db.select().from(schema.planSteps)
+      .where(eq(schema.planSteps.id, step.id)).limit(1);
+    if (!freshStep || !isEffectivePlanStep(freshStep)) return;
+    step = freshStep;
+    if (!(await authorize(step))) return;
+    if (attempt === 1) return;
+  }
   if (step.status !== "done") return;
   const [plan] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, step.planId)).limit(1);
   if (!plan) return;
@@ -17814,6 +18694,28 @@ async function pausePlan(ctx: Ctx, planId: number, reason: string): Promise<void
     .set({ status: "paused", pauseReason: reason, updatedAt: new Date() })
     .where(and(eq(schema.planRuns.id, planId), eq(schema.planRuns.status, "running")));
 }
+// 步骤可复用成果成员：名单内成功执行对应的成员。名单为空且
+// 不是全员重跑时按历史行为（旧步骤迁移前成果）兼容；全员重跑
+// 名单已清空，旧成果一律不算。
+async function reusablePlanMemberIds(
+  ctx: Ctx,
+  step: PlanStepRow,
+): Promise<{ executionIds: number[]; memberIds: Set<number>; legacy: boolean }> {
+  const executionIds = parseReusableExecutionIds(step);
+  const legacy = executionIds.length === 0 && step.outputMode !== "rerun";
+  const memberIds = new Set<number>();
+  if (executionIds.length > 0) {
+    const rows = await ctx.db<typeof schema>().select({
+      id: schema.messageExecutions.id,
+      memberId: schema.messageExecutions.memberId,
+    }).from(schema.messageExecutions).where(and(
+      inArray(schema.messageExecutions.id, executionIds),
+      eq(schema.messageExecutions.status, "replied"),
+    ));
+    for (const row of rows) memberIds.add(row.memberId);
+  }
+  return { executionIds, memberIds, legacy };
+}
 async function advancePlans(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
   const plans = await db.select().from(schema.planRuns).where(eq(schema.planRuns.status, "running")).orderBy(asc(schema.planRuns.id)).limit(10);
@@ -17822,6 +18724,8 @@ async function advancePlans(ctx: Ctx): Promise<number> {
   for (const plan of plans) {
     if (plan.savingToken) continue;
     const steps = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
+    // 同批导入中：整计划本轮暂缓，批末统一推进只派一次且带附件。
+    if ((await hubImportingMessageIds(ctx, steps.map((st) => st.userMessageId))).size > 0) continue;
     const running = steps.find((st) => st.status === "running");
     if (running && !running.userMessageId) {
       // 中断恢复（审查 09）：先按稳定请求键找回已落库消息绑定，
@@ -17846,15 +18750,36 @@ async function advancePlans(ctx: Ctx): Promise<number> {
       const execs = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.userMessageId, running.userMessageId));
       const replies = await db.select().from(schema.messages).where(and(eq(schema.messages.replyToId, running.userMessageId), eq(schema.messages.senderType, "member"), isNull(schema.messages.supersededAt))).orderBy(asc(schema.messages.id));
       const memberIds = parseTargetIds(running.memberIds);
+      // 当前尝试成功执行合并进可复用名单（补失败保留成功者、
+      // 全员重跑从新尝试重新积累），后续补充附件据此授权。
+      const reusable = await reusablePlanMemberIds(ctx, running);
+      const currentRepliedExecIds = execs
+        .filter((e) => e.status === "replied" && memberIds.includes(e.memberId))
+        .map((e) => e.id);
+      const mergedReusableIds = [...new Set([...reusable.executionIds, ...currentRepliedExecIds])].sort((a, b) => a - b);
+      for (const execution of execs) {
+        if (execution.status === "replied" && memberIds.includes(execution.memberId)) {
+          reusable.memberIds.add(execution.memberId);
+        }
+      }
+      if (JSON.stringify(mergedReusableIds) !== JSON.stringify(reusable.executionIds)) {
+        await db.update(schema.planSteps)
+          .set({ reusableExecutionIds: JSON.stringify(mergedReusableIds), updatedAt: new Date() })
+          .where(eq(schema.planSteps.id, running.id));
+      }
       // 同轮后续持续补录：过程话/结论/附件都进成果清单；已被重
-      // 生成替代的旧版剔除，清单只留有效版本。
+      // 生成替代的旧版剔除，清单只留有效版本。旧尝试成果只有
+      // 可复用名单内的成员才保留，全员重跑后旧附件不回流。
       const priorIdsForMerge = parseTargetIds(running.replyMessageIds ?? "[]");
       const priorRowsForMerge = priorIdsForMerge.length > 0
-        ? await db.select({ id: schema.messages.id, supersededAt: schema.messages.supersededAt }).from(schema.messages).where(inArray(schema.messages.id, priorIdsForMerge))
+        ? await db.select({ id: schema.messages.id, memberId: schema.messages.memberId, supersededAt: schema.messages.supersededAt }).from(schema.messages).where(inArray(schema.messages.id, priorIdsForMerge))
         : [];
       const mergedReplyIds = [...new Set([
-        ...priorRowsForMerge.filter((r) => r.supersededAt === null).map((r) => r.id),
-        ...replies.map((r) => r.id),
+        ...priorRowsForMerge
+          .filter((r) => r.supersededAt === null && r.memberId !== null && memberIds.includes(r.memberId)
+            && (reusable.legacy || reusable.memberIds.has(r.memberId)))
+          .map((r) => r.id),
+        ...replies.filter((r) => r.memberId !== null && memberIds.includes(r.memberId)).map((r) => r.id),
       ])].sort((a, b) => a - b);
       if (JSON.stringify(mergedReplyIds) !== JSON.stringify(parseTargetIds(running.replyMessageIds ?? "[]"))) {
         await db.update(schema.planSteps).set({ replyMessageIds: JSON.stringify(mergedReplyIds), replyMessageId: mergedReplyIds[mergedReplyIds.length - 1] ?? null, updatedAt: new Date() }).where(eq(schema.planSteps.id, running.id));
@@ -17870,8 +18795,27 @@ async function advancePlans(ctx: Ctx): Promise<number> {
         advanced += 1;
         continue;
       }
-      const active = execs.some((e) => ["pending","processing"].includes(e.status));
-      if (active) continue;
+      const activeExecs = execs.filter((e) => ["pending","processing"].includes(e.status));
+      if (activeExecs.length > 0) {
+        // 部分派发（第六轮审查）：认领过期或最老在途执行超过
+        // 5 分钟仍有成员无派发证据，暂停待核实，不无限等待；
+        // 全部有证据则继续等，不误杀慢成员。
+        const leaseExpired = !running.leaseExpiresAt || running.leaseExpiresAt.getTime() <= Date.now();
+        const oldestActiveAt = Math.min(...activeExecs.map((e) => e.createdAt.getTime()));
+        if (leaseExpired || Date.now() - oldestActiveAt > 5 * 60_000) {
+          const evidence = await planStepMemberEvidence(ctx, running);
+          if (evidence.unverifiedMemberIds.length > 0) {
+            const state = await planStepDispatchState(ctx, running);
+            await db.update(schema.planSteps)
+              .set({ error: state.detail, updatedAt: new Date() })
+              .where(and(eq(schema.planSteps.id, running.id), eq(schema.planSteps.status, "running")));
+            await pausePlan(ctx, plan.id, "unknown_result");
+            advanced += 1;
+            continue;
+          }
+        }
+        continue;
+      }
       // 过程回复误判（第四轮审查 P0-3）：复用接力/讨论的 Hub
       // 进度判断——已回应不等于成果可移交。最新回复像过程话且
       // 跟随未关门时暂缓结算，等结论落地或静默超时；普通回复
@@ -17883,11 +18827,11 @@ async function advancePlans(ctx: Ctx): Promise<number> {
         if (latest && await hubTurnLooksUnfinished(ctx, running.userMessageId, memberId, latest)) { processPending = true; break; }
       }
       if (processPending) continue;
-      const priorReplyIds = parseTargetIds(running.replyMessageIds ?? "[]");
-      const priorReplies = priorReplyIds.length > 0
-        ? await db.select({ id: schema.messages.id, memberId: schema.messages.memberId, supersededAt: schema.messages.supersededAt }).from(schema.messages).where(inArray(schema.messages.id, priorReplyIds))
+      const priorReplies = mergedReplyIds.length > 0
+        ? await db.select({ id: schema.messages.id, memberId: schema.messages.memberId, supersededAt: schema.messages.supersededAt }).from(schema.messages).where(inArray(schema.messages.id, mergedReplyIds))
         : [];
-      const reusablePrior = priorReplies.filter((r) => r.memberId !== null && memberIds.includes(r.memberId) && r.supersededAt === null);
+      const reusablePrior = priorReplies.filter((r) => r.memberId !== null && memberIds.includes(r.memberId) && r.supersededAt === null
+        && (reusable.legacy || reusable.memberIds.has(r.memberId)));
       const currentReplies = replies.filter((r) => r.memberId !== null && memberIds.includes(r.memberId));
       const allReplyIds = [...new Set([...reusablePrior.map((r) => r.id), ...currentReplies.map((r) => r.id)])].sort((a, b) => a - b);
       const repliedMembers = new Set([...reusablePrior.map((r) => r.memberId), ...currentReplies.map((r) => r.memberId)]);
@@ -17969,8 +18913,10 @@ async function advancePlans(ctx: Ctx): Promise<number> {
     const reusableReplies = reusableReplyIds.length > 0
       ? await db.select({ id: schema.messages.id, memberId: schema.messages.memberId, supersededAt: schema.messages.supersededAt }).from(schema.messages).where(inArray(schema.messages.id, reusableReplyIds))
       : [];
+    const reusable = await reusablePlanMemberIds(ctx, next);
     const reusableMembers = new Set(reusableReplies
-      .filter((r) => r.memberId !== null && confirmedMemberIds.includes(r.memberId) && r.supersededAt === null)
+      .filter((r) => r.memberId !== null && confirmedMemberIds.includes(r.memberId) && r.supersededAt === null
+        && (reusable.legacy || reusable.memberIds.has(r.memberId)))
       .map((r) => r.memberId as number));
     const dispatchMemberIds = confirmedMemberIds.filter((id) => !reusableMembers.has(id));
     if (confirmedMemberIds.length > 0 && dispatchMemberIds.length === 0) {
@@ -18042,9 +18988,18 @@ async function advancePlans(ctx: Ctx): Promise<number> {
       // 只移交有效版本（第五轮审查）：重生成替代的旧答案不与新
       // 答案一起交给下一步，避免互相矛盾的结论同桌出现。
       const prevReplies = prevRepliesAll.filter((r) => r.supersededAt === null
-        && (!partialReplyIds.includes(r.id) || (r.memberId !== null && confirmedMemberIds.includes(r.memberId))));
+        && (!partialReplyIds.includes(r.id)
+          || (r.memberId !== null && confirmedMemberIds.includes(r.memberId)
+            && (reusable.legacy || reusable.memberIds.has(r.memberId)))));
       prevText = prevReplies.map((r) => `「${partialReplyIds.includes(r.id) ? "本步已成功产出" : "前序成果"}（${r.senderName}，消息 #${r.id}）」\n${r.content}`).join("\n\n");
       prevAttachmentRows = await db.select({ id: schema.attachments.id, filename: schema.attachments.filename }).from(schema.attachments).where(inArray(schema.attachments.messageId, prevReplies.map((r) => r.id))).orderBy(asc(schema.attachments.id));
+    }
+    const missingAttachmentNote = await hubAttachmentMissingNote(ctx, [
+      ...freshSteps.filter((st) => st.status === "done").map((st) => st.userMessageId),
+      next.userMessageId,
+    ]);
+    if (missingAttachmentNote) {
+      prevText = prevText ? `${prevText}\n\n${missingAttachmentNote}` : missingAttachmentNote;
     }
     // 附件上限（第三轮审查）：原始材料优先，成果附件补位；
     // 超上限的省略项在派发内容里列明，不静默丢。
@@ -18070,11 +19025,9 @@ async function advancePlans(ctx: Ctx): Promise<number> {
       .returning();
     if (!claimed) continue;
     try {
-      const [freshPlan] = await db.select({ budgetTokens: schema.planRuns.budgetTokens, actualTokens: schema.planRuns.actualTokens }).from(schema.planRuns).where(eq(schema.planRuns.id, plan.id)).limit(1);
-      const budgetTokens = freshPlan?.budgetTokens ?? plan.budgetTokens;
-      const actualTokens = freshPlan?.actualTokens ?? plan.actualTokens;
-      const remainingBudget = budgetTokens !== null
-        ? budgetTokens - actualTokens - await planReservedTokens(ctx, plan.id)
+      const planSnapshot = await planBudgetSnapshot(ctx, plan.id);
+      const remainingBudget = planSnapshot && planSnapshot.budgetTokens !== null
+        ? planSnapshot.budgetTokens - planSnapshot.actualTokens - planSnapshot.reservedTokens
         : null;
       const originalAttachmentIds: number[] = [];
       for (const row of keptStepAttachmentRows) {
@@ -18111,7 +19064,17 @@ async function advancePlans(ctx: Ctx): Promise<number> {
         modelOverrides: parseTargetModels(next.modelSelections ?? "{}"),
         contextScopeOverride: (["full","member","question"].includes(next.contextScope ?? "") ? next.contextScope : undefined) as ContextScope | undefined,
       });
-      await db.update(schema.planSteps).set({ userMessageId: result.messageId, updatedAt: new Date() }).where(and(eq(schema.planSteps.id, next.id), eq(schema.planSteps.requestKey, requestKey)));
+      const dispatchedExecs = await db.select().from(schema.messageExecutions)
+        .where(eq(schema.messageExecutions.userMessageId, result.messageId));
+      const mergedReusableIds = [...new Set([
+        ...parseReusableExecutionIds(next),
+        ...dispatchedExecs.filter((e) => e.status === "replied").map((e) => e.id),
+      ])].sort((a, b) => a - b);
+      await db.update(schema.planSteps).set({
+        userMessageId: result.messageId,
+        reusableExecutionIds: JSON.stringify(mergedReusableIds),
+        updatedAt: new Date(),
+      }).where(and(eq(schema.planSteps.id, next.id), eq(schema.planSteps.requestKey, requestKey)));
       if (result.hostStatus === "failed" || result.hostStatus === "cancelled") {
         const execs = await db.select().from(schema.messageExecutions).where(eq(schema.messageExecutions.userMessageId, result.messageId));
         const err = execs.find((e) => e.error)?.error ?? "这一步派发被预算或路线拦截，见会话说明";
@@ -18321,6 +19284,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const members = await loadMembers(ctx);
+      const agentsBundle = await loadAgentsBundle(ctx);
       const sessionRows = await db
         .select()
         .from(schema.sessions)
@@ -18839,7 +19803,10 @@ export const Actions = {
       }
 
       return {
-        members: members.filter((member) => !member.hidden).map(toMember),
+        members: members.filter((member) => !member.hidden).map((member) => toMember(
+          member,
+          [...agentsBundle.saved.values()].some((doc) => doc.scope === "member" && doc.memberId === member.id),
+        )),
         sessions: summaries,
         activeSessionId: active.id,
         messages: messages.map((message) => {
@@ -19098,7 +20065,39 @@ export const Actions = {
           if (rows.length === 0) return [];
           const steps = await db.select().from(schema.planSteps).where(inArray(schema.planSteps.planId, rows.map((r) => r.id)));
           const balances = await sessionBalances(ctx, active.id);
-          return Promise.all(rows.map((row) => planWithBalances(ctx, toPlan(row, steps, members), balances)));
+          const accountingByPlan = await planBudgetSnapshots(ctx, rows.map((r) => r.id));
+          const allReplyIds = [...new Set(steps.flatMap((st) => parseTargetIds(st.replyMessageIds ?? "[]")))];
+          const replyRows = allReplyIds.length > 0
+            ? await db.select({ id: schema.messages.id, memberId: schema.messages.memberId, supersededAt: schema.messages.supersededAt })
+                .from(schema.messages).where(inArray(schema.messages.id, allReplyIds))
+            : [];
+          const replyMemberById = new Map(replyRows.filter((r) => r.supersededAt === null && r.memberId !== null).map((r) => [r.id, r.memberId as number]));
+          const successfulByStep = new Map<number, number[]>();
+          const unverifiedByStep = new Map<number, number[]>();
+          for (const st of steps) {
+            const memberIds = parseTargetIds(st.memberIds);
+            successfulByStep.set(st.id, [...new Set(
+              parseTargetIds(st.replyMessageIds ?? "[]")
+                .map((id) => replyMemberById.get(id))
+                .filter((id): id is number => id !== undefined && memberIds.includes(id)),
+            )]);
+            if (st.status === "running") {
+              const evidence = await planStepMemberEvidence(ctx, st);
+              if (evidence.unverifiedMemberIds.length > 0) {
+                unverifiedByStep.set(st.id, evidence.unverifiedMemberIds);
+              }
+            }
+          }
+          return Promise.all(rows.map((row) => planWithBalances(
+            ctx,
+            toPlan(row, steps, members, {
+              successfulByStep,
+              unverifiedByStep,
+              accounting: accountingByPlan.get(row.id) ?? null,
+            }),
+            balances,
+            accountingByPlan.get(row.id) ?? null,
+          )));
         })(),
         checkpoints: (await db.select().from(schema.checkpoints).where(eq(schema.checkpoints.sessionId, active.id)).orderBy(desc(schema.checkpoints.id)).limit(30)).map(toCheckpoint),
         timeline: await (async () => {
@@ -19122,13 +20121,12 @@ export const Actions = {
           return items.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)).slice(0, 60);
         })(),
         cost: await (async () => {
-          const activeExecs = await db.select().from(schema.messageExecutions).where(and(eq(schema.messageExecutions.sessionId, active.id), inArray(schema.messageExecutions.status, ["pending","processing"])));
-          const used = await sessionUsedTokens(ctx, active.id);
-          return { budgetTokens: active.costBudgetTokens ?? null, usedTokens: used.used,
-            reservedTokens: activeExecs.reduce((sum,row)=>sum+row.reservedTokens,0),
-            estimatedNextTokens: activeExecs.reduce((sum,row)=>sum+row.estimatedInputTokens,0),
-            planModeEnabled: active.planModeEnabled ?? false, usedEstimated: used.estimated,
-            imageGenerations: used.imageGenerations, imageCostUnknown: used.imageCostUnknown };
+          const snapshot = await sessionBudgetSnapshot(ctx, active.id);
+          return { budgetTokens: snapshot.budgetTokens, usedTokens: snapshot.used,
+            reservedTokens: snapshot.reserved,
+            estimatedNextTokens: snapshot.estimatedNextTokens,
+            planModeEnabled: active.planModeEnabled ?? false, usedEstimated: snapshot.estimated,
+            imageGenerations: snapshot.imageGenerations, imageCostUnknown: snapshot.imageCostUnknown };
         })(),
       };
     },
@@ -19472,6 +20470,7 @@ export const Actions = {
       const messageAttachments =
         (await loadAttachmentsByMessage(ctx, [message.id], true)).get(message.id) ?? [];
       const editGlobalContext = await loadGlobalContext(ctx);
+      const editAgentsBundle = await loadAgentsBundle(ctx);
       // 技能沿用：原消息手动/自动加载的技能还在且启用就继续用；
       // 已删/停用则按编辑后内容重新自动匹配。
       const editSkill = targets.some(
@@ -19534,6 +20533,7 @@ export const Actions = {
               identity: isImageSeat(member)
                 ? undefined
                 : identityInjection(member, members, {
+                    agents: editAgentsBundle,
                     modelName:
                       targetModels[String(member.id)] ??
                       selectedModelOf(member),
@@ -19555,6 +20555,7 @@ export const Actions = {
               message.quoteExcerpt ?? "",
               message.quoteMessageId ?? null,
               quotesOfRow(message),
+              imagePromptRules(member, editAgentsBundle),
             )
           : entry;
       });
@@ -20420,6 +21421,7 @@ export const Actions = {
       // 零付费模拟组装对比：真实历史、模拟问题与引用，只组装
       // 不派发。验证账本选段不丢关键块、长会话输入量下降。
       const simGlobalContext = await loadGlobalContext(ctx);
+      const simAgentsBundle = await loadAgentsBundle(ctx);
       const simMembers = members.filter(
         (member) =>
           isExternalConnected(member) &&
@@ -20469,6 +21471,7 @@ export const Actions = {
           : null;
         for (const member of simMembers) {
           const identity = identityInjection(member, members, {
+            agents: simAgentsBundle,
             modelName: selectedModelOf(member),
             sessionTitle: session.title,
             direct: session.directMemberId === member.id,
@@ -21122,7 +22125,7 @@ export const Actions = {
 
   listPendingMessages: defineAction({
     description:
-      "供总管 agent 读取：待处理队列全貌——用户消息（每条带 targetMembers 被叫成员与 remainingTargetMembers 还没回复的成员，均含 id、名称、providerType、requestKind（image=生图座位 OpenAI 生图/Gemini 生图，chat=对话座位）、modelName、modelOptions、selectedModel、endpointUrl、connectionStatus、soulText；可选模型的成员 modelName 就是用户当次选的模型，调用 API 必须用它；每条另有 imageRequest 与 imageTargetMemberIds 标记生图请求（content 为用户画面描述原文，attachments 里的图片为图生图/改图参考，生成后用 postMemberMessage 的 images 把图片发回原会话，失败发文字说明、不要伪造图片）；imageAttachments 列出上下文里全部图片（含历史/生成图），用 getAttachmentImage(attachmentId) 取字节按多模态转交，成员 visionSupport 标明谁支持看图（DeepSeek=no）；另带 sessionId、会话标题与结构化上下文 contextScope/pinnedContext/contextSummary/contextMessages/estimatedTokens/assembledText，以及 contextsByMember 每位成员各自组装好的上下文——含 systemContext/contextMessages/currentText 原生多轮材料（直连已按 role 发送，中转优先同样组装）与等价全文 assembledText 兜底，不要先总结或改写用户问题）、pendingCompactions（待生成的上下文压缩摘要：要压缩的消息原文、已有摘要与置顶背景，增量更新为结构化五段摘要（结论/决定/关键数据/未决问题/原文锚点，锚点写 #消息id），生成后用 saveContextSummary 写回落版本）、pendingApprovals（已决定待转达的审批）、openApprovals（等 Wang 决定的审批）、pendingSoulSyncs（待同步的灵魂/角色文本全文）、openTasks（看板上未完成的任务）。已填 API Key 的外部座位由空间后端直连并行调用（directTargets 标状态），不在 remainingTargetMembers 里、不要重复调用；status=relayed 的座位才交回总管（直连凭据解不开或被 SSRF/DNS 网络守卫误杀时自动改走，或用户点「改走总管中转重试」）。多个外部成员要并行调用、谁先回谁先写回，思考默认开/推理 high，不要关 thinking 求快。每条另带 toolsEnabled（发送时联网/工具开关快照）与 toolDefinitions：toolsEnabled=true 且剩余成员里有外部文本座位时，调用其 API 必须带上 tools 定义让模型自己决定调用（web_search/fetch_url/current_time/search_session_history/calculator/weather/exchange_rate/translate/unit_convert/date_calc，只读，上限 6 步）；模型返回 tool_calls 时用 executeTool(sessionId, tool, args) 在空间后端真实执行、把结果以 tool 角色回喂继续循环，最终回复用 postMemberMessage 的 toolTrace 传每一步轨迹、usage 传各轮累计。通道不支持 function calling 时降级先搜后答：executeTool web_search 按用户问题搜一次注入材料再调用，并在回复开头标注降级；搜索未配置 Key 时如实说明未联网，不要假装。直连座位的工具循环由空间后端自动完成，不在 remaining 里不要重复调。每条 pending 另带 executions 数组（memberId / executionId / attempt / route / status）：写回回复时 executionId 必须传 executions 里该 memberId 的 executionId（postHostMessage 传总管自己的、postMemberMessage 传该成员的），只传 revision 不算数；写回返回 accepted:false 且带 executionId 时不要重新调用上游模型，把同一份内容（含 images）带上返回值里的 executionId 原样重试一次即可。",
+      "供总管 agent 读取：待处理队列全貌——用户消息（每条带 targetMembers 被叫成员与 remainingTargetMembers 还没回复的成员，均含 id、名称、providerType、requestKind（image=生图座位 OpenAI 生图/Gemini 生图，chat=对话座位）、modelName、modelOptions、selectedModel、endpointUrl、connectionStatus、soulText（仅兼容保留：API 座位的 SOUL.md 已在组装 systemContext 首段，中转时不要再把 soulText 叠作 system）；可选模型的成员 modelName 就是用户当次选的模型，调用 API 必须用它；每条另有 imageRequest 与 imageTargetMemberIds 标记生图请求（content 为用户画面描述原文，attachments 里的图片为图生图/改图参考，生成后用 postMemberMessage 的 images 把图片发回原会话，失败发文字说明、不要伪造图片）；imageAttachments 列出上下文里全部图片（含历史/生成图），用 getAttachmentImage(attachmentId) 取字节按多模态转交，成员 visionSupport 标明谁支持看图（DeepSeek=no）；另带 sessionId、会话标题与结构化上下文 contextScope/pinnedContext/contextSummary/contextMessages/estimatedTokens/assembledText，以及 contextsByMember 每位成员各自组装好的上下文——含 systemContext/contextMessages/currentText 原生多轮材料（直连已按 role 发送，中转优先同样组装）与等价全文 assembledText 兜底，不要先总结或改写用户问题）、pendingCompactions（待生成的上下文压缩摘要：要压缩的消息原文、已有摘要与置顶背景，增量更新为结构化五段摘要（结论/决定/关键数据/未决问题/原文锚点，锚点写 #消息id），生成后用 saveContextSummary 写回落版本）、pendingApprovals（已决定待转达的审批）、openApprovals（等 Wang 决定的审批）、pendingSoulSyncs（待同步的灵魂/角色文本全文）、openTasks（看板上未完成的任务）。已填 API Key 的外部座位由空间后端直连并行调用（directTargets 标状态），不在 remainingTargetMembers 里、不要重复调用；status=relayed 的座位才交回总管（直连凭据解不开或被 SSRF/DNS 网络守卫误杀时自动改走，或用户点「改走总管中转重试」）。多个外部成员要并行调用、谁先回谁先写回，思考默认开/推理 high，不要关 thinking 求快。每条另带 toolsEnabled（发送时联网/工具开关快照）与 toolDefinitions：toolsEnabled=true 且剩余成员里有外部文本座位时，调用其 API 必须带上 tools 定义让模型自己决定调用（web_search/fetch_url/current_time/search_session_history/calculator/weather/exchange_rate/translate/unit_convert/date_calc，只读，上限 6 步）；模型返回 tool_calls 时用 executeTool(sessionId, tool, args) 在空间后端真实执行、把结果以 tool 角色回喂继续循环，最终回复用 postMemberMessage 的 toolTrace 传每一步轨迹、usage 传各轮累计。通道不支持 function calling 时降级先搜后答：executeTool web_search 按用户问题搜一次注入材料再调用，并在回复开头标注降级；搜索未配置 Key 时如实说明未联网，不要假装。直连座位的工具循环由空间后端自动完成，不在 remaining 里不要重复调。每条 pending 另带 executions 数组（memberId / executionId / attempt / route / status）：写回回复时 executionId 必须传 executions 里该 memberId 的 executionId（postHostMessage 传总管自己的、postMemberMessage 传该成员的），只传 revision 不算数；写回返回 accepted:false 且带 executionId 时不要重新调用上游模型，把同一份内容（含 images）带上返回值里的 executionId 原样重试一次即可。",
     request: z.object({}),
     response: z.object({
       pending: z.array(
@@ -21250,6 +22253,7 @@ export const Actions = {
       };
 
       const pendingGlobalContext = await loadGlobalContext(ctx);
+      const pendingAgentsBundle = await loadAgentsBundle(ctx);
       const pendingLedgerAssembly =
         (await loadContextAssemblyMode(ctx)) === "ledger";
       const pending = [];
@@ -21340,6 +22344,7 @@ export const Actions = {
               identity:
                 member && !isImageSeat(member)
                   ? identityInjection(member, members, {
+                      agents: pendingAgentsBundle,
                       modelName: member.modelName,
                       sessionTitle: session.title,
                       direct: session.directMemberId === member.id,
@@ -21361,8 +22366,8 @@ export const Actions = {
           content: row.content,
           senderName: row.senderName,
           targetMemberNames: targetMembers.map((member) => vendorName(member)),
-          targetMembers: targetMembers.map(toMember),
-          remainingTargetMembers: remaining.map(toMember),
+          targetMembers: targetMembers.map((row) => toMember(row)),
+          remainingTargetMembers: remaining.map((row) => toMember(row)),
           imageRequest: targetMembers.some((member) => isImageSeat(member)),
           imageTargetMemberIds: remaining
             .filter((member) => isImageSeat(member))
@@ -22294,6 +23299,7 @@ export const Actions = {
         context: contextInfoOf(updated, history, {
           globalContext: await loadGlobalContext(ctx),
           members: await loadMembers(ctx),
+          agents: await loadAgentsBundle(ctx),
           summaryVersion: await latestSummaryVersion(ctx, updated.id),
           assemblyMode: await loadContextAssemblyMode(ctx),
         }),
@@ -22424,6 +23430,7 @@ export const Actions = {
         context: contextInfoOf(updated, history, {
           globalContext: await loadGlobalContext(ctx),
           members: await loadMembers(ctx),
+          agents: await loadAgentsBundle(ctx),
           summaryVersion: version,
           assemblyMode: await loadContextAssemblyMode(ctx),
         }),
@@ -22462,6 +23469,7 @@ export const Actions = {
         context: contextInfoOf(updated, history, {
           globalContext: await loadGlobalContext(ctx),
           members: await loadMembers(ctx),
+          agents: await loadAgentsBundle(ctx),
           summaryVersion: 0,
           assemblyMode: await loadContextAssemblyMode(ctx),
         }),
@@ -22577,6 +23585,7 @@ export const Actions = {
         context: contextInfoOf(updated, history, {
           globalContext: await loadGlobalContext(ctx),
           members: await loadMembers(ctx),
+          agents: await loadAgentsBundle(ctx),
           summaryVersion: version,
           assemblyMode: await loadContextAssemblyMode(ctx),
         }),
@@ -23279,7 +24288,7 @@ export const Actions = {
 
   getContextPreview: defineAction({
     description:
-      "预览下一次发送实际会组装的上下文（不发送）：按会话当前范围/置顶/摘要，为每位目标成员组装一份（外部模型与三个 Muse 同一套组装；Muse 座位的是实际发进 Hub 的全文，route=hub，超 Hub 长度上限的裁剪在 trimNote 标明），每份组装开头带该成员身份文档（存 DB 的 Markdown，指挥台可编辑；外部座位每次完整带上作 system 固定前缀，Muse 座位每会话首次完整、后续增量不重复、文档改过自动补发，identityDocMode 标明 full/omitted/minimal；生图座位不带）+「本次派发」一行（会话/单聊或群聊/本次模型/当前名单），含摘要与置顶长度、原文条数、估算 token 和组装后完整文本；content 传输入框草稿时会作为当前问题原文附在最后，带引用（quoteMessageId/quoteExcerpt/quoteSenderName）时组装里标明引用出处。不传目标成员时给一份通用组装。",
+      "预览下一次发送实际会组装的上下文（不发送）：按会话当前范围/置顶/摘要，为每位目标成员组装一份（外部模型与三个 Muse 同一套组装；Muse 座位的是实际发进 Hub 的全文，route=hub，超 Hub 长度上限的裁剪在 trimNote 标明），每份组装开头带该成员配置（API 座位是 AGENTS 式五件套 IDENTITY→SOUL→USER→AGENTS→MEMORY，agentsConfigSummary 标版本、identityDocTokens 标注入估算；Muse 座位是身份文档，每会话首次完整、后续增量不重复、文档改过自动补发，identityDocMode 标明 full/omitted/minimal；生图座位只在保存过提示词规矩时把 AGENTS 附进 prompt）+「本次派发」一行（会话/单聊或群聊/本次模型/当前名单），含摘要与置顶长度、原文条数、估算 token 和组装后完整文本；content 传输入框草稿时会作为当前问题原文附在最后，带引用（quoteMessageId/quoteExcerpt/quoteSenderName）时组装里标明引用出处。不传目标成员时给一份通用组装。",
     request: z.object({
       sessionId: z.number().int().positive(),
       targetMemberIds: z.array(z.number().int().positive()).max(20).default([]),
@@ -23324,6 +24333,7 @@ export const Actions = {
         }
       }
       const previewGlobalContext = await loadGlobalContext(ctx);
+      const previewAgentsBundle = await loadAgentsBundle(ctx);
       const previewSelections = parseTargetModels(session.modelSelections);
       const previewQuotes: QuoteRef[] =
         args.quotes.length > 0
@@ -23417,6 +24427,7 @@ export const Actions = {
                 identity:
                   member && !isImageSeat(member)
                     ? identityInjection(member, members, {
+                        agents: previewAgentsBundle,
                         modelName:
                           previewSelections[String(member.id)] ??
                           selectedModelOf(member),
@@ -23438,6 +24449,7 @@ export const Actions = {
                 previewQuote?.excerpt ?? "",
                 previewQuote?.messageId ?? null,
                 previewQuotes,
+                imagePromptRules(member, previewAgentsBundle),
               )
             : entry;
         }),
@@ -23491,6 +24503,7 @@ export const Actions = {
           message.id,
         ) ?? [];
       const messageGlobalContext = await loadGlobalContext(ctx);
+      const messageAgentsBundle = await loadAgentsBundle(ctx);
       const messageLedgerAssembly =
         (await loadContextAssemblyMode(ctx)) === "ledger";
       const messageQuotes = quotesOfRow(message);
@@ -23532,6 +24545,7 @@ export const Actions = {
                 identity:
                   member && !isImageSeat(member)
                     ? identityInjection(member, members, {
+                        agents: messageAgentsBundle,
                         modelName: selectedModelOf(member),
                         sessionTitle: session.title,
                         direct: session.directMemberId === member.id,
@@ -23549,6 +24563,7 @@ export const Actions = {
                 quote?.excerpt ?? "",
                 quote?.messageId ?? null,
                 messageQuotes,
+                imagePromptRules(member, messageAgentsBundle),
               )
             : entry;
         }),
@@ -26223,6 +27238,189 @@ export const Actions = {
     },
   }),
 
+  getAgentsConfig: defineAction({
+    description:
+      "读取 API 座位的 AGENTS 式配置（传 memberId 返回该成员 IDENTITY/SOUL/USER 全局/AGENTS 全局/AGENTS 成员/MEMORY 六份，不传只返回全局 USER 与 AGENTS 两份），每份带版本号、种子模板、历史版本清单与预计注入 token；Muse 成员不走这套会被拒绝。",
+    request: z.object({
+      memberId: z.number().int().positive().nullable().default(null),
+    }),
+    response: z.object({
+      memberId: z.number().nullable(),
+      docs: z.array(agentsDocSchema),
+    }),
+    async handler(ctx, args) {
+      if (args.memberId === null) {
+        const roster = await loadMembers(ctx);
+        return { memberId: null, docs: await agentsConfigDocs(ctx, null, roster) };
+      }
+      const { member, roster } = await resolveAgentsMember(ctx, args.memberId);
+      return { memberId: member.id, docs: await agentsConfigDocs(ctx, member, roster) };
+    },
+  }),
+
+  saveAgentsConfig: defineAction({
+    description:
+      "保存一份 AGENTS 式配置文档为新版本（expectedVersion 必须等于当前版本，另一端改过时拒绝且本地稿保留；MEMORY 追加传 append=true 记为追加来源），保存后下一次派发按 IDENTITY→SOUL→USER→AGENTS→MEMORY 顺序注入，生图座位保存的成员 AGENTS 附进生图 prompt。",
+    request: z.object({
+      scope: z.enum(["global", "member"]),
+      memberId: z.number().int().positive().nullable().default(null),
+      kind: z.enum(["identity", "soul", "user", "agents", "memory"]),
+      content: z.string().max(20000),
+      expectedVersion: z.number().int().min(0),
+      append: z.boolean().default(false),
+    }),
+    response: z.object({
+      memberId: z.number().nullable(),
+      docs: z.array(agentsDocSchema),
+    }),
+    async handler(ctx, args) {
+      assertAgentsCombination(args.scope, args.kind);
+      const limit = args.kind === "memory" ? 20000 : 12000;
+      if (args.content.length > limit) {
+        throw new Error(`${AGENTS_KIND_LABEL[args.kind]} 超过 ${limit} 字上限，请精简后再保存`);
+      }
+      let member: MemberRow | null = null;
+      let roster = await loadMembers(ctx);
+      if (args.scope === "member") {
+        ({ member, roster } = await resolveAgentsMember(ctx, args.memberId));
+      }
+      const memberId = args.scope === "global" ? 0 : (member?.id ?? 0);
+      const current = await currentAgentsVersion(ctx, args.scope, memberId, args.kind);
+      if (current !== args.expectedVersion) {
+        throw new Error(`配置已变化：你打开时是 v${args.expectedVersion}，当前已是 v${current}（另一端可能改过）。本地编辑稿已保留、这次保存没有生效，请刷新对照后再保存。`);
+      }
+      try {
+        await ctx.db<typeof schema>().insert(schema.agentsConfigVersions).values({
+          scope: args.scope,
+          memberId,
+          kind: args.kind,
+          version: current + 1,
+          content: args.content,
+          source: args.append ? "append" : "save",
+        });
+      } catch {
+        throw new Error("配置刚被另一端保存了新版本，这次保存没有生效；本地编辑稿已保留，请刷新对照后再保存。");
+      }
+      ctx.invalidateQueries();
+      return {
+        memberId: member?.id ?? null,
+        docs: await agentsConfigDocs(ctx, member, roster),
+      };
+    },
+  }),
+
+  rollbackAgentsConfig: defineAction({
+    description:
+      "把一份 AGENTS 式配置回滚到指定历史版本（toVersion=0 恢复种子模板），回滚生成新版本、不删历史；expectedVersion 必须等于当前版本，另一端改过时拒绝。",
+    request: z.object({
+      scope: z.enum(["global", "member"]),
+      memberId: z.number().int().positive().nullable().default(null),
+      kind: z.enum(["identity", "soul", "user", "agents", "memory"]),
+      toVersion: z.number().int().min(0),
+      expectedVersion: z.number().int().min(0),
+    }),
+    response: z.object({
+      memberId: z.number().nullable(),
+      docs: z.array(agentsDocSchema),
+    }),
+    async handler(ctx, args) {
+      assertAgentsCombination(args.scope, args.kind);
+      let member: MemberRow | null = null;
+      let roster = await loadMembers(ctx);
+      if (args.scope === "member") {
+        ({ member, roster } = await resolveAgentsMember(ctx, args.memberId));
+      }
+      const memberId = args.scope === "global" ? 0 : (member?.id ?? 0);
+      const current = await currentAgentsVersion(ctx, args.scope, memberId, args.kind);
+      if (current !== args.expectedVersion) {
+        throw new Error(`配置已变化：你打开时是 v${args.expectedVersion}，当前已是 v${current}，这次回滚没有生效，请刷新看清当前版本后再回滚。`);
+      }
+      if (args.toVersion === current) {
+        throw new Error("已经是这一版了，不用回滚");
+      }
+      let content: string;
+      if (args.toVersion === 0) {
+        content = seedAgentsDoc(args.scope, member, args.kind, roster);
+      } else {
+        const [row] = await ctx.db<typeof schema>().select()
+          .from(schema.agentsConfigVersions)
+          .where(and(
+            eq(schema.agentsConfigVersions.scope, args.scope),
+            eq(schema.agentsConfigVersions.memberId, memberId),
+            eq(schema.agentsConfigVersions.kind, args.kind),
+            eq(schema.agentsConfigVersions.version, args.toVersion),
+          )).limit(1);
+        if (!row) throw new Error(`找不到 v${args.toVersion} 这一版，可能已被清理`);
+        content = row.content;
+      }
+      try {
+        await ctx.db<typeof schema>().insert(schema.agentsConfigVersions).values({
+          scope: args.scope,
+          memberId,
+          kind: args.kind,
+          version: current + 1,
+          content,
+          source: args.toVersion === 0 ? "restore_seed" : "rollback",
+        });
+      } catch {
+        throw new Error("配置刚被另一端保存了新版本，这次回滚没有生效，请刷新后再回滚。");
+      }
+      ctx.invalidateQueries();
+      return {
+        memberId: member?.id ?? null,
+        docs: await agentsConfigDocs(ctx, member, roster),
+      };
+    },
+  }),
+
+  getAgentsConfigVersion: defineAction({
+    description:
+      "读取一份 AGENTS 式配置某个历史版本的全文（version=0 为种子模板），供编辑界面做 diff 对照，不改变当前版本。",
+    request: z.object({
+      scope: z.enum(["global", "member"]),
+      memberId: z.number().int().positive().nullable().default(null),
+      kind: z.enum(["identity", "soul", "user", "agents", "memory"]),
+      version: z.number().int().min(0),
+    }),
+    response: z.object({
+      scope: z.enum(["global", "member"]),
+      memberId: z.number(),
+      kind: z.enum(["identity", "soul", "user", "agents", "memory"]),
+      version: z.number(),
+      content: z.string(),
+      source: z.string(),
+    }),
+    async handler(ctx, args) {
+      assertAgentsCombination(args.scope, args.kind);
+      let member: MemberRow | null = null;
+      let roster = await loadMembers(ctx);
+      if (args.scope === "member") {
+        ({ member, roster } = await resolveAgentsMember(ctx, args.memberId));
+      }
+      const memberId = args.scope === "global" ? 0 : (member?.id ?? 0);
+      if (args.version === 0) {
+        return {
+          scope: args.scope, memberId, kind: args.kind, version: 0,
+          content: seedAgentsDoc(args.scope, member, args.kind, roster),
+          source: "seed",
+        };
+      }
+      const [row] = await ctx.db<typeof schema>().select()
+        .from(schema.agentsConfigVersions)
+        .where(and(
+          eq(schema.agentsConfigVersions.scope, args.scope),
+          eq(schema.agentsConfigVersions.memberId, memberId),
+          eq(schema.agentsConfigVersions.kind, args.kind),
+          eq(schema.agentsConfigVersions.version, args.version),
+        )).limit(1);
+      if (!row) throw new Error(`找不到 v${args.version} 这一版，可能已被清理`);
+      return {
+        scope: args.scope, memberId, kind: args.kind,
+        version: row.version, content: row.content, source: row.source,
+      };
+    },
+  }),
+
   saveDraft: defineAction({
     description:
       "保存一个会话的输入草稿与回复者选择（按会话持久化，切换会话或刷新不丢）。draftRevision 传客户端最后确认的服务端版本作写入条件：与当前版本不一致返回 accepted=false 并带服务端草稿供冲突选择，绝不静默覆盖另一端的新草稿。",
@@ -27442,11 +28640,13 @@ export const Actions = {
               toolsEnabled: existing.toolsEnabled, skillId: existing.skillId ?? null,
               contextScope: existing.contextScope ?? "", attachmentIds: parseTargetIds(existing.attachmentIds ?? "[]"),
               quotes: parseQuotesJson(existing.quotesJson ?? ""), expectedOutput: existing.expectedOutput,
+              modelMemberIds: [...replied],
             }) !== planStepInputFingerprint({
               instruction: step.instruction, modelSelections,
               toolsEnabled: step.toolsEnabled, skillId: resolved?.id ?? null,
               contextScope: values.contextScope, attachmentIds: step.attachmentIds,
               quotes: step.quotes, expectedOutput: step.expectedOutput,
+              modelMemberIds: [...replied],
             });
             // 改输入二选一（第五轮审查）：输入变化（或上一版已改
             // 输入但还没选处置）且有历史成功产出时，必须明确选
@@ -27456,7 +28656,9 @@ export const Actions = {
             const legacyUndecided = !existing.outputMode && (existing.error ?? "").includes("旧产出仍复用");
             const needsOutputChoice = keptReplyIds.length > 0 && (inputChanged || legacyUndecided);
             if (needsOutputChoice && !step.outputMode) {
-              throw new Error(`第 ${index + 1} 步「${step.title}」指令/模型/材料已改且已有成功产出：请先选「保留旧成果，只补未完成成员」或「按新指令重新执行全部成员」，再保存确认`);
+              // 结构化前缀带步骤 ID：前端据此展开该步二选一并保留
+              // 草稿（技能自动解析等前端无法预判的变化也走这里）。
+              throw new Error(`OUTPUT_CHOICE_REQUIRED:${existing.id}:${index + 1} 第 ${index + 1} 步「${step.title}」指令/模型/材料已改且已有成功产出：请先选「保留旧成果，只补未完成成员」或「按新指令重新执行全部成员」，再保存确认`);
             }
             const outputMode = needsOutputChoice ? (step.outputMode as string)
               : inputChanged ? "" : (existing.outputMode ?? "");
@@ -27472,8 +28674,30 @@ export const Actions = {
                   : failedMemberIds.length === 0
                     ? "确认成员的成果已齐全，确认后本步直接结算，不重新调用任何成员"
                     : null;
+            // 可复用执行名单（第六轮审查）：全员重跑清空；保留/
+            // 只补失败时只留仍在名单内且已成功的执行，旧附件不
+            // 再授权。历史名单为空时按已保留成果回填。
+            let effectiveReusableIds: number[] = [];
+            if (!rerunAllMembers) {
+              const priorReusableIds = parseReusableExecutionIds(existing);
+              const candidateExecs = priorReusableIds.length > 0
+                ? await db.select().from(schema.messageExecutions)
+                    .where(inArray(schema.messageExecutions.id, priorReusableIds))
+                : await db.select().from(schema.messageExecutions)
+                    .where(and(
+                      eq(schema.messageExecutions.planStepId, existing.id),
+                      eq(schema.messageExecutions.status, "replied"),
+                    ));
+              effectiveReusableIds = candidateExecs
+                .filter((execution) => execution.status === "replied"
+                  && step.memberIds.includes(execution.memberId)
+                  && (priorReusableIds.length > 0
+                    || (execution.replyMessageId !== null && effectiveKeptReplyIds.includes(execution.replyMessageId))))
+                .map((execution) => execution.id)
+                .sort((a, b) => a - b);
+            }
             statements.push(db.update(schema.planSteps)
-              .set({ ...values, error: reuseNote, outputMode, replyMessageIds: JSON.stringify(effectiveKeptReplyIds), replyMessageId: effectiveKeptReplyIds[effectiveKeptReplyIds.length - 1] ?? null, failedMemberIds: JSON.stringify(effectiveFailedMemberIds) })
+              .set({ ...values, error: reuseNote, outputMode, replyMessageIds: JSON.stringify(effectiveKeptReplyIds), replyMessageId: effectiveKeptReplyIds[effectiveKeptReplyIds.length - 1] ?? null, failedMemberIds: JSON.stringify(effectiveFailedMemberIds), reusableExecutionIds: JSON.stringify(effectiveReusableIds) })
               .where(and(
                 eq(schema.planSteps.id, existing.id),
                 eq(schema.planSteps.planId, plan.id),
@@ -27519,6 +28743,22 @@ export const Actions = {
           : `计划配置已变化：当前已是 v${current?.configVersion ?? currentVersion}（状态 ${current?.status ?? "未知"}），这次保存没有生效，请刷新看清新配置后再编辑确认。`);
       }
       try {
+        // 编辑保存与成果补录并发核对：认领 saving 后重读步骤，
+        // 成果清单/可复用名单在编辑期间变过就中止这次保存（本地
+        // 稿保留），不拿旧名单覆盖刚补录的附件或处置。
+        if (args.steps && existingSteps.length > 0) {
+          const freshExisting = await db.select().from(schema.planSteps)
+            .where(inArray(schema.planSteps.id, existingSteps.map((st) => st.id)));
+          const freshById = new Map(freshExisting.map((st) => [st.id, st]));
+          for (const before of existingSteps) {
+            const fresh = freshById.get(before.id);
+            if (!fresh
+              || (fresh.replyMessageIds ?? "[]") !== (before.replyMessageIds ?? "[]")
+              || (fresh.reusableExecutionIds ?? "[]") !== (before.reusableExecutionIds ?? "[]")) {
+              throw new Error("计划步骤成果刚有新补录（成员后续消息/附件到了），这次保存没有生效；本地编辑稿已保留，请刷新看清最新成果后再保存");
+            }
+          }
+        }
         const [first, ...rest] = statements;
         if (first) await db.batch([first, ...rest]);
         // 材料独立持久引用：提交的材料标到计划/步骤，未绑定且被
@@ -27571,12 +28811,13 @@ export const Actions = {
   }),
 
   controlPlan: defineAction({
-    description: "控制计划：confirm 确认执行与 addBudget 追加预算都必须带 expectedConfigVersion 且与当前版本一致（追加预算递增版本，另一端旧编辑稿不能覆盖新额度；保存中状态期间确认被拦截）、pause 暂停、checkUnknown 只查询派发证据（本地已建/已提交/已回复/结果不明）不推进不重发、resume 按派发证据继续（有未定尝试时不看暂停原因、必须 confirmNotSent=true 才重发，认领未过期不许重试）、cancel 取消、retryStep 按最新名单只补未成功成员（rerunAll 整步重跑）。历史归档步骤不参与任何控制。",
+    description: "控制计划：confirm 确认执行与 addBudget 追加预算都必须带 expectedConfigVersion 且与当前版本一致（追加预算递增版本，另一端旧编辑稿不能覆盖新额度；保存中状态期间确认被拦截）、pause 暂停、checkUnknown 只查询派发证据（本地已建/已提交/已回复/结果不明）不推进不重发、resume 按派发证据继续（有未定尝试时不看暂停原因、必须 confirmNotSent=true 才重发，认领未过期不许重试）、cancel 取消、retryStep 必须带 stepId+stepAttempt+expectedConfigVersion 绑定用户确认的失败步骤与配置版本（旧设备确认不能作用到另一端的新失败步骤），按最新名单只补未成功成员（rerunAll 整步重跑并清空可复用成果名单）；resume 确认未发出时只重试无派发证据成员、已提交/已回复成员不重复调用。历史归档步骤不参与任何控制。",
     privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       planId: z.number().int().positive(),
       action: z.enum(["confirm", "pause", "resume", "cancel", "retryStep", "addBudget", "checkUnknown"]),
       stepId: z.number().int().positive().nullable().default(null),
+      stepAttempt: z.number().int().min(0).nullable().default(null),
       addTokens: z.number().int().min(1000).max(2000000).default(100000),
       rerunAll: z.boolean().default(false),
       expectedConfigVersion: z.number().int().positive().nullable().default(null),
@@ -27588,6 +28829,16 @@ export const Actions = {
       const members = await loadMembers(ctx);
       const [plan] = await db.select().from(schema.planRuns).where(eq(schema.planRuns.id, args.planId)).limit(1);
       if (!plan) throw new Error("找不到这个计划");
+      // 重试/恢复绑定核对（第六轮审查）：请求带了任一绑定字段
+      // 就必须与当前步骤/尝试/配置版本全对上，旧弹窗不能作用
+      // 到另一端推进出的新步骤。
+      const assertStepBinding = (step: PlanStepRow) => {
+        if (args.stepId == null && args.stepAttempt == null && args.expectedConfigVersion == null) return;
+        if (args.stepId !== step.id || args.stepAttempt !== (step.attempt ?? 0)
+          || args.expectedConfigVersion !== (plan.configVersion ?? 1)) {
+          throw new Error("失败步骤或计划配置已在另一端变化，旧确认已作废；请刷新看最新成员与预计消耗后重新确认");
+        }
+      };
       if (args.action === "confirm") {
         const currentVersion = plan.configVersion ?? 1;
         if (args.expectedConfigVersion == null) {
@@ -27623,6 +28874,7 @@ export const Actions = {
         const steps = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
         const unknown = steps.find((st) => st.status === "running");
         if (!unknown) throw new Error("没有正在派发/结果未知的步骤，不用查询");
+        assertStepBinding(unknown);
         const state = await planStepDispatchState(ctx, unknown);
         await db.update(schema.planSteps).set({
           ...(state.userMessageId !== null ? { userMessageId: state.userMessageId } : {}),
@@ -27636,6 +28888,7 @@ export const Actions = {
         const steps = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
         const runningStep = steps.find((st) => st.status === "running");
         if (runningStep) {
+          assertStepBinding(runningStep);
           // 未定尝试决定可否重发，不用暂停原因代替证据：手动
           // 暂停时在途步骤同样要核对。
           const state = await planStepDispatchState(ctx, runningStep);
@@ -27656,7 +28909,69 @@ export const Actions = {
               ? eq(schema.planSteps.requestKey, runningStep.requestKey)
               : isNull(schema.planSteps.requestKey),
           );
-          if (state.needsConfirmNotSent && args.confirmNotSent) {
+          if (state.kind === "partial" && state.needsConfirmNotSent && args.confirmNotSent
+            && state.unverifiedMemberIds.length > 0
+            && (state.submittedMemberIds.length > 0 || state.repliedMemberIds.length > 0)) {
+            // 部分派发（第六轮审查）：只作废无证据成员的本地登记
+            // （释放其预留）并只补派他们；已提交继续等、已回复
+            // 保留，绝不重复调用。步骤保持 running 同一尝试。
+            const [claimedStep] = await db.update(schema.planSteps)
+              .set({ error: null, leaseExpiresAt: new Date(Date.now() + 3 * 60_000), updatedAt: new Date() })
+              .where(stepCasWhere).returning({ id: schema.planSteps.id });
+            if (!claimedStep) throw new Error("这一步状态已在另一端变化（可能已继续或已重发），这次恢复没有生效，请刷新看清状态");
+            if (state.userMessageId !== null) {
+              const staleExecs = await db.select().from(schema.messageExecutions)
+                .where(and(
+                  eq(schema.messageExecutions.userMessageId, state.userMessageId),
+                  inArray(schema.messageExecutions.memberId, state.unverifiedMemberIds),
+                  inArray(schema.messageExecutions.status, ["pending", "processing"]),
+                ));
+              // 只作废每位待核实成员最新一条登记，历史尝试不动。
+              const latestByMember = new Map<number, ExecutionRow>();
+              for (const stale of staleExecs) {
+                const prev = latestByMember.get(stale.memberId);
+                if (!prev || stale.id > prev.id) latestByMember.set(stale.memberId, stale);
+              }
+              for (const stale of latestByMember.values()) {
+                await settleExecution(ctx, stale.id, "cancelled", { error: "部分派发核实：该成员无派发证据，确认未发出后只重试该成员，原登记已作废" });
+              }
+            }
+            await db.update(schema.planRuns).set({ status: "running", pauseReason: "", updatedAt: new Date() })
+              .where(and(eq(schema.planRuns.id, plan.id), inArray(schema.planRuns.status, ["paused", "failed"])));
+            let redispatchResult: { hostStatus: string; budgetBlocked?: boolean } | null = null;
+            if (state.userMessageId !== null) {
+              try {
+                redispatchResult = await redispatchMessage(ctx, {
+                  messageId: state.userMessageId,
+                  onlyMemberIds: state.unverifiedMemberIds,
+                  force: true,
+                });
+              } catch (error) {
+                const detail = error instanceof Error ? error.message : "补派失败";
+                await db.update(schema.planSteps).set({ error: `只补派待核实成员时失败：${detail}`, updatedAt: new Date() })
+                  .where(and(eq(schema.planSteps.id, runningStep.id), eq(schema.planSteps.status, "running")));
+                await pausePlan(ctx, plan.id, "unknown_result");
+                throw new Error(`补派待核实成员失败：${detail}。已提交成员未被重复调用，请查询状态后处理`);
+              }
+              // 补派已回复的执行合并进可复用名单，后续附件据此授权。
+              const freshExecs = await db.select().from(schema.messageExecutions)
+                .where(eq(schema.messageExecutions.userMessageId, state.userMessageId));
+              const mergedReusableIds = [...new Set([
+                ...parseReusableExecutionIds(runningStep),
+                ...freshExecs.filter((e) => e.status === "replied").map((e) => e.id),
+              ])].sort((a, b) => a - b);
+              await db.update(schema.planSteps)
+                .set({ reusableExecutionIds: JSON.stringify(mergedReusableIds), updatedAt: new Date() })
+                .where(and(eq(schema.planSteps.id, runningStep.id), eq(schema.planSteps.status, "running")));
+            }
+            if (redispatchResult?.budgetBlocked) {
+              await db.update(schema.planSteps).set({ error: "补派待核实成员被预算拦截；已提交成员继续等待，追加预算后点继续结算", updatedAt: new Date() })
+                .where(and(eq(schema.planSteps.id, runningStep.id), eq(schema.planSteps.status, "running")));
+              await pausePlan(ctx, plan.id, "budget");
+            } else {
+              await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+            }
+          } else if (state.needsConfirmNotSent && args.confirmNotSent) {
             const [reset] = await db.update(schema.planSteps)
               .set({ status: "pending", error: null, userMessageId: null, leaseExpiresAt: null, updatedAt: new Date() })
               .where(stepCasWhere).returning({ id: schema.planSteps.id });
@@ -27664,7 +28979,13 @@ export const Actions = {
             // 原尝试登记但未派发的执行一并作废，预留释放、不再等它。
             if (state.userMessageId !== null) {
               const staleExecs = await db.select().from(schema.messageExecutions)
-                .where(and(eq(schema.messageExecutions.userMessageId, state.userMessageId), inArray(schema.messageExecutions.status, ["pending", "processing"])));
+                .where(and(
+                  eq(schema.messageExecutions.userMessageId, state.userMessageId),
+                  inArray(schema.messageExecutions.status, ["pending", "processing"]),
+                  ...(state.unverifiedMemberIds.length > 0
+                    ? [inArray(schema.messageExecutions.memberId, state.unverifiedMemberIds)]
+                    : []),
+                ));
               for (const stale of staleExecs) {
                 await settleExecution(ctx, stale.id, "cancelled", { error: "计划恢复时确认原尝试未发出，已作废原登记" });
               }
@@ -27681,8 +29002,11 @@ export const Actions = {
             await db.update(schema.planSteps).set({ status: "pending", error: null, userMessageId: null, updatedAt: new Date() }).where(and(eq(schema.planSteps.id, head.id), eq(schema.planSteps.status, "failed")));
           }
         }
-        await db.update(schema.planRuns).set({ status: "running", pauseReason: "", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), inArray(schema.planRuns.status, ["paused", "failed"])));
-        await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+        const [planNow] = await db.select({ status: schema.planRuns.status }).from(schema.planRuns).where(eq(schema.planRuns.id, plan.id)).limit(1);
+        if (planNow?.status === "paused" || planNow?.status === "failed") {
+          await db.update(schema.planRuns).set({ status: "running", pauseReason: "", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), inArray(schema.planRuns.status, ["paused", "failed"])));
+          await advancePlans(ctx).catch(backgroundError("计划推进", 0));
+        }
       } else if (args.action === "cancel") {
         if (plan.status === "done" || plan.status === "cancelled") throw new Error("已结束或已取消的计划不能再取消");
         const steps = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
@@ -27709,15 +29033,33 @@ export const Actions = {
           .where(and(eq(schema.planSteps.planId, plan.id), isNull(schema.planSteps.archivedAt), inArray(schema.planSteps.status, ["draft","pending","running","failed"])));
       } else if (args.action === "retryStep") {
         if (!["paused", "running", "failed", "draft"].includes(plan.status)) throw new Error("这个计划当前状态不能重试步骤");
+        if (plan.savingToken) throw new Error(plan.savingLeaseExpiresAt && plan.savingLeaseExpiresAt.getTime() > Date.now()
+          ? "计划正在另一端编辑保存中，请稍后刷新看最新失败步骤再重试"
+          : "上次计划保存中断未发布：请打开编辑计划核对后重新保存发布，再重试步骤");
+        // 重试绑定（第六轮审查）：必须带确认时看到的 stepId +
+        // attempt + expectedConfigVersion，缺一拒绝；旧设备确认
+        // 不能重跑另一端推进出的新失败步骤。
+        if (args.stepId == null || args.stepAttempt == null || args.expectedConfigVersion == null) {
+          throw new Error("重试必须绑定确认的步骤（stepId + stepAttempt + expectedConfigVersion），请刷新看最新成员与预计消耗后重新确认");
+        }
+        if (args.expectedConfigVersion !== (plan.configVersion ?? 1)) {
+          throw new Error(`计划配置已变化：你确认的是 v${args.expectedConfigVersion}，当前已是 v${plan.configVersion ?? 1}，这次重试没有生效；请刷新看最新成员与预计消耗后重新确认`);
+        }
         const steps = effectivePlanSteps(await db.select().from(schema.planSteps).where(eq(schema.planSteps.planId, plan.id)));
-        const target = args.stepId !== null ? steps.find((st) => st.id === args.stepId) : steps.find((st) => st.status === "failed");
-        if (!target || target.status !== "failed") throw new Error("没有可重试的失败步骤");
+        const target = steps.find((st) => st.id === args.stepId);
+        if (!target || target.status !== "failed" || (target.attempt ?? 0) !== args.stepAttempt) {
+          throw new Error("失败步骤已在另一端变化（可能已重试或已推进到下一步），旧确认已作废；请刷新看最新成员与预计消耗后重新确认");
+        }
         const head = steps.find((st) => st.status !== "done" && st.status !== "skipped");
         if (head && head.id !== target.id) throw new Error(`请先重试第 ${head.stepIndex} 步「${head.title}」，计划按顺序推进，不能跳步`);
         const [claimedStep] = await db.update(schema.planSteps).set({
           status: "pending", error: null, userMessageId: null, updatedAt: new Date(),
-          ...(args.rerunAll ? { replyMessageId: null, replyMessageIds: "[]", failedMemberIds: "[]" } : {}),
-        }).where(and(eq(schema.planSteps.id, target.id), eq(schema.planSteps.status, "failed"))).returning({ id: schema.planSteps.id });
+          ...(args.rerunAll ? { replyMessageId: null, replyMessageIds: "[]", failedMemberIds: "[]", reusableExecutionIds: "[]", outputMode: "rerun" } : {}),
+        }).where(and(
+          eq(schema.planSteps.id, target.id),
+          eq(schema.planSteps.status, "failed"),
+          eq(schema.planSteps.attempt, target.attempt ?? 0),
+        )).returning({ id: schema.planSteps.id });
         if (!claimedStep) throw new Error("没有可重试的失败步骤");
         await db.update(schema.planRuns).set({ status: "running", pauseReason: "", updatedAt: new Date() }).where(and(eq(schema.planRuns.id, plan.id), inArray(schema.planRuns.status, ["paused", "running", "failed", "draft"])));
         await advancePlans(ctx).catch(backgroundError("计划推进", 0));

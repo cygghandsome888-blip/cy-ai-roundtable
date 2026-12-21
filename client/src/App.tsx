@@ -3884,6 +3884,7 @@ function MemberCard({
   onEditMember,
   onSoul,
   onIdentityDoc,
+  onAgentsConfig,
   onVm,
   onPickModel,
 }: {
@@ -3892,6 +3893,7 @@ function MemberCard({
   onEditMember: (member: Member) => void;
   onSoul: (member: Member) => void;
   onIdentityDoc: (member: Member) => void;
+  onAgentsConfig: (member: Member | null) => void;
   onVm: (member: Member) => void;
   onPickModel: (member: Member) => void;
 }) {
@@ -4054,6 +4056,19 @@ function MemberCard({
         >
           能力与模型
         </button>
+        {member.providerType !== "muse" ? (
+          <button
+            type="button"
+            aria-label={`编辑 ${vendorName(member)} 的 AGENTS 配置，${member.agentsConfigSaved ? "已有自定义版" : "种子模板"}`}
+            onClick={() => onAgentsConfig(member)}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-full py-2 text-[13px] font-medium text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
+          >
+            AGENTS 配置
+            {member.agentsConfigSaved && (
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden="true" />
+            )}
+          </button>
+        ) : (<>
         <button
           type="button"
           aria-label={`编辑 ${vendorName(member)} 的灵魂与角色，${soulSyncLabel(member, HUB_CONNECTED)}`}
@@ -4076,6 +4091,7 @@ function MemberCard({
             <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden="true" />
           )}
         </button>
+        </>)}
       </div>
     </article>
   );
@@ -5427,6 +5443,393 @@ function IdentityDocSheet({
   );
 }
 
+// ---- AGENTS 式配置（API 座位专属）----
+// 参照 Muse 运行文件体系：IDENTITY/SOUL/USER（全局）/AGENTS
+// （全局+成员）/MEMORY 五件套，派发按固定顺序注入。全部带版本
+// 号、diff、回滚；编辑界面显示各自与合计预计注入 token。Muse
+// 成员有自己的运行文件，不走这套（继续用身份文档）。
+type AgentsDocItem = ApiResponse<typeof api, "getAgentsConfig">["docs"][number];
+const AGENTS_MEMORY_CAP = 1500;
+function estimateConfigTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (
+      (code >= 0x3400 && code <= 0x9fff) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0xac00 && code <= 0xd7af)
+    ) cjk += 1;
+    else other += 1;
+  }
+  return Math.ceil(cjk * 0.8 + other / 4);
+}
+function stripConfigCommentsClient(text: string): string {
+  return text
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+// 与服务端注入口径一致的预计注入 token（草稿实时估算）：注释不
+// 注入；MEMORY 超上限只带最近部分；生图座位只有保存过的成员
+// AGENTS 进 prompt（种子模板未保存时为 0，改过草稿按保存后估算）。
+function agentsInjectedEstimate(
+  doc: AgentsDocItem,
+  draft: string,
+  imageSeat: boolean,
+): { tokens: number; truncated: boolean } {
+  const stripped = stripConfigCommentsClient(draft);
+  if (!stripped) return { tokens: 0, truncated: false };
+  if (imageSeat) {
+    if (doc.scope !== "member" || doc.kind !== "agents") return { tokens: 0, truncated: false };
+    if (doc.version === 0 && draft === doc.content) return { tokens: 0, truncated: false };
+    return { tokens: estimateConfigTokens(stripped), truncated: false };
+  }
+  const estimated = estimateConfigTokens(stripped);
+  if (doc.kind === "memory" && estimated > AGENTS_MEMORY_CAP) {
+    return { tokens: AGENTS_MEMORY_CAP, truncated: true };
+  }
+  return { tokens: estimated, truncated: false };
+}
+function agentsDocKey(doc: AgentsDocItem): string {
+  return `${doc.scope}:${doc.kind}`;
+}
+function agentsSourceLabel(source: string): string {
+  return source === "seed" ? "种子模板"
+    : source === "append" ? "追加记忆"
+    : source === "rollback" ? "回滚生成"
+    : source === "restore_seed" ? "恢复种子"
+    : "保存";
+}
+// 行级 diff（LCS）：历史版本与当前草稿对照，新增/删除行着色。
+function diffConfigLines(before: string, after: string): { kind: "same" | "add" | "del"; text: string }[] {
+  const a = before.split("\n");
+  const b = after.split("\n");
+  if (a.length > 600 || b.length > 600) {
+    const aSet = new Set(a);
+    const bSet = new Set(b);
+    return [
+      ...a.filter((line) => !bSet.has(line)).map((text) => ({ kind: "del" as const, text })),
+      ...b.filter((line) => !aSet.has(line)).map((text) => ({ kind: "add" as const, text })),
+    ];
+  }
+  const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i -= 1) {
+    for (let j = b.length - 1; j >= 0; j -= 1) {
+      dp[i]![j] = a[i] === b[j] ? (dp[i + 1]![j + 1] ?? 0) + 1 : Math.max(dp[i + 1]![j] ?? 0, dp[i]![j + 1] ?? 0);
+    }
+  }
+  const rows: { kind: "same" | "add" | "del"; text: string }[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { rows.push({ kind: "same", text: a[i] ?? "" }); i += 1; j += 1; }
+    else if ((dp[i + 1]![j] ?? 0) >= (dp[i]![j + 1] ?? 0)) { rows.push({ kind: "del", text: a[i] ?? "" }); i += 1; }
+    else { rows.push({ kind: "add", text: b[j] ?? "" }); j += 1; }
+  }
+  while (i < a.length) { rows.push({ kind: "del", text: a[i] ?? "" }); i += 1; }
+  while (j < b.length) { rows.push({ kind: "add", text: b[j] ?? "" }); j += 1; }
+  return rows;
+}
+
+function AgentsConfigSheet({
+  member,
+  onClose,
+}: {
+  member: Member | null;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const queryKey = ["agentsConfig", member?.id ?? 0] as const;
+  const config = useQuery({
+    queryKey,
+    queryFn: () => api.getAgentsConfig({ memberId: member?.id ?? null }),
+  });
+  const docs = config.data?.docs ?? [];
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [error, setError] = useState("");
+  const [savedNote, setSavedNote] = useState("");
+  const [memoryEntry, setMemoryEntry] = useState("");
+  const [diffVersion, setDiffVersion] = useState<number | null>(null);
+  const [diffContent, setDiffContent] = useState<string | null>(null);
+  const imageSeat = member !== null && isImageMember(member);
+  const active = docs.find((doc) => agentsDocKey(doc) === activeKey) ?? docs[0] ?? null;
+  const draftOf = (doc: AgentsDocItem) => drafts[agentsDocKey(doc)] ?? doc.content;
+  const totalInjected = docs.reduce(
+    (sum, doc) => sum + agentsInjectedEstimate(doc, draftOf(doc), imageSeat).tokens,
+    0,
+  );
+  const applyDocs = (result: { docs: AgentsDocItem[] }, key: string, note: string) => {
+    queryClient.setQueryData(queryKey, { memberId: member?.id ?? null, docs: result.docs });
+    setDrafts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setDiffVersion(null);
+    setDiffContent(null);
+    setSavedNote(note);
+    setError("");
+    void queryClient.invalidateQueries({ queryKey: ["roundtable"] });
+  };
+  const save = useMutation({
+    mutationFn: (input: { doc: AgentsDocItem; content: string; append: boolean }) =>
+      api.saveAgentsConfig({
+        scope: input.doc.scope,
+        memberId: input.doc.scope === "member" ? (member?.id ?? null) : null,
+        kind: input.doc.kind,
+        content: input.content,
+        expectedVersion: input.doc.version,
+        append: input.append,
+      }),
+    onSuccess: (result, input) =>
+      applyDocs(result, agentsDocKey(input.doc), `已保存 ${input.doc.label} 为新版本，下次派发即按新版注入。`),
+    onError: (mutationError) =>
+      setError(humanizeError(mutationError, "没保存上，本地编辑稿已保留，请再试一次")),
+  });
+  const rollback = useMutation({
+    mutationFn: (input: { doc: AgentsDocItem; toVersion: number }) =>
+      api.rollbackAgentsConfig({
+        scope: input.doc.scope,
+        memberId: input.doc.scope === "member" ? (member?.id ?? null) : null,
+        kind: input.doc.kind,
+        toVersion: input.toVersion,
+        expectedVersion: input.doc.version,
+      }),
+    onSuccess: (result, input) =>
+      applyDocs(result, agentsDocKey(input.doc), input.toVersion === 0
+        ? `已恢复 ${input.doc.label} 初始模板（生成新版本，历史保留）。`
+        : `已回滚 ${input.doc.label} 到 v${input.toVersion} 的内容（生成新版本，历史保留）。`),
+    onError: (mutationError) =>
+      setError(humanizeError(mutationError, "没回滚上，本地编辑稿已保留，请再试一次")),
+  });
+  const loadDiff = useMutation({
+    mutationFn: (input: { doc: AgentsDocItem; version: number }) =>
+      api.getAgentsConfigVersion({
+        scope: input.doc.scope,
+        memberId: input.doc.scope === "member" ? (member?.id ?? null) : null,
+        kind: input.doc.kind,
+        version: input.version,
+      }),
+    onSuccess: (result, input) => {
+      setDiffVersion(input.version);
+      setDiffContent(result.content);
+      setError("");
+    },
+    onError: (mutationError) =>
+      setError(humanizeError(mutationError, "历史版本没读出来，请再试一次")),
+  });
+  const title = member ? `${vendorName(member)} · AGENTS 配置` : "全局 AGENTS 配置";
+  return (
+    <SheetShell label={title} onClose={onClose}>
+      <div className="flex items-center gap-3">
+        {member && <Avatar member={member} size={44} />}
+        <div className="min-w-0">
+          <h2 className="font-display truncate text-xl font-semibold">{title}</h2>
+          <p className="text-sm text-[var(--dim)]">
+            {member
+              ? imageSeat
+                ? "生图座位：只有保存过的成员 AGENTS.md（提示词规矩）附进生图 prompt，其余文档不进画面"
+                : "每次派发按 IDENTITY → SOUL → USER → AGENTS → MEMORY 顺序注入 system 固定前缀"
+              : "USER.md 与全局 AGENTS.md 全员共用，派发时并入每位 API 成员的配置"}
+            {docs.length > 0 ? ` · 合计预计注入约 ${totalInjected} token` : ""}
+          </p>
+        </div>
+        <button
+          type="button"
+          aria-label="关闭 AGENTS 配置编辑"
+          onClick={onClose}
+          className="ml-auto flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
+        >
+          <CloseIcon />
+        </button>
+      </div>
+      {config.isPending && <p className="mt-6 text-sm text-[var(--dim)]">正在读取配置…</p>}
+      {config.isError && (
+        <div className="mt-6">
+          <p role="alert" className="text-sm text-[var(--danger)]">
+            {humanizeError(config.error, "配置没读出来")}
+          </p>
+          <button type="button" aria-label="重试读取 AGENTS 配置" onClick={() => void config.refetch()} className={`${ghostBtnClass} mt-3 px-5`}>
+            重试
+          </button>
+        </div>
+      )}
+      {docs.length > 0 && (
+        <div className="mt-5 flex flex-wrap gap-1.5" role="tablist" aria-label="配置文件">
+          {docs.map((doc) => {
+            const estimate = agentsInjectedEstimate(doc, draftOf(doc), imageSeat);
+            const selected = active !== null && agentsDocKey(doc) === agentsDocKey(active);
+            return (
+              <button
+                key={agentsDocKey(doc)}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-label={`编辑 ${doc.label}，当前 v${doc.version}${doc.version === 0 ? " 种子模板" : ""}，预计注入约 ${estimate.tokens} token`}
+                onClick={() => { setActiveKey(agentsDocKey(doc)); setDiffVersion(null); setDiffContent(null); setError(""); setSavedNote(""); }}
+                className={`rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors ${selected ? "bg-[var(--text)] text-[var(--bg)]" : "bg-[var(--surface-alt)] text-[var(--dim)] hover:text-[var(--text)]"}`}
+              >
+                {doc.label} v{doc.version}
+                <span className="opacity-70"> · ~{estimate.tokens}</span>
+                {drafts[agentsDocKey(doc)] !== undefined && drafts[agentsDocKey(doc)] !== doc.content ? " ·" : ""}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {active && (() => {
+        const draft = draftOf(active);
+        const dirty = draft !== active.content;
+        const estimate = agentsInjectedEstimate(active, draft, imageSeat);
+        const strippedTokens = estimateConfigTokens(stripConfigCommentsClient(draft));
+        const busy = save.isPending || rollback.isPending;
+        return (
+          <div className="mt-4">
+            <p className="text-sm leading-relaxed text-[var(--dim)]">
+              {active.label} · {active.version === 0 ? "v0 种子模板（还没保存过）" : `v${active.version}（${agentsSourceLabel(active.source)}）`}
+              {active.updatedAt ? ` · 更新于 ${formatDateTime(active.updatedAt)}` : ""}
+              {` · 全文约 ${strippedTokens} token · 预计注入约 ${estimate.tokens} token`}
+              {active.kind === "memory" ? `（注入上限 ${AGENTS_MEMORY_CAP}，超限只带最近部分并明示截断${estimate.truncated ? "，当前已超限" : ""}）` : ""}
+              {imageSeat && active.scope === "global" ? "。全局文档不进生图 prompt。" : ""}
+              {imageSeat && active.scope === "member" && active.kind !== "agents" ? "。这份文档不进生图 prompt，只作配置留档。" : ""}
+              {imageSeat && active.scope === "member" && active.kind === "agents" && active.version === 0 && !dirty ? "。种子模板不注入，保存后才附进生图 prompt。" : ""}
+              {" "}HTML 注释是填写说明，不注入、不烧 token。
+            </p>
+            <label htmlFor="agents-config-text" className={`${labelClass} mt-4`}>
+              {active.label}（Markdown）
+            </label>
+            <textarea
+              id="agents-config-text"
+              {...FIELDS.saveAgentsConfig.content}
+              aria-label={`${active.label} 内容`}
+              className={`${inputClass} min-h-[260px] font-mono text-[13px] leading-relaxed`}
+              value={draft}
+              onChange={(event) => setDrafts((prev) => ({ ...prev, [agentsDocKey(active)]: event.target.value }))}
+            />
+            {active.kind === "memory" && (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <input
+                  aria-label="追加一条长期记忆"
+                  className={`${inputClass} min-w-0 flex-1`}
+                  placeholder="追加一条记忆：结论、偏好、踩过的坑…"
+                  value={memoryEntry}
+                  onChange={(event) => setMemoryEntry(event.target.value)}
+                />
+                <button
+                  type="button"
+                  aria-label="追加记忆并保存为新版本"
+                  disabled={busy || !memoryEntry.trim()}
+                  onClick={() => {
+                    const stamp = new Date().toISOString().slice(0, 10);
+                    const base = draft.trimEnd();
+                    const content = `${base}${base ? "\n" : ""}- ${stamp} ${memoryEntry.trim()}\n`;
+                    save.mutate({ doc: active, content, append: true }, { onSuccess: () => setMemoryEntry("") });
+                  }}
+                  className={`${ghostBtnClass} shrink-0 px-4 disabled:opacity-50`}
+                >
+                  追加一条记忆
+                </button>
+              </div>
+            )}
+            {error && <p role="alert" className="mt-2 text-sm text-[var(--danger)]">{error}</p>}
+            {savedNote && <p className="mt-2 text-sm text-[var(--online)]">{savedNote}</p>}
+            <div className="mt-4 flex flex-wrap gap-3">
+              <button
+                type="button"
+                aria-label={`保存 ${active.label} 为新版本`}
+                disabled={busy || !dirty}
+                onClick={() => save.mutate({ doc: active, content: draft, append: false })}
+                className={`${primaryBtnClass} flex-1 disabled:opacity-50`}
+              >
+                {save.isPending ? "保存中…" : dirty ? `保存为 v${active.version + 1}` : "已是最新版"}
+              </button>
+              <button
+                type="button"
+                aria-label={`恢复 ${active.label} 初始模板`}
+                disabled={busy || active.version === 0}
+                onClick={() => rollback.mutate({ doc: active, toVersion: 0 })}
+                className={`${ghostBtnClass} flex-1 disabled:opacity-50`}
+              >
+                恢复初始模板
+              </button>
+              <button type="button" onClick={onClose} className={`${ghostBtnClass} flex-1`}>
+                关闭
+              </button>
+            </div>
+            <h3 className="mt-6 text-sm font-semibold">历史版本</h3>
+            <ul className="mt-2 divide-y divide-[var(--border)]">
+              {[...active.versions].sort((a, b) => b.version - a.version).map((version) => (
+                <li key={version.version} className="flex flex-wrap items-center gap-2 py-2 text-[13px]">
+                  <span className="font-medium">v{version.version}</span>
+                  <span className="text-[var(--dim)]">
+                    {agentsSourceLabel(version.source)} · {version.chars} 字
+                    {version.createdAt ? ` · ${formatDateTime(version.createdAt)}` : ""}
+                    {version.version === active.version ? " · 当前版" : ""}
+                  </span>
+                  <span className="ml-auto flex gap-2">
+                    <button
+                      type="button"
+                      aria-label={`查看 ${active.label} v${version.version} 与当前草稿的差异`}
+                      disabled={loadDiff.isPending}
+                      onClick={() => loadDiff.mutate({ doc: active, version: version.version })}
+                      className="rounded-full border border-[var(--border)] px-3 py-1 text-[13px] disabled:opacity-50"
+                    >
+                      看 diff
+                    </button>
+                    {version.version !== active.version && (
+                      <button
+                        type="button"
+                        aria-label={`回滚 ${active.label} 到 v${version.version}`}
+                        disabled={busy}
+                        onClick={() => rollback.mutate({ doc: active, toVersion: version.version })}
+                        className="rounded-full border border-[var(--border)] px-3 py-1 text-[13px] disabled:opacity-50"
+                      >
+                        回滚到此版
+                      </button>
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {diffVersion !== null && diffContent !== null && (
+              <div className="mt-3">
+                <div className="flex items-center gap-2">
+                  <h4 className="text-[13px] font-semibold">
+                    diff：v{diffVersion} → 当前{dirty ? "草稿" : `v${active.version}`}
+                  </h4>
+                  <button
+                    type="button"
+                    aria-label="收起 diff"
+                    onClick={() => { setDiffVersion(null); setDiffContent(null); }}
+                    className="ml-auto rounded-full border border-[var(--border)] px-3 py-1 text-[13px]"
+                  >
+                    收起
+                  </button>
+                </div>
+                <pre aria-label={`${active.label} 版本差异`} className="mt-2 max-h-[320px] overflow-auto rounded-xl bg-[var(--surface-alt)] px-3 py-2 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap">
+                  {diffConfigLines(diffContent, draft).map((row, index) => (
+                    <div
+                      key={index}
+                      className={row.kind === "add" ? "text-[var(--online)]" : row.kind === "del" ? "text-[var(--danger)]" : "text-[var(--dim)]"}
+                    >
+                      {row.kind === "add" ? "+ " : row.kind === "del" ? "- " : "  "}{row.text || " "}
+                    </div>
+                  ))}
+                </pre>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+    </SheetShell>
+  );
+}
+
 // Hub 直连设置：地址预填用户已开启的 Tailscale Funnel 地址，管理员
 // 密码只输入一次（服务端加密保存、永不回显）。接通后 @ Muse 成员
 // 直达 Hub，审批/额度/灵魂/任务全部直连同步，不再经总管传话。
@@ -6235,6 +6638,7 @@ function ConsoleView({
   onEditMember,
   onSoul,
   onIdentityDoc,
+  onAgentsConfig,
   onVm,
   onPickModel,
   onUsePipeline,
@@ -6250,6 +6654,7 @@ function ConsoleView({
   onEditMember: (member: Member) => void;
   onSoul: (member: Member) => void;
   onIdentityDoc: (member: Member) => void;
+  onAgentsConfig: (member: Member | null) => void;
   onVm: (member: Member) => void;
   onPickModel: (member: Member) => void;
   onUsePipeline: (skill: Skill) => void;
@@ -6299,6 +6704,28 @@ function ConsoleView({
           <SearchKeyCard toolConfig={toolConfig} />
         </div>
 
+        <section
+          aria-label="全局 AGENTS 配置"
+          className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-3xl border border-[var(--border)] bg-[var(--surface)] px-5 py-4"
+        >
+          <div className="min-w-0 flex-1">
+            <h3 className="text-[15px] font-semibold">全局 AGENTS 配置</h3>
+            <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">
+              USER.md（关于你的共用背景）与全局 AGENTS.md（全员共用规矩），
+              派发时并入每位 API 成员的 IDENTITY/SOUL/AGENTS/MEMORY。
+              带版本号、diff 与回滚，编辑时显示预计注入 token。
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="编辑全局 AGENTS 配置"
+            onClick={() => onAgentsConfig(null)}
+            className="shrink-0 rounded-full border border-[var(--border)] px-4 py-2 text-sm font-medium transition-colors hover:bg-[var(--surface-alt)]"
+          >
+            编辑全局配置
+          </button>
+        </section>
+
         <div className="mt-4">
           <SkillsCard skills={skills} onUsePipeline={onUsePipeline} />
         </div>
@@ -6320,6 +6747,7 @@ function ConsoleView({
                 onEditMember={onEditMember}
                 onSoul={onSoul}
                 onIdentityDoc={onIdentityDoc}
+                onAgentsConfig={onAgentsConfig}
                 onVm={onVm}
                 onPickModel={onPickModel}
               />
@@ -8683,13 +9111,15 @@ function AssemblyView({ assembly }: { assembly: Assembly }) {
             ? ` · 原生多轮 ${assembly.nativeRoleCount} 条`
             : ""}
           {assembly.skillName ? ` · 技能「${assembly.skillName}」` : ""}
-          {assembly.identityDocMode === "full"
-            ? ` · 身份文档完整带上（${assembly.identityDocChars} 字）`
-            : assembly.identityDocMode === "omitted"
-              ? " · 身份文档已在首次派发，本次不重复"
-              : assembly.identityDocMode === "minimal"
-                ? " · 身份文档仅一句话提醒（仅问题档）"
-                : ""}
+          {assembly.agentsConfigSummary
+            ? ` · AGENTS 配置完整带上（${assembly.agentsConfigSummary} · 约 ${assembly.identityDocTokens} token）`
+            : assembly.identityDocMode === "full"
+              ? ` · 身份文档完整带上（${assembly.identityDocChars} 字）`
+              : assembly.identityDocMode === "omitted"
+                ? " · 身份文档已在首次派发，本次不重复"
+                : assembly.identityDocMode === "minimal"
+                  ? " · 身份文档仅一句话提醒（仅问题档）"
+                  : ""}
         </span>
         <ExpandToggle
           expanded={open}
@@ -8988,7 +9418,7 @@ function ContextSheet({
               原文 {context.assembledMessageCount} 条 ~
               {formatTokens(context.assembledOriginalTokens)}
               {context.assembledIdentityTokens > 0
-                ? ` + 身份文档 ~${formatTokens(context.assembledIdentityTokens)}`
+                ? ` + 配置/身份文档 ~${formatTokens(context.assembledIdentityTokens)}`
                 : ""}
               {context.summaryEstimatedTokens > 0
                 ? ` + 摘要 ~${formatTokens(context.summaryEstimatedTokens)}`
@@ -9101,7 +9531,7 @@ function ContextSheet({
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
           <span className="text-sm text-[var(--dim)]">
             {context.assemblyMode === "ledger"
-              ? `账本已接管：每位成员只发身份文档 + 背景/置顶 + 摘要 + 自己预算内最近原文${context.ledgerOmittedCount > 0 ? `（本会话更早 ${context.ledgerOmittedCount} 条由摘要+索引覆盖，需要原文可回读）` : ""}，引用整条带上。`
+              ? `账本已接管：每位成员只发 AGENTS 配置/身份文档 + 背景/置顶 + 摘要 + 自己预算内最近原文${context.ledgerOmittedCount > 0 ? `（本会话更早 ${context.ledgerOmittedCount} 条由摘要+索引覆盖，需要原文可回读）` : ""}，引用整条带上。`
               : "当前是旧组装：每次发摘要后全部原文。账本与摘要都保留。"}
           </span>
           <button
@@ -9591,6 +10021,9 @@ export function App() {
   const [soulMember, setSoulMember] = useState<Member | null>(null);
   const [identityDocMember, setIdentityDocMember] =
     useState<Member | null>(null);
+  // AGENTS 配置编辑：member=null 是全局配置（USER+全局 AGENTS）。
+  const [agentsConfigTarget, setAgentsConfigTarget] =
+    useState<{ member: Member | null } | null>(null);
   const [modelPicker, setModelPicker] = useState<{
     member: Member;
     sessionId: number | null;
@@ -9612,7 +10045,11 @@ export function App() {
   // 会话预算输入绑定会话 ID（第四轮审查 P2）：切换会话自动关闭，
   // 不会把 A 会话填的值保存给 B 会话。
   const [costBudgetDraft, setCostBudgetDraft] = useState<{ sessionId: number; value: string } | null>(null);
-  const [rerunConfirmPlanId, setRerunConfirmPlanId] = useState<number | null>(null);
+  // 整步重跑确认绑定快照（第六轮审查）：步骤/尝试/配置版本任一
+  // 变化自动关闭旧确认，旧弹窗不能作用到新失败步骤。
+  const [rerunConfirm, setRerunConfirm] = useState<{
+    planId: number; stepId: number; attempt: number; configVersion: number;
+  } | null>(null);
   // 排队回执前本地行（审查 11）：收到服务端回执才标已排队，
   // 失败行单独保留原文/引用/成员，可重试或复制回输入框。
   const [localQueueRows, setLocalQueueRows] = useState<{
@@ -11898,6 +12335,16 @@ export function App() {
   useEffect(() => {
     if (!sendNotice) return;
     const timer = window.setTimeout(() => setSendNotice(""), 5000);
+  useEffect(() => {
+    if (!rerunConfirm) return;
+    const plan = (state.data?.plans ?? []).find((item) => item.id === rerunConfirm.planId);
+    const step = plan?.steps.find((item) => item.id === rerunConfirm.stepId);
+    if (!plan || !step || step.status !== "failed" || step.attempt !== rerunConfirm.attempt
+      || plan.configVersion !== rerunConfirm.configVersion) {
+      setRerunConfirm(null);
+      setSendNotice("失败步骤已变化，旧的重跑确认已关闭；请看最新成员与预计消耗重新确认。");
+    }
+  }, [rerunConfirm, state.data?.plans]);
     return () => window.clearTimeout(timer);
   }, [sendNotice]);
 
@@ -11923,7 +12370,7 @@ const createPlan = useMutation({
   onError: (error) => setSendError(humanizeError(error, "计划没生成，请再试一次")),
 });
 const controlPlan = useMutation({
-  mutationFn: (args: { planId: number; action: "confirm" | "pause" | "resume" | "cancel" | "retryStep" | "addBudget" | "checkUnknown"; stepId?: number | null; rerunAll?: boolean; expectedConfigVersion?: number | null; confirmNotSent?: boolean }) => api.controlPlan(args),
+  mutationFn: (args: { planId: number; action: "confirm" | "pause" | "resume" | "cancel" | "retryStep" | "addBudget" | "checkUnknown"; stepId?: number | null; stepAttempt?: number | null; rerunAll?: boolean; expectedConfigVersion?: number | null; confirmNotSent?: boolean }) => api.controlPlan(args),
   onSuccess: (_r, args) => { setSendNotice(args.action === "confirm" ? "计划已确认，开始执行。" : args.action === "pause" ? "计划已暂停后续步骤；上游已开始的仍可能计费。" : args.action === "resume" ? "计划已继续执行。" : args.action === "addBudget" ? "计划预算已追加（未自动执行，点「继续」恢复）。" : args.action === "cancel" ? "计划已取消；已发出的外部操作与费用不会回滚。" : args.action === "checkUnknown" ? "已查询派发状态，见计划卡说明。" : "计划已更新。"); void invalidate(); },
   onError: (error) => setSendError(humanizeError(error, "计划操作没成功")),
 });
@@ -13348,6 +13795,7 @@ return true;
             onEditMember={(member) => openMemberEditor(member)}
             onSoul={(member) => setSoulMember(member)}
             onIdentityDoc={(member) => setIdentityDocMember(member)}
+            onAgentsConfig={(member) => setAgentsConfigTarget({ member })}
             onVm={(member) => setVmMember(member)}
             onPickModel={(member) => setModelPicker({ member, sessionId: null })}
             onUsePipeline={(skill) => usePipelineTemplate(skill)}
@@ -15197,9 +15645,26 @@ return true;
                         {plan.status === "running" && <button type="button" aria-label="暂停计划后续步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "pause" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">暂停后续</button>}
                         {(plan.status === "paused" || plan.status === "failed") && (plan.pauseReason === "unknown_result" || plan.steps.some((st) => st.status === "running")) && (
                           <>
-                            <button type="button" aria-label="查询未知派发状态，只查询不推进" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "checkUnknown" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">查询状态</button>
-                            <button type="button" aria-label="按派发证据继续计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "resume" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">继续</button>
-                            <button type="button" aria-label="确认未发出后重试计划步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "resume", confirmNotSent: true })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">确认未发出后重试</button>
+                            {(() => {
+                              const runningStep = plan.steps.find((st) => st.status === "running");
+                              const binding = runningStep
+                                ? { stepId: runningStep.id, stepAttempt: runningStep.attempt, expectedConfigVersion: plan.configVersion }
+                                : {};
+                              const unverifiedNames = (runningStep?.unverifiedMemberIds ?? [])
+                                .map((id) => (state.data?.members ?? []).find((m) => m.id === id))
+                                .filter(Boolean)
+                                .map((m) => vendorName(m as Member));
+                              return (<>
+                            {unverifiedNames.length > 0 && (
+                              <span role="status" className="w-full text-[13px] leading-relaxed text-[var(--warn)]">
+                                待核实成员：{unverifiedNames.join("、")}（无派发证据）。确认未发出后只重试{unverifiedNames.join("、")}，已提交/已回复成员不重复调用。
+                              </span>
+                            )}
+                            <button type="button" aria-label="查询未知派发状态，只查询不推进" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "checkUnknown", ...binding })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">查询状态</button>
+                            <button type="button" aria-label="按派发证据继续计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "resume", ...binding })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">继续</button>
+                            <button type="button" aria-label="确认未发出后重试计划步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "resume", confirmNotSent: true, ...binding })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">确认未发出后重试</button>
+                              </>);
+                            })()}
                           </>
                         )}
                         {(plan.status === "paused" || plan.status === "failed") && plan.pauseReason !== "unknown_result" && !plan.steps.some((st) => st.status === "running") && (
@@ -15216,16 +15681,17 @@ return true;
                           const hasSuccess = (failedStep?.replyMessageIds.length ?? 0) > 0;
                           return (
                           <>
-                            <button type="button" aria-label="只重试失败成员" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "retryStep" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">只重试失败成员</button>
-                            <button type="button" aria-label="整步重跑失败步骤" disabled={controlPlan.isPending} onClick={() => {
-                              if (hasSuccess) setRerunConfirmPlanId(plan.id);
-                              else controlPlan.mutate({ planId: plan.id, action: "retryStep", rerunAll: true });
+                            <button type="button" aria-label="只重试失败成员" disabled={controlPlan.isPending || !failedStep} onClick={() => { if (failedStep) controlPlan.mutate({ planId: plan.id, action: "retryStep", stepId: failedStep.id, stepAttempt: failedStep.attempt, expectedConfigVersion: plan.configVersion }); }} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">只重试失败成员</button>
+                            <button type="button" aria-label="整步重跑失败步骤" disabled={controlPlan.isPending || !failedStep} onClick={() => {
+                              if (!failedStep) return;
+                              if (hasSuccess) setRerunConfirm({ planId: plan.id, stepId: failedStep.id, attempt: failedStep.attempt, configVersion: plan.configVersion });
+                              else controlPlan.mutate({ planId: plan.id, action: "retryStep", rerunAll: true, stepId: failedStep.id, stepAttempt: failedStep.attempt, expectedConfigVersion: plan.configVersion });
                             }} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">整步重跑</button>
-                            {rerunConfirmPlanId === plan.id && failedStep && (
+                            {rerunConfirm?.planId === plan.id && failedStep && rerunConfirm.stepId === failedStep.id && rerunConfirm.attempt === failedStep.attempt && rerunConfirm.configVersion === plan.configVersion && (
                               <span role="alert" className="flex w-full flex-wrap items-center gap-2 rounded-xl bg-[var(--warn-bg)] px-3 py-2 text-[13px] leading-relaxed text-[var(--warn)]">
                                 <span className="min-w-0 flex-1">整步重跑会再次调用 {failedStep.memberNames.join("、")}（含已成功的成员，旧产出作废），预计再消耗约 {Math.round(failedStep.estimatedTokens / 100) / 10}k token。只补失败成员不会重复调用已成功成员。</span>
-                                <button type="button" aria-label="确认整步重跑，再次调用全部成员" disabled={controlPlan.isPending} onClick={() => { setRerunConfirmPlanId(null); controlPlan.mutate({ planId: plan.id, action: "retryStep", rerunAll: true }); }} className="shrink-0 rounded-full bg-[var(--text)] px-3 py-1.5 font-medium text-[var(--bg)] disabled:opacity-50">确认整步重跑</button>
-                                <button type="button" aria-label="取消整步重跑" onClick={() => setRerunConfirmPlanId(null)} className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1.5">取消</button>
+                                <button type="button" aria-label="确认整步重跑，再次调用全部成员" disabled={controlPlan.isPending} onClick={() => { const snapshot = rerunConfirm; setRerunConfirm(null); if (snapshot) controlPlan.mutate({ planId: plan.id, action: "retryStep", rerunAll: true, stepId: snapshot.stepId, stepAttempt: snapshot.attempt, expectedConfigVersion: snapshot.configVersion }); }} className="shrink-0 rounded-full bg-[var(--text)] px-3 py-1.5 font-medium text-[var(--bg)] disabled:opacity-50">确认整步重跑</button>
+                                <button type="button" aria-label="取消整步重跑" onClick={() => setRerunConfirm(null)} className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1.5">取消</button>
                               </span>
                             )}
                           </>
@@ -16491,6 +16957,13 @@ return true;
         <IdentityDocSheet
           member={identityDocMember}
           onClose={() => setIdentityDocMember(null)}
+        />
+      )}
+
+      {agentsConfigTarget && (
+        <AgentsConfigSheet
+          member={agentsConfigTarget.member}
+          onClose={() => setAgentsConfigTarget(null)}
         />
       )}
 

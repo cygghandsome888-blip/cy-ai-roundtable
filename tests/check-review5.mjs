@@ -72,8 +72,9 @@ const stepDraft = (over = {}) => ({
   contextScope: "question", attachmentIds: [], quotes: [], outputMode: null, ...over,
 });
 const mkPlan = ({ title, status = "paused", budget = null, actual = 0, version = 1, pauseReason = "" }) => {
-  sqlite.query(`INSERT INTO plan_runs (session_id,title,goal,status,source_content,budget_tokens,actual_tokens,pause_reason,config_version,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(sessionId, title, "", status, "", budget, actual, pauseReason, version, now, now);
+  // 0043 基线语义：构造时已有的 actual 记为账本基线（迁移回填同口径）。
+  sqlite.query(`INSERT INTO plan_runs (session_id,title,goal,status,source_content,budget_tokens,actual_tokens,accounting_baseline_tokens,pause_reason,config_version,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(sessionId, title, "", status, "", budget, actual, actual, pauseReason, version, now, now);
   return row("SELECT id FROM plan_runs WHERE title=?", title).id;
 };
 const mkStep = (planId, over = {}) => {
@@ -367,7 +368,7 @@ const sync = () => Actions.syncDirect.handler(ctx, {}).catch(() => undefined);
   assert(planRow(planId).status === "paused" && planRow(planId).pause_reason === "budget", "5 预算拦截暂停计划");
   // 在途结束释放后重试可派发（同一余额口径）。
   sqlite.exec(`UPDATE message_executions SET status='failed', settled_at=${now} WHERE id=${inflight}`);
-  await Actions.controlPlan.handler(ctx, { planId, action: "retryStep", stepId: null, rerunAll: false });
+  await Actions.controlPlan.handler(ctx, { planId, action: "retryStep", stepId, stepAttempt: stepRow(stepId).attempt ?? 0, expectedConfigVersion: planRow(planId).config_version ?? 1, rerunAll: false });
   await waitFor(() => stepRow(stepId).status === "running" && stepRow(stepId).user_message_id, "释放后重试派发");
   assert(userMessagesWith("推进扣在途下一步").length >= 1, "5 在途释放后同一步可派发");
   await Actions.controlPlan.handler(ctx, { planId, action: "cancel" });

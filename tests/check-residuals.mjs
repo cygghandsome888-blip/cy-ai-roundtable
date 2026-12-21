@@ -132,8 +132,8 @@ sqlite.exec(`INSERT INTO sessions (title, created_at, updated_at) VALUES ('计�
 const sessionId = row("SELECT id FROM sessions WHERE title='计划测试'").id;
 const mkPlan = (title, status, budget = 100000, actual = 90000) => {
   sqlite.exec(
-    `INSERT INTO plan_runs (session_id, title, goal, status, source_content, budget_tokens, actual_tokens, created_at, updated_at)
-     VALUES (${sessionId}, '${title}', '', '${status}', '', ${budget}, ${actual}, ${now}, ${now})`,
+    `INSERT INTO plan_runs (session_id, title, goal, status, source_content, budget_tokens, actual_tokens, accounting_baseline_tokens, created_at, updated_at)
+     VALUES (${sessionId}, '${title}', '', '${status}', '', ${budget}, ${actual}, ${actual}, ${now}, ${now})`,
   );
   return row("SELECT id FROM plan_runs WHERE title=?", title).id;
 };
@@ -211,7 +211,7 @@ const plan3 = mkPlan("计划三", "paused");
 mkStep(plan3, 1, "failed", "重试一");
 const p3s2 = mkStep(plan3, 2, "failed", "重试二");
 await assertRejects(
-  () => Actions.controlPlan.handler(ctx, { planId: plan3, action: "retryStep", stepId: p3s2, addTokens: 1000 }),
+  () => Actions.controlPlan.handler(ctx, { planId: plan3, action: "retryStep", stepId: p3s2, stepAttempt: stepRow(p3s2).attempt ?? 0, expectedConfigVersion: planRow(plan3).config_version ?? 1, addTokens: 1000 }),
   /请先重试第 1 步/,
   "retryStep 跳过中间失败步被拒绝",
 );
