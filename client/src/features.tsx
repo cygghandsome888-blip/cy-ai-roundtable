@@ -1268,6 +1268,7 @@ export function DiscussionSheet({
   toolsEnabled,
   baseContextTokens,
   initialTopic,
+  materials = [],
   onClose,
   onStarted,
 }: {
@@ -1276,6 +1277,7 @@ export function DiscussionSheet({
   toolsEnabled: boolean;
   baseContextTokens: number;
   initialTopic: string;
+  materials?: { id: number; label: string }[];
   onClose: () => void;
   onStarted: () => void;
 }) {
@@ -1303,6 +1305,8 @@ export function DiscussionSheet({
       ? unique.slice(0, 4)
       : eligible.slice(0, 3).map((member) => member.id);
   });
+  const [contextScope, setContextScope] = useState<"topic" | "full">("topic");
+  const [materialIds, setMaterialIds] = useState<number[]>([]);
   const [rounds, setRounds] = useState(3);
   const [tokenBudget, setTokenBudget] = useState(300000);
   const [maxMinutes, setMaxMinutes] = useState(20);
@@ -1316,6 +1320,8 @@ export function DiscussionSheet({
         rounds,
         tokenBudget,
         maxMinutes,
+        contextScope,
+        materialMessageIds: contextScope === "topic" ? materialIds : [],
       }),
     onSuccess: () => {
       onStarted();
@@ -1335,7 +1341,9 @@ export function DiscussionSheet({
   const estimated = estimateDiscussionTokensPreview(
     Math.max(participants.length, 1),
     rounds,
-    Math.min(30000, baseContextTokens),
+    contextScope === "full"
+      ? Math.min(30000, baseContextTokens)
+      : materialIds.length * 800,
   );
   const vendor = (member: Member) =>
     member.name === "智谱 GLM" ? "GLM" : member.name;
@@ -1369,6 +1377,35 @@ export function DiscussionSheet({
           className="mt-1.5 w-full resize-y rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-3.5 py-2.5 text-[15px] leading-relaxed outline-none placeholder:text-[var(--faint)] focus:border-[var(--border-strong)]"
         />
       </label>
+      <p className="mt-4 text-[13px] font-medium text-[var(--dim)]">上下文范围（实际范围会记录在这场讨论上）</p>
+      <div className="mt-1.5 flex flex-wrap gap-1.5">
+        <button type="button" aria-label="讨论范围仅话题和选定材料" aria-pressed={contextScope === "topic"} onClick={() => setContextScope("topic")} className={chipClass(contextScope === "topic")}>
+          仅话题 + 选定材料 + 本场发言
+        </button>
+        <button type="button" aria-label="讨论范围完整会话" aria-pressed={contextScope === "full"} onClick={() => setContextScope("full")} className={chipClass(contextScope === "full")}>
+          完整会话（本次明确选择）
+        </button>
+      </div>
+      {contextScope === "topic" && materials.length > 0 && (
+        <>
+          <p className="mt-3 text-[13px] font-medium text-[var(--dim)]">选定材料（可选，勾了才带进讨论）</p>
+          <div className="mt-1.5 space-y-1">
+            {materials.map((material) => {
+              const active = materialIds.includes(material.id);
+              return (
+                <button key={material.id} type="button" aria-label={`${active ? "取消材料" : "选为材料"} ${material.label}`} aria-pressed={active}
+                  onClick={() => setMaterialIds((prev) => active ? prev.filter((id) => id !== material.id) : [...prev, material.id])}
+                  className={`block w-full truncate rounded-xl px-3 py-2 text-left text-[13px] ${active ? "bg-[var(--text)] text-[var(--bg)]" : "bg-[var(--surface-alt)] text-[var(--dim)] hover:text-[var(--text)]"}`}>
+                  {active ? "✓ " : ""}{material.label}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+      {contextScope === "full" && (
+        <p className="mt-2 text-[13px] leading-relaxed text-[var(--warn)]">完整会话会把本会话历史与摘要发给每位参与成员，只对这一场生效。</p>
+      )}
       <p className="mt-4 text-[13px] font-medium text-[var(--dim)]">
         参与成员（2–6 位，总管主持不下场）
       </p>
@@ -1466,7 +1503,7 @@ export function DiscussionSheet({
         预估约 {Math.round(estimated / 1000)}k token（
         {participants.length} 位 × {rounds} 轮 + 主持人开场/短评/总结 +
         表态{toolsEnabled ? "；联网已开，查证轮次可能更高" : ""}）。
-        触到上限会自动转总结，不会无限烧。
+        触到上限会暂停派发新回合（已派发的正常结算），可追加预算继续或提前转总结，不会无限烧。
         {toolsEnabled
           ? "联网已开：关键主张要求带来源，总结标注猜测与待查证。"
           : "联网未开：无把握的主张会标「猜测/待查证」；想让他们查证，先开输入框旁的「联网」。"}
@@ -1505,6 +1542,204 @@ export function DiscussionSheet({
         >
           取消
         </button>
+      </div>
+    </Sheet>
+  );
+}
+
+// ---- 计划编辑器（第二轮审查 06/07）：手动拆步、排序、成员、
+// 模型、工具、技能、上下文范围、预计产物、预算；保存递增配置
+// 版本并回到待确认，执行按确认版本快照派发。不做 AI 自动拆解。
+export type Plan = State["plans"][number];
+type PlanStepDraft = {
+  title: string;
+  instruction: string;
+  memberIds: number[];
+  toolsEnabled: boolean;
+  expectedOutput: string;
+  modelSelections: Record<string, string>;
+  skillId: number | null;
+  skillAuto: boolean;
+  contextScope: "full" | "member" | "question";
+  attachmentIds: number[];
+  quotes: { messageId: number; senderName: string; excerpt: string }[];
+  done: boolean;
+};
+export function PlanEditor({
+  plan,
+  members,
+  skills,
+  onClose,
+  onSaved,
+}: {
+  plan: Plan;
+  members: Member[];
+  skills: Skill[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const eligible = members.filter((m) => m.kind === "ai" && !m.hidden);
+  const [title, setTitle] = useState(plan.title);
+  const [budget, setBudget] = useState(
+    plan.budgetTokens !== null ? String(Math.round(plan.budgetTokens / 1000)) : "",
+  );
+  const [steps, setSteps] = useState<PlanStepDraft[]>(() =>
+    plan.steps.map((st) => ({
+      title: st.title,
+      instruction: st.instruction,
+      memberIds: st.memberIds,
+      toolsEnabled: st.toolsEnabled,
+      expectedOutput: st.expectedOutput,
+      modelSelections: st.modelSelections ?? {},
+      skillId: st.skillId ?? null,
+      skillAuto: st.skillAuto ?? true,
+      contextScope: (["full", "member", "question"].includes(st.contextScope)
+        ? st.contextScope
+        : "full") as PlanStepDraft["contextScope"],
+      attachmentIds: st.attachmentIds ?? [],
+      quotes: st.quotes ?? [],
+      done: st.status === "done" || st.status === "skipped",
+    })),
+  );
+  const [error, setError] = useState("");
+  const save = useMutation({
+    mutationFn: () =>
+      api.updatePlan({
+        planId: plan.id,
+        title: title.trim() || plan.title,
+        budgetTokens: budget.trim() === "" ? null : Math.max(0, Math.round(Number(budget) * 1000)),
+        steps: steps.map(({ done: _done, ...rest }) => rest),
+      }),
+    onSuccess: () => {
+      onSaved();
+      onClose();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : "计划没保存，请再试一次"),
+  });
+  const patch = (index: number, part: Partial<PlanStepDraft>) =>
+    setSteps((prev) => prev.map((st, i) => (i === index ? { ...st, ...part } : st)));
+  const move = (index: number, delta: number) =>
+    setSteps((prev) => {
+      const next = [...prev];
+      const target = index + delta;
+      if (target < 0 || target >= next.length) return prev;
+      if (next[index]?.done || next[target]?.done) return prev;
+      const [item] = next.splice(index, 1);
+      if (item) next.splice(target, 0, item);
+      return next;
+    });
+  const chip = (active: boolean) =>
+    `rounded-full px-2.5 py-1 text-[12.5px] font-medium transition-colors ${active ? "bg-[var(--text)] text-[var(--bg)]" : "bg-[var(--surface-alt)] text-[var(--dim)] hover:text-[var(--text)]"}`;
+  const inputClass =
+    "w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[14px] leading-relaxed outline-none focus:border-[var(--border-strong)]";
+  return (
+    <Sheet label="编辑计划" onClose={onClose}>
+      <h2 className="font-display text-xl font-semibold">编辑计划</h2>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        保存后回到待确认（配置 v{plan.configVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份；执行前配置变化会停下等你重新确认。已完成步骤保留不重跑。
+      </p>
+      <label className="mt-4 block">
+        <span className="text-[13px] font-medium text-[var(--dim)]">计划标题</span>
+        <input {...FIELDS.updatePlan.title} aria-label="计划标题" value={title} onChange={(e) => setTitle(e.target.value)} className={`${inputClass} mt-1.5`} />
+      </label>
+      <label className="mt-3 block">
+        <span className="text-[13px] font-medium text-[var(--dim)]">
+          计划预算（k token，留空=不设计划上限，会话预算仍约束；会话预算 {plan.sessionBudgetTokens !== null ? `${Math.round(plan.sessionBudgetTokens / 1000)}k、已用约 ${Math.round(plan.sessionUsedTokens / 1000)}k` : "未设"}）
+        </span>
+        <input aria-label="计划预算千 token" inputMode="numeric" value={budget} onChange={(e) => setBudget(e.target.value.replace(/[^\d]/g, ""))} placeholder="留空不设" className={`${inputClass} mt-1.5`} />
+      </label>
+      <div className="mt-4 space-y-3">
+        {steps.map((step, index) => (
+          <div key={index} className="rounded-2xl border border-[var(--border)] px-3.5 py-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.done ? "（已完成，保留）" : ""}</span>
+              <span className="flex-1" />
+              {!step.done && (
+                <>
+                  <button type="button" aria-label={`第 ${index + 1} 步上移`} onClick={() => move(index, -1)} className={chip(false)}>上移</button>
+                  <button type="button" aria-label={`第 ${index + 1} 步下移`} onClick={() => move(index, 1)} className={chip(false)}>下移</button>
+                  <button type="button" aria-label={`删除第 ${index + 1} 步`} disabled={steps.length <= 1} onClick={() => setSteps((prev) => prev.filter((_, i) => i !== index))} className={`${chip(false)} disabled:opacity-50`}>删步</button>
+                </>
+              )}
+            </div>
+            <input {...FIELDS.updatePlan.steps.title} aria-label={`第 ${index + 1} 步标题`} disabled={step.done} value={step.title} onChange={(e) => patch(index, { title: e.target.value })} className={`${inputClass} mt-2 disabled:opacity-60`} />
+            <textarea {...FIELDS.updatePlan.steps.instruction} aria-label={`第 ${index + 1} 步指令`} disabled={step.done} rows={3} value={step.instruction} onChange={(e) => patch(index, { instruction: e.target.value })} className={`${inputClass} mt-2 resize-y disabled:opacity-60`} />
+            <p className="mt-2 text-[12.5px] font-medium text-[var(--dim)]">成员（只派确认成员，不自动改派）</p>
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              {eligible.map((member) => {
+                const active = step.memberIds.includes(member.id);
+                return (
+                  <button key={member.id} type="button" disabled={step.done} aria-label={`${active ? "取消" : "选择"} ${member.name} 执行第 ${index + 1} 步`} aria-pressed={active}
+                    onClick={() => patch(index, { memberIds: active ? step.memberIds.filter((id) => id !== member.id) : [...step.memberIds, member.id] })}
+                    className={`${chip(active)} disabled:opacity-60`}>
+                    {member.name}{member.enabled ? "" : "（停用）"}
+                  </button>
+                );
+              })}
+            </div>
+            {step.memberIds.map((id) => {
+              const member = eligible.find((m) => m.id === id);
+              const options = member?.modelOptions.filter((o) => o.enabled) ?? [];
+              if (!member || options.length === 0) return null;
+              return (
+                <label key={id} className="mt-2 flex items-center gap-2 text-[13px] text-[var(--dim)]">
+                  {member.name} 模型
+                  <select aria-label={`${member.name} 第 ${index + 1} 步模型`} disabled={step.done}
+                    value={step.modelSelections[String(id)] ?? member.selectedModel}
+                    onChange={(e) => patch(index, { modelSelections: { ...step.modelSelections, [String(id)]: e.target.value } })}
+                    className="min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[13px] text-[var(--text)]">
+                    {options.map((o) => (
+                      <option key={o.modelName} value={o.modelName}>{o.label || o.modelName}</option>
+                    ))}
+                  </select>
+                </label>
+              );
+            })}
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <button type="button" disabled={step.done} aria-label={`第 ${index + 1} 步工具${step.toolsEnabled ? "关" : "开"}`} aria-pressed={step.toolsEnabled} onClick={() => patch(index, { toolsEnabled: !step.toolsEnabled })} className={`${chip(step.toolsEnabled)} disabled:opacity-60`}>
+                工具{step.toolsEnabled ? "开" : "关"}
+              </button>
+              {(["full", "member", "question"] as const).map((scope) => (
+                <button key={scope} type="button" disabled={step.done} aria-label={`第 ${index + 1} 步上下文 ${scope === "full" ? "完整会话" : scope === "member" ? "仅相关" : "仅问题"}`} aria-pressed={step.contextScope === scope} onClick={() => patch(index, { contextScope: scope })} className={`${chip(step.contextScope === scope)} disabled:opacity-60`}>
+                  {scope === "full" ? "完整会话" : scope === "member" ? "仅相关" : "仅问题"}
+                </button>
+              ))}
+              <select aria-label={`第 ${index + 1} 步技能`} disabled={step.done} value={step.skillId ?? ""}
+                onChange={(e) => patch(index, { skillId: e.target.value ? Number(e.target.value) : null, skillAuto: e.target.value ? false : true })}
+                className="rounded-full border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[13px] text-[var(--text)]">
+                <option value="">技能自动匹配</option>
+                {skills.filter((sk) => sk.kind === "skill" && sk.enabled).map((sk) => (
+                  <option key={sk.id} value={sk.id}>{sk.name}</option>
+                ))}
+              </select>
+            </div>
+            {(step.attachmentIds.length > 0 || step.quotes.length > 0) && (
+              <p className="mt-2 text-[12.5px] text-[var(--dim)]">绑定材料：附件 {step.attachmentIds.length} 个 · 引用 {step.quotes.length} 条（确认后本步携带）</p>
+            )}
+            <input {...FIELDS.updatePlan.steps.expectedOutput} aria-label={`第 ${index + 1} 步预计产物`} disabled={step.done} value={step.expectedOutput} onChange={(e) => patch(index, { expectedOutput: e.target.value })} placeholder="预计产物（交付物）" className={`${inputClass} mt-2 disabled:opacity-60`} />
+          </div>
+        ))}
+      </div>
+      <button type="button" aria-label="手动加一步" disabled={steps.length >= 12}
+        onClick={() => setSteps((prev) => [...prev, { title: `第 ${prev.length + 1} 步`, instruction: "", memberIds: prev[prev.length - 1]?.memberIds ?? [], toolsEnabled: false, expectedOutput: "结论先行，交付物单独成块可直接取用", modelSelections: {}, skillId: null, skillAuto: true, contextScope: "full", attachmentIds: [], quotes: [], done: false }])}
+        className="mt-3 rounded-full border border-[var(--border)] px-4 py-2 text-[13.5px] font-medium hover:bg-[var(--surface-alt)] disabled:opacity-50">
+        + 手动加一步
+      </button>
+      {error && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{error}</p>}
+      <div className="mt-5 flex gap-2">
+        <button type="button" aria-label="保存计划编辑" disabled={save.isPending}
+          onClick={() => {
+            if (steps.some((st) => !st.title.trim() || !st.instruction.trim() || st.memberIds.length === 0)) {
+              setError("每步都要有标题、指令和至少一位成员");
+              return;
+            }
+            setError("");
+            save.mutate();
+          }}
+          className="flex-1 rounded-full bg-[var(--text)] py-2.5 text-[15px] font-medium text-[var(--bg)] disabled:opacity-50">
+          {save.isPending ? "保存中…" : "保存并回到待确认"}
+        </button>
+        <button type="button" aria-label="取消编辑计划" onClick={onClose} className="rounded-full border border-[var(--border)] px-5 py-2.5 text-[15px] font-medium hover:bg-[var(--surface-alt)]">取消</button>
       </div>
     </Sheet>
   );

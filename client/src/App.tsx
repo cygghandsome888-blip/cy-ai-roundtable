@@ -76,6 +76,7 @@ import {
 CommandPalette,
 CompareSheet,
 DiscussionSheet,
+PlanEditor,
 GallerySheet,
 HelpSheet,
 SLASH_COMMANDS,
@@ -9606,6 +9607,20 @@ export function App() {
   const [discussionSheetTopic, setDiscussionSheetTopic] = useState<
     string | null
   >(null);
+  const [planEditorId, setPlanEditorId] = useState<number | null>(null);
+  const [planListOpen, setPlanListOpen] = useState(false);
+  const [costBudgetDraft, setCostBudgetDraft] = useState<string | null>(null);
+  // 排队回执前本地行（审查 11）：收到服务端回执才标已排队，
+  // 失败行单独保留原文/引用/成员，可重试或复制回输入框。
+  const [localQueueRows, setLocalQueueRows] = useState<{
+    key: string; sessionId: number; content: string;
+    quotes: QuoteDraft[]; targetMemberIds: number[];
+    chainMode: ChainMode; skillId: number | null; skillAuto: boolean;
+    status: "sending" | "failed"; error: string;
+  }[]>([]);
+  const [draftConflict, setDraftConflict] = useState<{
+    sessionId: number; serverText: string; serverRevision: number;
+  } | null>(null);
   const [discussionSteer, setDiscussionSteer] = useState<string | null>(null);
   const [compareQuestionId, setCompareQuestionId] = useState<number | null>(null);
   const [olderMessages, setOlderMessages] = useState<Record<number, Message[]>>({});
@@ -9763,8 +9778,10 @@ export function App() {
     refetchIntervalInBackground: false,
     refetchInterval: (query) => {
       const data = query.state.data;
+      // 按会话收窄（审查 13）：只有当前会话等待/跟随/排队才
+      // 快轮询；其他会话靠轻量游标发现变化再拉整份状态。
       const busy =
-        (data?.totalPendingHostCount ?? 0) > 0 ||
+        (data?.pendingHostCount ?? 0) > 0 ||
         (data?.hubFollowUpActiveCount ?? 0) > 0 ||
         (data?.pendingImageRegenCount ?? 0) > 0 ||
         (data?.approvals.some((approval) => approval.relayStatus === "pending") ??
@@ -9772,8 +9789,10 @@ export function App() {
         (data?.members.some((member) => member.soulSyncStatus === "pending") ??
           false) ||
         data?.context.summaryStatus === "pending" ||
-        (data?.queuedSends.some((queued) => queued.status !== "failed") ??
-          false);
+        (data?.queuedSends.some((queued) => queued.sessionId === data.activeSessionId && queued.status !== "failed") ??
+          false) ||
+        (data?.discussions.some((d) => d.status === "running") ?? false) ||
+        (data?.plans.some((plan) => plan.status === "running") ?? false);
       const streaming =
         data?.messages.some((message) =>
           message.directTargets.some(
@@ -10167,7 +10186,6 @@ export function App() {
       if (step.replyMessageId) chainStepByMessageId.set(step.replyMessageId, mark);
     }
   }
-  const latestChain = chains[0];
   const failedChain =
     chains.find((chain) => chain.status === "failed") ?? null;
   // 自主讨论状态：回合徽标（第几轮·角色/主持开场/短评/总结/表态）
@@ -10362,12 +10380,13 @@ export function App() {
       skillAuto?: boolean;
       quotes?: QuoteDraft[];
       clientRequestKey?: string;
+      targetMemberIds?: number[];
     }) =>
       api.enqueueSend({
         clientRequestKey: args.clientRequestKey ?? (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}`),
         sessionId: args.sessionId,
         content: args.content,
-        targetMemberIds: selectedIds,
+        targetMemberIds: args.targetMemberIds ?? selectedIds,
         chainMode: args.chainMode ?? "auto",
         skillId: args.skillId ?? null,
         skillAuto: args.skillAuto ?? true,
@@ -10378,25 +10397,6 @@ export function App() {
         })),
       }),
     onSuccess: () => void invalidate(),
-    onError: (error, args) => {
-      setDrafts((prev) =>
-        (prev[args.sessionId] ?? "").trim()
-          ? prev
-          : { ...prev, [args.sessionId]: args.content },
-      );
-      if (args.quotes && args.quotes.length > 0) {
-        setQuoteDrafts((prev) => {
-          const keys = new Set(prev.map(quoteKeyOf));
-          return [
-            ...prev,
-            ...(args.quotes ?? []).filter(
-              (quote) => !keys.has(quoteKeyOf(quote)),
-            ),
-          ].slice(0, MAX_QUOTES);
-        });
-      }
-      setSendError(humanizeError(error, "排队没存上，内容已放回输入框"));
-    },
   });
   const cancelQueuedSend = useMutation({
     mutationFn: (id: number) => api.cancelQueuedSend({ id }),
@@ -10986,13 +10986,28 @@ export function App() {
   const initialHubSyncRef = useRef(false);
   const hubConfigured = state.data?.hub.configured ?? false;
   const pendingTotal =
-    (state.data?.totalPendingHostCount ?? 0) +
+    (state.data?.pendingHostCount ?? 0) +
     (state.data?.pendingImageRegenCount ?? 0);
   // 首条回复（过程话）落地后等待计数归零，但同轮结论还在跟随：
   // 近 30 分钟有跟随派发时 syncHub 保持 1 秒快轮询，结论不等
   // 30 秒空闲轮（回流提速，2026-12-20 实测回流中位 12.5s）。
-  const hubSyncPending =
-    pendingTotal + (state.data?.hubFollowUpActiveCount ?? 0);
+  const otherSessionActivity =
+    (state.data?.otherSessionFollowUpCount ?? 0) +
+    Math.max(0, (state.data?.totalPendingHostCount ?? 0) - (state.data?.pendingHostCount ?? 0));
+  // 等待补充渐进间隔：刚落地 1 秒、1 分钟后 3 秒、5 分钟后
+  // 10 秒；只有其他会话活动时 15 秒，不拖慢当前会话回流。
+  const hubSyncInterval =
+    pendingTotal > 0
+      ? 1000
+      : (state.data?.hubFollowUpActiveCount ?? 0) > 0
+        ? (state.data?.hubFollowUpAgeSec ?? 0) < 60
+          ? 1000
+          : (state.data?.hubFollowUpAgeSec ?? 0) < 300
+            ? 3000
+            : 10000
+        : otherSessionActivity > 0
+          ? 15000
+          : 30000;
   const syncInFlight = useRef(false);
   const lastHubSyncAtRef = useRef(0);
   useEffect(() => {
@@ -11030,13 +11045,26 @@ export function App() {
         // 页面切后台不轮询，回前台靠 getState 轮询与下一次 tick 补上。
         if (!document.hidden) void runSync(false);
       },
-      hubSyncPending > 0 ? 1000 : 30000,
+      hubSyncInterval,
     );
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [hubConfigured, hubSyncPending, view, approvalDrawerOpen, queryClient]);
+  }, [hubConfigured, hubSyncInterval, view, approvalDrawerOpen, queryClient]);
+  // 其他会话有等待/跟随：5 秒轻量游标，变化才拉整份状态。
+  useEffect(() => {
+    if (otherSessionActivity === 0 || displayedSessionId === null) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (document.hidden || cancelled) return;
+      void api.getChangeCursor({ sessionId: displayedSessionId }).then((result) => {
+        if (!cancelled && result.cursor !== (state.data?.changeCursor ?? "")) void invalidate();
+      }).catch(() => undefined);
+    }, 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [otherSessionActivity, displayedSessionId, state.data?.changeCursor]);
 
   // API 直连执行：有等待回复时每 2 秒触发一次后端并行直连调用
   // （服务端认领派发、谁先回谁先写回），打开空间时立即触发一次续上
@@ -11694,13 +11722,9 @@ export function App() {
     const submittedQuotes = quoteDrafts.filter(
       (quote) => quote.sessionId === displayedSessionId,
     );
-    if (activeSession?.planModeEnabled && content && currentAttachments.length === 0) {
-      // 计划模式暂不支持引用：明确报错，不静默丢弃引用、也不让
-      // 引用残留到下一次普通发送。
-      if (submittedQuotes.length > 0) {
-        setSendError("计划模式暂不支持引用消息：请先移除引用再生成计划，或关闭计划模式后发送。");
-        return;
-      }
+    if (activeSession?.planModeEnabled && (content || currentAttachments.length > 0)) {
+      // 带附件/引用也走计划确认（审查 01）：材料绑定待确认
+      // 计划，确认前不派发；服务端同样统一校验不直发。
       // 防重复提交：同步守卫先占位，连按/回车只发一次；
       // 发送按钮同时按 createPlan.isPending 禁用（见 composer）。
       if (!planSubmitGuardRef.current.tryAcquire()) {
@@ -11711,14 +11735,31 @@ export function App() {
       // 清请求发起时的快照，等待期间新输入/新加引用保留。
       const draftSnapshot = draft;
       const quotesSnapshot = submittedQuotes;
+      const attachmentsSnapshot = currentAttachments;
       const planSessionId = displayedSessionId;
       createPlan.mutate(
-        { sessionId: planSessionId, content, targetMemberIds: selectedIds },
+        {
+          sessionId: planSessionId,
+          content: content || "请分析附件并给出结论",
+          targetMemberIds: selectedIds,
+          attachmentIds: attachmentsSnapshot.map((a) => a.id),
+          quotes: quotesSnapshot.map((q) => ({ messageId: q.messageId, senderName: q.senderName, excerpt: q.excerpt })),
+          chainMode: submitChainMode,
+          skillId: explicitSkill?.id ?? null,
+          skillAuto: skillAutoEnabled,
+        },
         {
           onSuccess: () => {
             suppressMentionSync(planSessionId, "");
             setDrafts((prev) => clearSubmittedDraft(prev, planSessionId, draftSnapshot));
             setQuoteDrafts((prev) => clearSubmittedQuotes(prev, planSessionId, quotesSnapshot, quoteKeyOf));
+            setPendingAttachments((prev) => ({
+              ...prev,
+              [planSessionId]: (prev[planSessionId] ?? []).filter(
+                (a) => !attachmentsSnapshot.some((snap) => snap.id === a.id),
+              ),
+            }));
+            setPendingSkill(null);
             setSendError("");
             refocusComposer();
           },
@@ -11744,14 +11785,14 @@ export function App() {
       currentAttachments.length === 0
     ) {
       const sessionId = displayedSessionId;
-      enqueueSend.mutate({
-        sessionId,
-        content,
-        chainMode: submitChainMode,
-        skillId: explicitSkill?.id ?? null,
-        skillAuto: skillAutoEnabled,
-        quotes: submittedQuotes,
-      });
+      const key = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+      const row = {
+        key, sessionId, content, quotes: submittedQuotes,
+        targetMemberIds: [...selectedIds], chainMode: submitChainMode,
+        skillId: explicitSkill?.id ?? null, skillAuto: skillAutoEnabled,
+        status: "sending" as const, error: "",
+      };
+      setLocalQueueRows((prev) => [...prev, row]);
       setPendingSkill(null);
       suppressMentionSync(sessionId, "");
       setDraft("");
@@ -11764,7 +11805,20 @@ export function App() {
         ),
       );
       setSendError("");
-      setSendNotice("已排队（服务端保存）：等这轮回复齐了自动发出，关页面也不丢。");
+      setSendNotice("正在排队，等服务端回执…");
+      enqueueSend.mutate(
+        { sessionId, content, chainMode: submitChainMode, skillId: row.skillId, skillAuto: row.skillAuto, quotes: submittedQuotes, clientRequestKey: key, targetMemberIds: row.targetMemberIds },
+        {
+          onSuccess: () => {
+            setLocalQueueRows((prev) => prev.filter((entry) => entry.key !== key));
+            if (displayedSessionIdRef.current === sessionId) setSendNotice("已排队（服务端已保存）：等这轮回复齐了自动发出，关页面也不丢。");
+          },
+          onError: (error) => {
+            setLocalQueueRows((prev) => prev.map((entry) => entry.key === key ? { ...entry, status: "failed" as const, error: humanizeError(error, "排队没存上") } : entry));
+            if (displayedSessionIdRef.current === sessionId) setSendError("排队没存上，原文保留在输入框上方的失败行，可重试或复制回输入框；你新写的内容不受影响。");
+          },
+        },
+      );
       refocusComposer();
       return;
     }
@@ -11859,13 +11913,13 @@ onError: (error) =>
 setSendError(humanizeError(error, "设置没保存，请再试一次")),
 });
 const createPlan = useMutation({
-  mutationFn: (args: { sessionId: number; content: string; targetMemberIds: number[] }) => api.createPlan(args),
+  mutationFn: (args: { sessionId: number; content: string; targetMemberIds: number[]; attachmentIds?: number[]; quotes?: { messageId: number; senderName: string; excerpt: string }[]; chainMode?: ChainMode; skillId?: number | null; skillAuto?: boolean }) => api.createPlan(args),
   onSuccess: () => { setSendNotice("计划已生成，确认前不派发、不计费。看右栏/输入框上方计划卡确认或取消。"); void invalidate(); },
   onError: (error) => setSendError(humanizeError(error, "计划没生成，请再试一次")),
 });
 const controlPlan = useMutation({
-  mutationFn: (args: { planId: number; action: "confirm" | "pause" | "cancel" | "retryStep" | "addBudget"; stepId?: number | null }) => api.controlPlan(args),
-  onSuccess: (_r, args) => { setSendNotice(args.action === "confirm" ? "计划已确认，开始执行。" : args.action === "pause" ? "计划已暂停后续步骤；上游已开始的仍可能计费。" : args.action === "cancel" ? "计划已取消；已发出的外部操作与费用不会回滚。" : "计划已更新。"); void invalidate(); },
+  mutationFn: (args: { planId: number; action: "confirm" | "pause" | "resume" | "cancel" | "retryStep" | "addBudget"; stepId?: number | null; rerunAll?: boolean }) => api.controlPlan(args),
+  onSuccess: (_r, args) => { setSendNotice(args.action === "confirm" ? "计划已确认，开始执行。" : args.action === "pause" ? "计划已暂停后续步骤；上游已开始的仍可能计费。" : args.action === "resume" ? "计划已继续执行。" : args.action === "addBudget" ? "计划预算已追加（未自动执行，点「继续」恢复）。" : args.action === "cancel" ? "计划已取消；已发出的外部操作与费用不会回滚。" : "计划已更新。"); void invalidate(); },
   onError: (error) => setSendError(humanizeError(error, "计划操作没成功")),
 });
 const createCheckpoint = useMutation({
@@ -12122,27 +12176,54 @@ setSelectedIds([activeSession.directMemberId]);
 }
 // eslint-disable-next-line react-hooks/exhaustive-deps
 }, [displayedSessionId, activeSession?.id]);
-const pendingDraftSavesRef = useRef(new Map<number, { sessionId: number; draftText: string; targetMemberIds: number[]; draftRevision: number }>());
+const pendingDraftSavesRef = useRef(new Map<number, { sessionId: number; draftText: string; targetMemberIds: number[] }>());
 const draftRevisionsRef = useRef(new Map<number, number>());
+const draftSaveInFlightRef = useRef(new Set<number>());
+const draftRetryTimersRef = useRef(new Map<number, number>());
 const [draftSaveStatus, setDraftSaveStatus] = useState<Record<number, string>>({});
 const flushDraftSave = (sessionId?: number) => {
   const entries = sessionId !== undefined
     ? [pendingDraftSavesRef.current.get(sessionId)].filter(Boolean)
     : [...pendingDraftSavesRef.current.values()];
   for (const pending of entries) {
-    if (!pending) continue;
+    if (!pending || draftSaveInFlightRef.current.has(pending.sessionId)) continue;
     pendingDraftSavesRef.current.delete(pending.sessionId);
+    draftSaveInFlightRef.current.add(pending.sessionId);
     setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "正在保存草稿…" }));
-    void api.saveDraft(pending).then((result) => {
-      draftRevisionsRef.current.set(pending.sessionId, result.draftRevision);
-      setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: result.accepted ? "草稿已保存" : "草稿已保存（较新版本）" }));
+    const baseRevision = draftRevisionsRef.current.get(pending.sessionId) ?? 0;
+    void api.saveDraft({ ...pending, draftRevision: baseRevision }).then((result) => {
+      draftSaveInFlightRef.current.delete(pending.sessionId);
+      if (result.accepted) {
+        // 只认服务端确认版本，旧回包不降低本地版本（审查 11）。
+        draftRevisionsRef.current.set(pending.sessionId, Math.max(draftRevisionsRef.current.get(pending.sessionId) ?? 0, result.draftRevision));
+        setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿已保存" }));
+        if (pendingDraftSavesRef.current.has(pending.sessionId)) flushDraftSave(pending.sessionId);
+      } else if (pending.draftText === result.serverDraftText) {
+        draftRevisionsRef.current.set(pending.sessionId, result.draftRevision);
+        setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿已保存" }));
+      } else {
+        // 冲突：保留本地副本供选择，不显示已保存、不覆盖。
+        setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿与另一端冲突，本地副本已保留" }));
+        setDraftConflict({ sessionId: pending.sessionId, serverText: result.serverDraftText, serverRevision: result.draftRevision });
+        if (!pendingDraftSavesRef.current.has(pending.sessionId)) pendingDraftSavesRef.current.set(pending.sessionId, pending);
+      }
     }).catch((error: unknown) => {
+      draftSaveInFlightRef.current.delete(pending.sessionId);
       console.error("[roundtable] 草稿保存失败", error);
       if (!pendingDraftSavesRef.current.has(pending.sessionId)) pendingDraftSavesRef.current.set(pending.sessionId, pending);
       setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿保存失败，原文保留在输入框，稍后自动重试" }));
+      const existingTimer = draftRetryTimersRef.current.get(pending.sessionId);
+      if (existingTimer) window.clearTimeout(existingTimer);
+      draftRetryTimersRef.current.set(pending.sessionId, window.setTimeout(() => flushDraftSave(pending.sessionId), 5000));
     });
   }
 };
+useEffect(() => {
+  const onOnline = () => flushDraftSave();
+  window.addEventListener("online", onOnline);
+  return () => window.removeEventListener("online", onOnline);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+}, []);
 useEffect(() => {
   if (displayedSessionId === null || !activeSession) return;
   if (!draftRevisionsRef.current.has(displayedSessionId)) draftRevisionsRef.current.set(displayedSessionId, activeSession.draftRevision ?? 0);
@@ -12151,10 +12232,8 @@ useEffect(() => {
   if (displayedSessionId === null) return;
   if (!restoredDraftSessionsRef.current.has(displayedSessionId)) return;
   const sessionId = displayedSessionId;
-  const revision = (draftRevisionsRef.current.get(sessionId) ?? 0) + 1;
-  draftRevisionsRef.current.set(sessionId, revision);
   pendingDraftSavesRef.current.set(sessionId, {
-    sessionId, draftText: drafts[sessionId] ?? "", targetMemberIds: selectedIds, draftRevision: revision,
+    sessionId, draftText: drafts[sessionId] ?? "", targetMemberIds: selectedIds,
   });
   const timer = window.setTimeout(() => flushDraftSave(sessionId), 800);
   return () => { window.clearTimeout(timer); if (displayedSessionIdRef.current !== sessionId) flushDraftSave(sessionId); };
@@ -14958,6 +15037,58 @@ return true;
               </div>
             )}
 
+            {displayedSessionId !== null && localQueueRows.filter((row) => row.sessionId === displayedSessionId).length > 0 && (
+              <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1">
+                {localQueueRows.filter((row) => row.sessionId === displayedSessionId).map((row) => (
+                  <span key={row.key} className="flex max-w-[320px] items-center gap-1.5 rounded-full bg-[var(--surface-alt)] py-1 pr-1.5 pl-3 text-[13px]" title={row.error || undefined}>
+                    <span className="min-w-0 truncate">{row.status === "sending" ? "正在排队…" : "排队失败"} · {row.quotes.length > 0 ? `引用 ${row.quotes.length} 条 · ` : ""}{row.content}</span>
+                    {row.status === "failed" && (
+                      <>
+                        <button type="button" aria-label={`重试排队：${row.content}`} className="shrink-0 underline-offset-2 hover:underline"
+                          onClick={() => {
+                            setLocalQueueRows((prev) => prev.map((entry) => entry.key === row.key ? { ...entry, status: "sending" as const, error: "" } : entry));
+                            enqueueSend.mutate(
+                              { sessionId: row.sessionId, content: row.content, chainMode: row.chainMode, skillId: row.skillId, skillAuto: row.skillAuto, quotes: row.quotes, clientRequestKey: row.key, targetMemberIds: row.targetMemberIds },
+                              {
+                                onSuccess: () => setLocalQueueRows((prev) => prev.filter((entry) => entry.key !== row.key)),
+                                onError: (error) => setLocalQueueRows((prev) => prev.map((entry) => entry.key === row.key ? { ...entry, status: "failed" as const, error: humanizeError(error, "排队没存上") } : entry)),
+                              },
+                            );
+                          }}>重试</button>
+                        <button type="button" aria-label={`复制排队失败内容回输入框：${row.content}`} className="shrink-0 underline-offset-2 hover:underline"
+                          onClick={() => {
+                            setDrafts((prev) => ({ ...prev, [row.sessionId]: (prev[row.sessionId] ?? "").trim() ? `${row.content}\n${prev[row.sessionId]}` : row.content }));
+                            setQuoteDrafts((prev) => [...prev, ...row.quotes.filter((q) => !prev.some((entry) => quoteKeyOf(entry) === quoteKeyOf(q)))].slice(0, MAX_QUOTES));
+                            setLocalQueueRows((prev) => prev.filter((entry) => entry.key !== row.key));
+                          }}>复制回输入框</button>
+                      </>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+            {draftConflict && displayedSessionId === draftConflict.sessionId && (
+              <div role="alert" className="panel-in mb-2 flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--border)] bg-[var(--warn-bg)] px-3.5 py-2.5 text-sm leading-relaxed">
+                <span className="min-w-0 flex-1">草稿在另一端有更新，你这边的本地副本已保留没被覆盖。服务端版本：{draftConflict.serverText.slice(0, 80) || "（空）"}</span>
+                <button type="button" aria-label="保留我的草稿并覆盖服务端" className="shrink-0 rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)]"
+                  onClick={() => {
+                    const sessionId = draftConflict.sessionId;
+                    draftRevisionsRef.current.set(sessionId, draftConflict.serverRevision);
+                    setDraftConflict(null);
+                    pendingDraftSavesRef.current.set(sessionId, { sessionId, draftText: drafts[sessionId] ?? "", targetMemberIds: selectedIds });
+                    flushDraftSave(sessionId);
+                  }}>保留我的</button>
+                <button type="button" aria-label="使用服务端草稿" className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px]"
+                  onClick={() => {
+                    const sessionId = draftConflict.sessionId;
+                    draftRevisionsRef.current.set(sessionId, draftConflict.serverRevision);
+                    suppressMentionSync(sessionId, draftConflict.serverText);
+                    setDrafts((prev) => ({ ...prev, [sessionId]: draftConflict.serverText }));
+                    setDraftConflict(null);
+                    setDraftSaveStatus((prev) => ({ ...prev, [sessionId]: "已使用服务端草稿" }));
+                  }}>用服务端的</button>
+              </div>
+            )}
             {displayedSessionId !== null && sessionQueuedSends.length > 0 && (
               <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1">
                 <span className="text-xs text-[var(--faint)]">已排队</span>
@@ -15002,27 +15133,82 @@ return true;
               </div>
             )}
 
-            {(state.data?.plans ?? []).filter((plan) => ["awaiting_confirmation", "running", "paused", "failed"].includes(plan.status)).slice(0, 1).map((plan) => (
-              <div key={plan.id} role="status" aria-label={`计划 ${plan.title}`} className="panel-in mb-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 shadow-[var(--shadow-composer)]">
-                <p className="text-sm font-medium">计划：{plan.title} <span className="font-normal text-[var(--dim)]">{plan.status === "awaiting_confirmation" ? "待确认（未派发、未计费）" : plan.status === "running" ? "执行中（上游已开始，仍可能计费）" : "已暂停（停止后续步骤）"} · 预估约 {Math.round(plan.steps.reduce((sum, st) => sum + st.estimatedTokens, 0) / 100) / 10}k token{plan.budgetTokens !== null ? ` · 预算 ${Math.round(plan.budgetTokens / 1000)}k` : ""}</span></p>
-                {plan.steps.map((step) => (
-                  <p key={step.id} className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{step.stepIndex}. {step.memberNames.join("、")} · {step.toolsEnabled ? "工具开" : "工具关"} · {step.status} · {step.instruction.slice(0, 100)} · 预计产物：{step.expectedOutput}{step.error ? ` · ${step.error}` : ""}</p>
-                ))}
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {plan.status === "awaiting_confirmation" && <button type="button" aria-label="确认执行计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "confirm" })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">确认执行</button>}
-                  {plan.status === "running" && <button type="button" aria-label="暂停计划后续步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "pause" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">暂停后续</button>}
-                  {plan.steps.some((st) => st.status === "failed") && <button type="button" aria-label="只重试失败步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "retryStep" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">只重试失败步</button>}
-                  <button type="button" aria-label="追加计划预算" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "addBudget" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">追加 100k 预算</button>
-                  <button type="button" aria-label="取消计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "cancel" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] text-[var(--danger)] disabled:opacity-50">取消计划</button>
+            {(() => {
+              const unfinishedPlans = (state.data?.plans ?? []).filter((plan) => ["awaiting_confirmation", "running", "paused", "failed"].includes(plan.status));
+              if (unfinishedPlans.length === 0) return null;
+              const visiblePlans = planListOpen ? unfinishedPlans : unfinishedPlans.slice(0, 1);
+              const pauseLabel = (reason: string) =>
+                reason === "manual" ? "你手动暂停" : reason === "budget" ? "预算不足暂停" : reason === "step_failed" ? "有步骤失败" : reason === "config_changed" ? "配置已变化，需重新确认" : reason === "member_unavailable" ? "确认成员不可用，等你替换" : reason === "unknown_result" ? "派发结果未知，核对后继续" : "已暂停";
+              return (
+                <div className="mb-2 space-y-2">
+                  {visiblePlans.map((plan) => (
+                    <div key={plan.id} role="status" aria-label={`计划 ${plan.title}`} className="panel-in rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 shadow-[var(--shadow-composer)]">
+                      <p className="text-sm font-medium">计划：{plan.title} <span className="font-normal text-[var(--dim)]">
+                        {plan.status === "awaiting_confirmation" ? `待确认（未派发、未计费 · 配置 v${plan.configVersion}）` : plan.status === "running" ? "执行中（上游已开始，仍可能计费）" : pauseLabel(plan.pauseReason)}
+                        {" · "}预估约 {Math.round(plan.steps.reduce((sum, st) => sum + st.estimatedTokens, 0) / 100) / 10}k token
+                        {plan.budgetTokens !== null ? ` · 计划预算 ${Math.round(plan.budgetTokens / 1000)}k（已用约 ${Math.round(plan.actualTokens / 1000)}k、剩约 ${Math.max(0, Math.round((plan.budgetTokens - plan.actualTokens) / 1000))}k）` : " · 计划未设上限"}
+                        {plan.sessionBudgetTokens !== null ? ` · 会话预算 ${Math.round(plan.sessionBudgetTokens / 1000)}k（已用约 ${Math.round(plan.sessionUsedTokens / 1000)}k${plan.sessionReservedTokens > 0 ? `、预留约 ${Math.round(plan.sessionReservedTokens / 1000)}k` : ""}、剩约 ${Math.max(0, Math.round((plan.sessionBudgetTokens - plan.sessionUsedTokens - plan.sessionReservedTokens) / 1000))}k）` : " · 会话未设预算"}
+                        {(plan.attachmentIds.length > 0 || plan.quotes.length > 0) ? ` · 绑定附件 ${plan.attachmentIds.length} 个/引用 ${plan.quotes.length} 条` : ""}
+                      </span></p>
+                      {plan.steps.map((step) => (
+                        <p key={step.id} className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
+                          {step.stepIndex}. {step.memberNames.join("、")}
+                          {Object.values(step.modelSelections).length > 0 ? `（${Object.values(step.modelSelections).join("、")}）` : ""}
+                          {" · "}{step.toolsEnabled ? "工具开" : "工具关"}
+                          {step.skillId !== null ? ` · 技能 ${(state.data?.skills ?? []).find((sk) => sk.id === step.skillId)?.name ?? `#${step.skillId}`}` : ""}
+                          {step.contextScope ? ` · ${step.contextScope === "full" ? "完整会话" : step.contextScope === "member" ? "仅相关" : "仅问题"}` : ""}
+                          {" · "}{step.status === "done" ? `已完成（${step.replyMessageIds.length} 条产出）` : step.status === "failed" ? `失败（待补 ${step.failedMemberIds.length} 位成员）` : step.status}
+                          {" · "}{step.instruction.slice(0, 100)} · 预计产物：{step.expectedOutput}
+                          {step.error ? ` · ${step.error}` : ""}
+                        </p>
+                      ))}
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {plan.status === "awaiting_confirmation" && <button type="button" aria-label="确认执行计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "confirm" })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">确认执行</button>}
+                        {plan.status === "running" && <button type="button" aria-label="暂停计划后续步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "pause" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">暂停后续</button>}
+                        {(plan.status === "paused" || plan.status === "failed") && (
+                          <button type="button" aria-label={plan.pauseReason === "unknown_result" ? "核对派发结果并继续计划" : "继续执行计划"} disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "resume" })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">
+                            {plan.pauseReason === "unknown_result" ? "核对并继续" : "继续"}
+                          </button>
+                        )}
+                        {plan.status !== "running" && <button type="button" aria-label="编辑计划步骤" onClick={() => setPlanEditorId(plan.id)} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px]">编辑计划</button>}
+                        {plan.steps.some((st) => st.status === "failed") && (
+                          <>
+                            <button type="button" aria-label="只重试失败成员" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "retryStep" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">只重试失败成员</button>
+                            <button type="button" aria-label="整步重跑失败步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "retryStep", rerunAll: true })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">整步重跑</button>
+                          </>
+                        )}
+                        {plan.budgetTokens !== null && <button type="button" aria-label="追加计划预算" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "addBudget" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">追加 100k 预算</button>}
+                        <button type="button" aria-label="取消计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "cancel" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] text-[var(--danger)] disabled:opacity-50">取消计划</button>
+                      </div>
+                    </div>
+                  ))}
+                  {unfinishedPlans.length > 1 && (
+                    <button type="button" aria-label={planListOpen ? "收起任务列表" : `展开全部 ${unfinishedPlans.length} 个未结束计划`} onClick={() => setPlanListOpen((v) => !v)} className="px-1 text-[12.5px] text-[var(--dim)] underline-offset-2 hover:underline">
+                      {planListOpen ? "收起任务列表" : `还有 ${unfinishedPlans.length - 1} 个未结束计划，展开任务列表`}
+                    </button>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })()}
             <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-[12.5px] text-[var(--dim)]">
               {displayedSessionId !== null && draftSaveStatus[displayedSessionId] && <span role="status">{draftSaveStatus[displayedSessionId]}</span>}
-              {state.data?.cost && <span>成本 已用约 {Math.round(state.data.cost.usedTokens / 100) / 10}k{state.data.cost.reservedTokens > 0 ? ` · 预留约 ${Math.round(state.data.cost.reservedTokens / 100) / 10}k` : ""}{state.data.cost.budgetTokens !== null ? ` / 预算 ${Math.round(state.data.cost.budgetTokens / 1000)}k` : ""}</span>}
+              {state.data?.cost && <span>成本 已用约 {Math.round(state.data.cost.usedTokens / 100) / 10}k{state.data.cost.reservedTokens > 0 ? ` · 预留约 ${Math.round(state.data.cost.reservedTokens / 100) / 10}k` : ""}{state.data.cost.budgetTokens !== null ? ` / 会话预算 ${Math.round(state.data.cost.budgetTokens / 1000)}k（剩约 ${Math.max(0, Math.round((state.data.cost.budgetTokens - state.data.cost.usedTokens - state.data.cost.reservedTokens) / 1000))}k）` : " / 会话未设预算"}</span>}
+              {costBudgetDraft === null ? (
+                <button type="button" aria-label="设置会话预算" disabled={displayedSessionId === null} onClick={() => setCostBudgetDraft(state.data?.cost.budgetTokens !== null && state.data?.cost.budgetTokens !== undefined ? String(Math.round(state.data.cost.budgetTokens / 1000)) : "")} className="underline-offset-2 hover:underline disabled:opacity-50">会话预算</button>
+              ) : (
+                <span className="flex items-center gap-1">
+                  <input aria-label="会话预算千 token，留空不设上限" inputMode="numeric" value={costBudgetDraft} onChange={(e) => setCostBudgetDraft(e.target.value.replace(/[^\d]/g, ""))} placeholder="k，留空不设" className="w-24 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[12.5px] text-[var(--text)] outline-none" />
+                  <button type="button" aria-label="保存会话预算" disabled={displayedSessionId === null || sessionFlags.isPending} onClick={() => { if (displayedSessionId !== null) sessionFlags.mutate({ sessionId: displayedSessionId, costBudgetTokens: costBudgetDraft.trim() === "" ? null : Math.round(Number(costBudgetDraft) * 1000) }, { onSuccess: () => setCostBudgetDraft(null) }); }} className="underline-offset-2 hover:underline disabled:opacity-50">保存</button>
+                  <button type="button" aria-label="取消设置会话预算" onClick={() => setCostBudgetDraft(null)} className="underline-offset-2 hover:underline">取消</button>
+                </span>
+              )}
               <button type="button" aria-label="创建检查点" disabled={displayedSessionId === null || createCheckpoint.isPending} onClick={() => createCheckpoint.mutate()} className="underline-offset-2 hover:underline disabled:opacity-50">创建检查点</button>
-              {(state.data?.checkpoints ?? []).filter((cp) => cp.hasSummary).slice(0, 1).map((cp) => (
-                <button key={cp.id} type="button" aria-label={`回滚摘要到检查点 ${cp.title}`} disabled={restoreCheckpoint.isPending} onClick={() => restoreCheckpoint.mutate(cp.id)} className="underline-offset-2 hover:underline disabled:opacity-50">回滚摘要到最近检查点</button>
+              {(state.data?.checkpoints ?? []).slice(0, 3).map((cp) => (
+                cp.hasSummary ? (
+                  <button key={cp.id} type="button" aria-label={`回滚摘要到检查点 ${cp.title}，覆盖至消息 ${cp.summaryUpToMessageId ?? ""}，不撤销外部操作与费用`} title={`可恢复摘要：${cp.title} · ${new Date(cp.createdAt).toLocaleString("zh-CN")} · 摘要覆盖至 #${cp.summaryUpToMessageId} · 证据 ${cp.evidenceMessageIds.map((id) => `#${id}`).join(" ")}；回滚只恢复摘要，不撤销外部操作与费用`} disabled={restoreCheckpoint.isPending} onClick={() => restoreCheckpoint.mutate(cp.id)} className="underline-offset-2 hover:underline disabled:opacity-50">回滚摘要：{cp.title.slice(0, 18)}</button>
+                ) : cp.messageId !== null ? (
+                  <button key={cp.id} type="button" aria-label={`从成果书签 ${cp.title} 分支`} title={`成果书签（无摘要快照，不能回滚摘要）：${cp.title} · 证据 ${cp.evidenceMessageIds.map((id) => `#${id}`).join(" ")}；点按从成果位置分支`} disabled={forkSession.isPending || displayedSessionId === null} onClick={() => { if (displayedSessionId !== null) forkSession.mutate({ sessionId: displayedSessionId, upToMessageId: cp.messageId }); }} className="underline-offset-2 hover:underline disabled:opacity-50">成果书签分支：{cp.title.slice(0, 18)}</button>
+                ) : null
               ))}
               <button type="button" aria-label="返回原阅读位置" onClick={returnToReadingPosition} className="underline-offset-2 hover:underline">返回原位置</button>
             </div>
@@ -15105,8 +15291,11 @@ return true;
                     </span>
                     <span className="ml-2">
                       用量约 {Math.round(activeDiscussion.tokensUsed / 1000)}k
-                      {activeDiscussion.tokensEstimated ? "（含估算）" : ""} /
+                      {activeDiscussion.tokensEstimated ? "（含估算）" : ""}
+                      {activeDiscussion.reservedTokens > 0 ? ` · 预留约 ${Math.round(activeDiscussion.reservedTokens / 1000)}k` : ""} /
                       上限 {Math.round(activeDiscussion.tokenBudget / 1000)}k
+                      {" · "}{activeDiscussion.contextScope === "full" ? "完整会话" : `仅话题+材料 ${activeDiscussion.materialMessageIds.length} 条+本场发言`}
+                      {activeDiscussion.budgetStatus === "paused" ? " · 预算暂停：追加预算继续或提前总结" : ""}
                     </span>
                     {activeDiscussion.focusQuestion &&
                       activeDiscussion.phase === "round" && (
@@ -16454,6 +16643,7 @@ return true;
             state.data?.context.calibratedAssembledTokens ?? 0
           }
           initialTopic={discussionSheetTopic}
+          materials={messages.filter((m) => !m.superseded && m.senderType !== "system" && m.content.trim()).slice(-8).reverse().map((m) => ({ id: m.id, label: `#${m.id} ${m.senderName}：${m.content.replace(/\s+/g, " ").slice(0, 60)}` }))}
           onClose={() => setDiscussionSheetTopic(null)}
           onStarted={() => {
             setSendNotice(
@@ -16463,6 +16653,23 @@ return true;
           }}
         />
       )}
+
+      {planEditorId !== null && (() => {
+        const plan = (state.data?.plans ?? []).find((entry) => entry.id === planEditorId);
+        if (!plan) return null;
+        return (
+          <PlanEditor
+            plan={plan}
+            members={members}
+            skills={state.data?.skills ?? []}
+            onClose={() => setPlanEditorId(null)}
+            onSaved={() => {
+              setSendNotice("计划已保存并回到待确认，确认后按新配置执行。");
+              void invalidate();
+            }}
+          />
+        );
+      })()}
 
       {galleryOpen && (
         <GallerySheet

@@ -175,16 +175,19 @@ const p1s1 = mkStep(plan1, 1, "done", "指令一");
 const p1s2 = mkStep(plan1, 2, "failed", "指令二");
 const p1s3 = mkStep(plan1, 3, "pending", "指令三");
 await Actions.controlPlan.handler(ctx, { planId: plan1, action: "addBudget", stepId: null, addTokens: 100000 });
-assert(stepRow(p1s2).status === "running", "addBudget 后先重派第2步（running）");
+assert(planRow(plan1).status === "paused", "addBudget 只加额度不自动执行（审查07）");
+await Actions.controlPlan.handler(ctx, { planId: plan1, action: "resume", stepId: null, addTokens: 1000 });
+assert(stepRow(p1s2).status === "running", "resume 后先重派第2步（running）");
 assert(stepRow(p1s3).status === "pending", "第3步没有被先发（仍 pending）");
 assert(userMsgsWith("指令二").length === 1, "第2步指令只发了一条");
 assert(userMsgsWith("指令三").length === 0, "第3步指令尚未发出");
 await simulateReply(p1s2);
 await Actions.controlPlan.handler(ctx, { planId: plan1, action: "addBudget", stepId: null, addTokens: 1000 });
+await Actions.syncDirect.handler(ctx, {}).catch(() => undefined);
 assert(stepRow(p1s2).status === "done", "第2步回复后 done");
 assert(stepRow(p1s3).status === "running", "之后才派第3步");
 await simulateReply(p1s3);
-await Actions.controlPlan.handler(ctx, { planId: plan1, action: "addBudget", stepId: null, addTokens: 1000 });
+await Actions.syncDirect.handler(ctx, {}).catch(() => undefined);
 await waitFor(() => planRow(plan1).status === "done", "计划一完成");
 assert(stepRow(p1s3).status === "done", "第3步 done");
 assert(planRow(plan1).status === "done", "全部完成后计划 done、不暂停");
@@ -198,7 +201,9 @@ await Actions.controlPlan.handler(ctx, { planId: plan2, action: "addBudget", ste
 assert(planRow(plan2).status === "paused", "中间步 failed 时计划落回 paused");
 assert(stepRow(p2s2).status === "pending" && userMsgsWith("门指令二").length === 0, "后面的 pending 没被跳步先发");
 await Actions.controlPlan.handler(ctx, { planId: plan2, action: "addBudget", stepId: null, addTokens: 100000 });
-assert(stepRow(p2s1).status === "running" && userMsgsWith("门指令一").length === 1, "paused 后 addBudget 重置并先派失败步");
+assert(stepRow(p2s1).status === "failed", "addBudget 不自动重置失败步");
+await Actions.controlPlan.handler(ctx, { planId: plan2, action: "resume", stepId: null, addTokens: 1000 });
+assert(stepRow(p2s1).status === "running" && userMsgsWith("门指令一").length === 1, "paused 后 resume 重置并先派失败步");
 
 // retryStep 跳步拒绝。
 const plan3 = mkPlan("计划三", "paused");

@@ -891,6 +891,12 @@ export const discussionRuns = sqliteTable("discussion_runs", {
   estimatedTokens: integer("estimated_tokens").notNull().default(0),
   deadlineAt: integer("deadline_at", { mode: "timestamp_ms" }),
   summaryMessageId: integer("summary_message_id"),
+  // 上下文范围（第二轮审查 03）：topic=只带话题+用户选定材料+
+  // 本场发言（默认），full=用户逐次明确选择完整会话。实际范围
+  // 随运行记录保存，派发不再强制 full。
+  contextScope: text("context_scope", { enum: ["topic", "full"] }).notNull().default("topic"),
+  materialMessageIds: text("material_message_ids").notNull().default("[]"),
+  topicMessageId: integer("topic_message_id"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -930,6 +936,10 @@ export const discussionTurns = sqliteTable("discussion_turns", {
   vote: text("vote").notNull().default(""),
   error: text("error"),
   attempts: integer("attempts").notNull().default(0),
+  // 本回合预算预留（审查 04）：派发前按回合保存，完成/失败/
+  // 取消时只结算一次（budgetSettled CAS），预留从运行总额释放。
+  reservedTokens: integer("reserved_tokens").notNull().default(0),
+  budgetSettled: integer("budget_settled", { mode: "boolean" }).notNull().default(false),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -1159,6 +1169,8 @@ export const blobGcQueue = sqliteTable("blob_gc_queue", {
   status: text("status", { enum: ["pending", "done", "retained", "failed"] }).notNull().default("pending"),
   attempts: integer("attempts").notNull().default(0),
   error: text("error"),
+  // 失败退避（审查 12）：下次可处理时间，旧失败项不堵新批次。
+  nextAttemptAt: integer("next_attempt_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
@@ -1180,6 +1192,20 @@ export const planRuns = sqliteTable("plan_runs", {
   actualTokens: integer("actual_tokens").notNull().default(0),
   chainId: integer("chain_id"),
   discussionId: integer("discussion_id"),
+  // 暂停原因（审查 07）：manual/budget/step_failed/config_changed/
+  // member_unavailable/unknown_result，界面据此给对应操作。
+  pauseReason: text("pause_reason").notNull().default(""),
+  // 配置版本（审查 06）：预览/编辑/执行共用同一份步骤数据，
+  // 每次编辑递增，执行按确认版本快照派发。
+  configVersion: integer("config_version").notNull().default(1),
+  // 带附件/引用生成计划（审查 01）：材料绑定待确认计划，
+  // 确认后第一步携带，确认前不派发。
+  attachmentIds: text("attachment_ids").notNull().default("[]"),
+  quotesJson: text("quotes_json").notNull().default(""),
+  chainMode: text("chain_mode", { enum: ["auto", "relay", "parallel"] }).notNull().default("auto"),
+  contextScope: text("context_scope").notNull().default(""),
+  skillId: integer("skill_id"),
+  skillAuto: integer("skill_auto", { mode: "boolean" }).notNull().default(true),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
@@ -1200,6 +1226,22 @@ export const planSteps = sqliteTable("plan_steps", {
   userMessageId: integer("user_message_id"),
   replyMessageId: integer("reply_message_id"),
   error: text("error"),
+  // 确认版本快照（审查 06）：模型/技能/上下文范围/材料随步骤
+  // 保存，执行不再读会话当前设置。
+  modelSelections: text("model_selections").notNull().default("{}"),
+  skillId: integer("skill_id"),
+  skillAuto: integer("skill_auto", { mode: "boolean" }).notNull().default(true),
+  contextScope: text("context_scope").notNull().default(""),
+  attachmentIds: text("attachment_ids").notNull().default("[]"),
+  quotesJson: text("quotes_json").notNull().default(""),
+  // 全部产出（审查 08）：多成员回复 id 按落地顺序累积，下一步
+  // 全部移交；failedMemberIds 记录未回复成员，重试只补他们。
+  replyMessageIds: text("reply_message_ids").notNull().default("[]"),
+  failedMemberIds: text("failed_member_ids").notNull().default("[]"),
+  // 中断恢复（审查 09）：尝试编号+稳定请求键+认领有效期。
+  attempt: integer("attempt").notNull().default(0),
+  requestKey: text("request_key"),
+  leaseExpiresAt: integer("lease_expires_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
@@ -1220,6 +1262,8 @@ export const checkpoints = sqliteTable("checkpoints", {
   planId: integer("plan_id"),
   chainId: integer("chain_id"),
   evidenceMessageIds: text("evidence_message_ids").notNull().default("[]"),
+  // summary=可恢复摘要 / bookmark=成果书签（审查 10），界面分开标。
+  kind: text("kind", { enum: ["summary", "bookmark"] }).notNull().default("summary"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
