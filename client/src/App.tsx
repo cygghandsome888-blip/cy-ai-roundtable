@@ -5555,9 +5555,69 @@ function estimateConfigTokens(text: string): number {
   }
   return Math.ceil(cjk * 0.8 + other / 4);
 }
+// 与服务端 stripConfigComments 同口径（第八轮）：完整注释块
+// 整块剥离，跨行/嵌套配平/未闭合删到文末/孤立结束符连同所
+// 在段落删，注释内容不进注入估算。
 function stripConfigCommentsClient(text: string): string {
-  return text
-    .replace(/<!--[\s\S]*?-->/g, "")
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const openAt = text.indexOf("<!--", i);
+    const closeAt = text.indexOf("-->", i);
+    const bangCloseAt = text.indexOf("--!>", i);
+    const orphanAt =
+      closeAt === -1
+        ? bangCloseAt
+        : bangCloseAt === -1
+          ? closeAt
+          : Math.min(closeAt, bangCloseAt);
+    if (orphanAt !== -1 && (openAt === -1 || orphanAt < openAt)) {
+      const before = out + text.slice(i, orphanAt);
+      const paragraphStart = before.lastIndexOf("\n\n");
+      out = paragraphStart === -1 ? "" : before.slice(0, paragraphStart + 2);
+      i = orphanAt + (text.startsWith("--!>", orphanAt) ? 4 : 3);
+      continue;
+    }
+    if (openAt === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, openAt);
+    if (text.startsWith("<!-->", openAt)) {
+      i = openAt + 5;
+      continue;
+    }
+    if (text.startsWith("<!--->", openAt)) {
+      i = openAt + 6;
+      continue;
+    }
+    let depth = 1;
+    let j = openAt + 4;
+    while (j < text.length && depth > 0) {
+      const nextOpen = text.indexOf("<!--", j);
+      const nextClose = text.indexOf("-->", j);
+      const nextBang = text.indexOf("--!>", j);
+      const close =
+        nextClose === -1
+          ? nextBang
+          : nextBang === -1
+            ? nextClose
+            : Math.min(nextClose, nextBang);
+      if (close === -1) {
+        j = text.length;
+        break;
+      }
+      if (nextOpen !== -1 && nextOpen < close) {
+        depth += 1;
+        j = nextOpen + 4;
+      } else {
+        depth -= 1;
+        j = close + (text.startsWith("--!>", close) ? 4 : 3);
+      }
+    }
+    i = j;
+  }
+  return out
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -9245,13 +9305,28 @@ function AssemblyView({ assembly }: { assembly: Assembly }) {
           {assembly.imageQuality
             ? `quality ${assembly.imageQuality}${assembly.imageQuality === "high" ? "（精细档，成本高于 low）" : ""} · `
             : ""}
+          {assembly.imageModel ? `模型 ${assembly.imageModel} · ` : ""}
           {assembly.imageSize ? `尺寸 ${assembly.imageSize} · ` : ""}
-          参考图 {assembly.imageReferenceCount} 张 ·{" "}
+          {assembly.imageAspectLabel
+            ? `画幅 ${assembly.imageAspectLabel} · `
+            : ""}
+          参考图计划发送 {assembly.imageReferenceCount} 张
+          {assembly.imageAttachedCount !== assembly.imageReferenceCount
+            ? `（挂载 ${assembly.imageAttachedCount} 张）`
+            : ""}{" "}
+          ·{" "}
           {assembly.imageEndpoint === "edits"
             ? "走 images/edits 传给接口（付费前检查可送达，缺图拦截不生成）"
             : assembly.imageEndpoint === "native"
-              ? "随请求发送（付费前检查可送达，缺图拦截不生成）"
-              : "images/generations"}
+              ? assembly.imageReferenceCount > 0
+                ? "随请求发送（付费前检查可送达，缺图拦截不生成）"
+                : "native 接口，参考图不发送"
+              : assembly.imageAttachedCount > 0
+                ? "已明确不用参考图，images/generations 纯文字生成"
+                : "images/generations"}
+          {assembly.imageConfigVersion
+            ? ` · 提示词规矩 AGENTS.md v${assembly.imageConfigVersion}`
+            : ""}
         </p>
       )}
       {assembly.trimNote && (

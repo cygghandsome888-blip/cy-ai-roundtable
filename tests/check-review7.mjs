@@ -224,8 +224,8 @@ for (const m of lite.members) {
   } else if (m.seatKey === "glm") {
     assert(docOf("identity").content.includes("Wang 手写"), "GLM 冲突的 Wang 编辑保留不覆盖");
     assert(
-      lite.members.find((x) => x.seatKey === "glm").skipped.some((t) => t.includes("冲突")),
-      "报告标明 GLM IDENTITY 冲突保留",
+      lite.members.find((x) => x.seatKey === "glm").skipped.some((t) => t.includes("全文不一致") && t.includes("保留")),
+      "报告标明 GLM IDENTITY 全文不一致保留（第八轮口径）",
     );
     assert(docOf("agents").content === liteDocs.agents, "GLM AGENTS 写精简版");
   } else {

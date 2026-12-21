@@ -414,11 +414,25 @@ const assembledContextSchema = z.object({
   visionModel: z.string().default(""),
   visionNote: z.string().default(""),
   // 生图座位本次实际参数（发送预览与付费调用同一份确认内容；
-  // 排队期间改规矩/质量不影响已确认的这次生成）。
+  // 排队期间改规矩/质量不影响已确认的这次生成）。第八轮起快照
+  // 完全固定：最终提示词（assembledText）+ 实际模型 + 计划发送
+  // 的参考图 ID 与顺序 + 质量 + 画幅尺寸 + 调用接口 + 提示词
+  // 规矩配置版本，执行只读快照、不重新获取附件或重判参考图/
+  // 画幅；imageReferenceCount 是计划发送数（明确不用参考图时
+  // 为 0），imageAttachedCount 是挂载数，两者分开显示。旧快照
+  // 没有新字段时按默认空处理，执行回退旧口径并明示。
   imageQuality: z.enum(["low", "medium", "high", ""]).default(""),
   imageSize: z.string().default(""),
   imageReferenceCount: z.number().default(0),
   imageEndpoint: z.enum(["", "generations", "edits", "native"]).default(""),
+  imageModel: z.string().default(""),
+  imageReferenceIds: z.array(z.number()).default([]),
+  imageAttachedCount: z.number().default(0),
+  imageAspectLabel: z.string().default(""),
+  imageAspectRatio: z.string().default(""),
+  imageConfigVersion: z.number().default(0),
+  imageTextOnly: z.boolean().default(false),
+  imageDecisionNote: z.string().default(""),
 });
 
 const contextInfoSchema = z.object({
@@ -2817,12 +2831,99 @@ function isApiSeat(member: MemberRow): boolean {
 function agentsKey(scope: AgentsScope, memberId: number, kind: AgentsKind): string {
   return `${scope}:${memberId}:${kind}`;
 }
+// HTML 注释整块剥离（第八轮）：注释是给 Wang 的填写提示，绝不
+// 进入模型上下文，token 估算同口径。按完整注释块扫描，不按行
+// 过滤：跨行块整块删；嵌套写法（块内再开 <!--）按配平深度删
+// 到最外层闭合，不让内层闭合后的尾巴漏出；未闭合注释从开头
+// 删到文末（保守）；孤立结束符（--> 前没有配对开头，多半是
+// 旧迁移删掉首行留下的注释尾巴）连同它所在段落开头到结束符
+// 一并删，不让注释中间行冒充正文注入。<!--> / <!---> 是合法
+// 的空注释，--!> 是不规范闭合，一并认。
 function stripConfigComments(text: string): string {
-  return text
-    .replace(/<!--[\s\S]*?-->/g, "")
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const openAt = text.indexOf("<!--", i);
+    const closeAt = text.indexOf("-->", i);
+    const bangCloseAt = text.indexOf("--!>", i);
+    const orphanAt =
+      closeAt === -1
+        ? bangCloseAt
+        : bangCloseAt === -1
+          ? closeAt
+          : Math.min(closeAt, bangCloseAt);
+    if (orphanAt !== -1 && (openAt === -1 || orphanAt < openAt)) {
+      // 孤立结束符：它之前的同段文字视为注释残留整段丢弃，
+      // 只保留更早的完整段落。
+      const before = out + text.slice(i, orphanAt);
+      const paragraphStart = before.lastIndexOf("\n\n");
+      out = paragraphStart === -1 ? "" : before.slice(0, paragraphStart + 2);
+      i = orphanAt + (text.startsWith("--!>", orphanAt) ? 4 : 3);
+      continue;
+    }
+    if (openAt === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, openAt);
+    // 空注释 <!--> / <!---> 立即闭合。
+    if (text.startsWith("<!-->", openAt)) {
+      i = openAt + 5;
+      continue;
+    }
+    if (text.startsWith("<!--->", openAt)) {
+      i = openAt + 6;
+      continue;
+    }
+    // 配平扫描：块内每多一个 <!-- 深度 +1，每个 -->/--!> -1，
+    // 深度归零才算整块结束；扫到文末仍未归零 = 未闭合，余下
+    // 全是注释内容，保守丢弃。
+    let depth = 1;
+    let j = openAt + 4;
+    while (j < text.length && depth > 0) {
+      const nextOpen = text.indexOf("<!--", j);
+      const nextClose = text.indexOf("-->", j);
+      const nextBang = text.indexOf("--!>", j);
+      const close =
+        nextClose === -1
+          ? nextBang
+          : nextBang === -1
+            ? nextClose
+            : Math.min(nextClose, nextBang);
+      if (close === -1) {
+        j = text.length;
+        break;
+      }
+      if (nextOpen !== -1 && nextOpen < close) {
+        depth += 1;
+        j = nextOpen + 4;
+      } else {
+        depth -= 1;
+        j = close + (text.startsWith("--!>", close) ? 4 : 3);
+      }
+    }
+    i = j;
+  }
+  return out
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+// 配置全文比较（第八轮）：规范化空白（换行符、行尾空白、连续
+// 空行、首尾空白）后全文相等才算同一份模板。升级识别只认全
+// 文相等，绝不按标题/开头判断——保留原标题在下面追加私人规
+// 则的文档与模板全文不等，一律保留不替换。
+function normalizeConfigText(text: string): string {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+function configContentEquals(a: string, b: string): boolean {
+  return normalizeConfigText(a) === normalizeConfigText(b);
 }
 // 种子内容（精简版，2026-12-21 Wang 采用）：常驻规则要短。
 // 全局 USER/AGENTS 用精简稿；已知六个席位 IDENTITY/AGENTS 用
@@ -2862,10 +2963,10 @@ function seedAgentsDoc(
   }
   return LITE_MEMORY_PLACEHOLDER;
 }
-// 旧版全局种子（精简前）：仅供 applyLiteAgentsConfig 识别存量
-// 「恢复种子」版本可安全替换，不再注入。
-const LEGACY_GLOBAL_AGENTS_SEED_HEAD = "# AGENTS.md · 全局共用规矩";
-const LEGACY_GLOBAL_USER_SEED_HEAD = "<!-- USER.md · 关于 Wang";
+// 第八轮：不再保存旧版全局种子的标题/开头做前缀识别。旧模板
+// 识别只认规范化空白后的全文相等（见 configContentEquals 与
+// applyLiteAgentsConfig）；无法全文确认是未改动模板的存量文档
+// （含保留旧标题追加私人规则的）一律保留并在报告里说明。
 async function loadAgentsBundle(ctx: Ctx): Promise<AgentsBundle> {
   const saved = new Map<string, AgentsDoc>();
   try {
@@ -3718,6 +3819,14 @@ imageQuality: "" as const,
 imageSize: "",
 imageReferenceCount: 0,
 imageEndpoint: "" as const,
+imageModel: "",
+imageReferenceIds: [],
+imageAttachedCount: 0,
+imageAspectLabel: "",
+imageAspectRatio: "",
+imageConfigVersion: 0,
+imageTextOnly: false,
+imageDecisionNote: "",
 };
 }
 
@@ -4323,29 +4432,139 @@ function extractImagePromptPlan(
   };
 }
 
+// ---- 生图指令意图解析（第八轮：否定语义）----------------------
+// 参考图用不用、质量选哪档直接影响付费请求，不能只在整段消
+// 息里找关键词：否定句（「不要忽略参考图」「不需要高质量」）、
+// 画面内容词（「纯文字海报」是画面只用文字、不是不用参考
+// 图）、过程词（「把草稿精修成正式成图」以最终要求为准）都
+// 会让裸关键词误判。解析规则：
+// - 先按子句切分，逐子句判断；明确参数 quality=high 最优先。
+// - 参考图：只有明确的「不用/忽略/不要参考（图/原图）」「纯
+//   文字生成」「按描述重绘」才判不用；带双重否定（不要忽略、
+//   别不用、不能忽略）判用；「参考这张图做纯文字海报」里
+//   「纯文字」修饰画面且同句有参考图要求，判用。冲突或拿不
+//   准时保守保留参考图并明示（宁可带图，不静默丢图）。
+// - 质量：否定高质量（不需要/不用/无需/别用高质量）绝不升
+//   high，落到非 high 档（low/medium 按其余线索或型号默认封
+//   顶 medium）；「草稿…精修/正式成图」同句出现时以最终成
+//   图要求为准 high；低质量即可/快速出图/草稿预览判 low。
+// 判断结果写进发送预览与快照（imageDecisionNote），用户发送
+// 前能核对、改说法纠正；执行只读快照不再重判。
+type ImageIntent = {
+  // true=明确不用参考图（纯文字生成）；false=用/保留参考图。
+  textOnly: boolean;
+  referenceNote: string;
+  qualityOverride: ImageQuality | null;
+  qualityNote: string;
+  uncertain: boolean;
+};
+function parseImageIntent(userContent: string): ImageIntent {
+  const text = userContent.replace(/\s+/g, " ");
+  let uncertain = false;
+
+  // --- 参考图 ---
+  // 先认双重否定（不要忽略参考图），把它从文本里摘掉再判
+  // 「不用」，免得内层「忽略参考图」被误读；再把明确不用短
+  // 语摘掉判「保留」，免得「别参考这张图」里的「参考这张
+  // 图」被误读成要求参考。
+  const doubleNegation =
+    /(不要|别|不能|不可|禁止|切勿|勿)(忽略|不用|不要|放弃|跳过)(参考图|原图|这张图|那张图|图片)?/;
+  const hasDoubleNegation = doubleNegation.test(text);
+  const textNoDouble = text.replace(new RegExp(doubleNegation, "g"), " ");
+  // 明确不用：不用/不要/别用/无需/忽略 + 参考图/原图（及宾
+  // 语在前的说法），或纯文字生成/按描述重绘这类生成方式表
+  // 述（「纯文字海报」单独出现是画面内容，不算）。
+  const dropPattern =
+    /(不用|不要|别用|无需|无须|不需要|忽略|跳过|放弃)(参考图|原图|这张图|那张图)|(参考图|原图)(不用|不要|忽略|算了)|(这张图|那张图|参考图|原图)(别|不要|不用)参考|纯文字(生成|出图|作图)|(只|仅)按(文字)?描述(生成|重绘|画)|按描述重绘|(不参考|不要参考|别参考|无需参考)(这张|那张|原)?(图|图片)?/;
+  const dropReference = dropPattern.test(textNoDouble);
+  const textNoDrop = textNoDouble.replace(new RegExp(dropPattern, "g"), " ");
+  const keepReference =
+    hasDoubleNegation ||
+    /(务必|必须|一定要|记得)(参考|用|带上?)(参考图|原图|这张图)?/.test(textNoDrop) ||
+    /参考(这张|那张|上面|附带)?(图|图片)/.test(textNoDrop) ||
+    /(按|照着|根据|用)(参考图|原图|这张图)/.test(textNoDrop);
+  let textOnly = false;
+  let referenceNote: string;
+  if (keepReference && dropReference) {
+    // 同一句里两种说法冲突：保守保留参考图并明示。
+    uncertain = true;
+    referenceNote =
+      "指令里同时出现用与不用参考图的说法，拿不准已保守保留参考图发送（发送前可改说法纠正）";
+  } else if (dropReference) {
+    textOnly = true;
+    referenceNote = "指令明确不用参考图，纯文字生成，挂载的参考图不发送";
+  } else if (keepReference) {
+    referenceNote = "指令要求参考随附图片，参考图随请求发送";
+  } else if (/纯文字/.test(text)) {
+    // 「纯文字海报」等画面内容表述：不据此丢参考图。
+    referenceNote =
+      "「纯文字」按画面内容理解（画面只用文字），参考图仍随请求发送";
+  } else {
+    referenceNote = "带了参考图默认随请求发送（明确说不用参考图才纯文字生成）";
+  }
+
+  // --- 质量 ---
+  let qualityOverride: ImageQuality | null = null;
+  let qualityNote = "";
+  const explicit = text.match(/quality\s*[:=]\s*(low|medium|high)/i);
+  const negatedHigh =
+    /(不需要|不用|无需|无须|不要|别用|别|没必要|不必)(用|要)?(太)?(高|精细|精修|正式)(质量|画质|档|成图|版)?/.test(
+      text,
+    ) ||
+    /(高质量|高画质)(就)?(不用|不要|没必要|不必|算了)/.test(text) ||
+    /不用(那么)?(精细|讲究)/.test(text);
+  const negatedLow =
+    /(不要|别|不用|不需要|无需)(低质量|低画质|草稿|草图|快速出图)/.test(text);
+  const wantsLow =
+    /(低质量|低画质)(即可|就行|就好|没关系)?/.test(text) ||
+    /快速(出图|预览|生成|来一张)/.test(text) ||
+    /先看个大概|随便(画|来)一?张|草图(即可|就行)/.test(text);
+  const draftCue = /草稿|草图|快速预览/.test(text);
+  const finalCue =
+    /精修|精细(成图|版|一点)?|正式成图|成图|高质量|高画质|精细档/.test(text);
+  const wantsMedium = /标准质量|中等质量|标准画质|中等画质/.test(text);
+  if (explicit?.[1]) {
+    qualityOverride = explicit[1].toLowerCase() as ImageQuality;
+    qualityNote = "指令明确参数";
+  } else if (negatedHigh) {
+    // 否定高质量：绝不升 high；有 low 线索用 low，否则封顶
+    // medium（型号默认 high 也被这句压下来，预览明示）。
+    qualityOverride = wantsLow || draftCue ? "low" : "medium";
+    qualityNote = "指令明确不需要高质量，不升 high 档";
+  } else if (negatedLow) {
+    qualityOverride = finalCue ? "high" : "medium";
+    qualityNote = "指令明确不要低质量/草稿档";
+  } else if (finalCue && draftCue) {
+    // 「把草稿精修成正式成图」：草稿是输入、成图是要求，以
+    // 最终要求为准。
+    qualityOverride = "high";
+    qualityNote = "指令要求把草稿做成正式成图，以最终成图要求为准（成本高于 low）";
+  } else if (wantsLow || (draftCue && !finalCue)) {
+    qualityOverride = "low";
+    qualityNote = "指令用途（草稿/快速/低质量即可）";
+  } else if (finalCue) {
+    qualityOverride = "high";
+    qualityNote = "指令用途（精细/高质量，成本高于 low）";
+  } else if (wantsMedium) {
+    qualityOverride = "medium";
+    qualityNote = "指令用途（标准质量）";
+  }
+  return { textOnly, referenceNote, qualityOverride, qualityNote, uncertain };
+}
+
 // OpenAI 生图质量：按型号默认（Flare low 快速、Sunburst high
 // 精细且成本更高），成员管理的模型列表可改每个型号的默认；
-// 指令里的用途词当次覆盖（草稿/快速预览→low，精细/高质量→
-// high，标准质量→medium，或直接写 quality=high）。发送预览
-// 明示实际 quality 与成本影响，付费调用用同一份确认值。
+// 指令意图（parseImageIntent，处理否定语义）当次覆盖。发送
+// 预览明示实际 quality 与成本影响，付费调用用快照确认值。
 type ImageQuality = "low" | "medium" | "high";
 function resolveImageQuality(
   member: MemberRow,
   modelName: string,
   userContent: string,
 ): { quality: ImageQuality; sourceLabel: string } {
-  const explicit = userContent.match(/quality\s*[:=]?\s*(low|medium|high)/i);
-  if (explicit?.[1]) {
-    return { quality: explicit[1].toLowerCase() as ImageQuality, sourceLabel: "指令指定" };
-  }
-  if (/草稿|快速预览|先看个大概|低质量|低画质/.test(userContent)) {
-    return { quality: "low", sourceLabel: "指令用途（草稿/快速）" };
-  }
-  if (/高质量|高画质|精细成图|正式成图|精修版/.test(userContent)) {
-    return { quality: "high", sourceLabel: "指令用途（精细/高质量，成本高于 low）" };
-  }
-  if (/标准质量|中等质量|标准画质/.test(userContent)) {
-    return { quality: "medium", sourceLabel: "指令用途（标准质量）" };
+  const intent = parseImageIntent(userContent);
+  if (intent.qualityOverride) {
+    return { quality: intent.qualityOverride, sourceLabel: intent.qualityNote };
   }
   const option = modelOptionFor(member, modelName);
   if (option?.imageQuality) {
@@ -4368,16 +4587,20 @@ function resolveImageQuality(
 }
 // 用户明确说不用参考图时才允许纯文字生成；否则带了参考图就
 // 是必要参考图，付费前检查可送达、缺图拦截（见 directImageCall）。
+// 否定语义在 parseImageIntent 里处理，这里只取结论。
 function imageTextOnlyExplicit(userContent: string): boolean {
-  return /纯文字|不用参考图|忽略参考图|不要参考图|按描述重绘|不用原图|忽略原图/.test(
-    userContent,
-  );
+  return parseImageIntent(userContent).textOnly;
 }
 
 // 生图座位的发送快照/预览：assembledText 就是实际发给生图 API
 // 的最终 prompt，Wang 在发送预览里能直接核对，不再是会话原文。
-// meta 带本次型号与参考图张数，quality/尺寸/端点随快照冻结，
-// 排队期间改规矩或质量不改变已确认的这次生成。
+// 第八轮快照完全固定：meta 带本次实际模型与挂载参考图 ID（顺
+// 序即发送顺序），意图解析（否定语义）在此一次定案——计划发
+// 送的参考图 ID/张数、quality、画幅尺寸、调用接口、提示词规
+// 矩配置版本全部写进快照；预览明示判断（用不用参考图、质量
+// 档与依据、不确定时保守保留并说明），用户发送前可改说法纠
+// 正；执行只读快照，不重新获取附件、不重判参考图与画幅，排
+// 队期间改规矩/质量/附件都不改变已确认的这次生成。
 function imageSeatAssembly(
   base: Assembly,
   history: { id: number; senderType: string; senderName: string; content: string }[],
@@ -4386,7 +4609,7 @@ function imageSeatAssembly(
   quoteMessageId: number | null = null,
   quotes: QuoteRef[] = [],
   rules?: { text: string; version: number } | null,
-  meta?: { member: MemberRow; modelName: string; referenceCount: number },
+  meta?: { member: MemberRow; modelName: string; referenceIds: number[] },
 ): Assembly {
   const plan = extractImagePromptPlan(
     history,
@@ -4402,16 +4625,23 @@ function imageSeatAssembly(
   const quality = meta
     ? resolveImageQuality(meta.member, meta.modelName, userContent)
     : null;
-  const referenceCount = meta?.referenceCount ?? 0;
+  const intent = parseImageIntent(userContent);
+  const attachedIds = meta?.referenceIds ?? [];
+  // 计划发送 = 明确不用参考图时 0 张，否则挂载的全部（顺序
+  // 不变）；挂载数与计划发送数分开记录与显示。
+  const plannedIds = intent.textOnly ? [] : [...attachedIds];
   const endpoint = isGeminiImage
     ? ("native" as const)
-    : referenceCount > 0 && !imageTextOnlyExplicit(userContent)
+    : plannedIds.length > 0
       ? ("edits" as const)
       : ("generations" as const);
+  const decisionNote = meta
+    ? `${intent.referenceNote}；挂载参考图 ${attachedIds.length} 张、计划发送 ${plannedIds.length} 张${plannedIds.length > 0 ? `（附件 ${plannedIds.map((id) => `#${id}`).join("、")}，付费前检查可送达，缺图拦截不生成）` : ""}`
+    : "";
   const paramNote = meta
     ? isGeminiImage
-      ? `；生图参数：模型 ${meta.modelName} · 目标画幅 ${plan.aspectLabel} · 参考图 ${referenceCount} 张随请求发送${referenceCount > 0 ? "（付费前检查可送达，缺图拦截不生成）" : ""}`
-      : `；生图参数：模型 ${meta.modelName} · quality ${quality?.quality}（${quality?.sourceLabel}）· 实际尺寸 ${plan.openAiSize}（目标画幅 ${plan.aspectLabel}）· ${endpoint === "edits" ? `参考图 ${referenceCount} 张走 images/edits 传给接口（付费前检查可送达，缺图拦截不生成）` : referenceCount > 0 ? "已明确纯文字生成，参考图不发送" : "无参考图，走 images/generations"}`
+      ? `；生图参数（快照固定）：模型 ${meta.modelName} · 目标画幅 ${plan.aspectLabel}${plan.geminiAspectRatio ? `（${plan.geminiAspectRatio}）` : ""} · 接口 native generateContent · ${decisionNote}`
+      : `；生图参数（快照固定）：模型 ${meta.modelName} · quality ${quality?.quality}（${quality?.sourceLabel}）· 实际尺寸 ${plan.openAiSize}（目标画幅 ${plan.aspectLabel}）· 接口 images/${endpoint} · ${decisionNote}`
     : "";
   return {
     ...base,
@@ -4423,8 +4653,16 @@ function imageSeatAssembly(
     trimNote: `${plan.note}${rules ? `；已附提示词规矩 AGENTS.md v${rules.version}` : ""}${paramNote}`,
     imageQuality: isGeminiImage ? ("" as const) : (quality?.quality ?? ("" as const)),
     imageSize: isGeminiImage ? "" : plan.openAiSize,
-    imageReferenceCount: referenceCount,
+    imageReferenceCount: plannedIds.length,
     imageEndpoint: meta ? endpoint : ("" as const),
+    imageModel: meta?.modelName ?? "",
+    imageReferenceIds: plannedIds,
+    imageAttachedCount: attachedIds.length,
+    imageAspectLabel: plan.aspectLabel,
+    imageAspectRatio: plan.geminiAspectRatio ?? "",
+    imageConfigVersion: rules?.version ?? 0,
+    imageTextOnly: intent.textOnly,
+    imageDecisionNote: decisionNote,
     agentsConfigSummary: rules ? `AGENTS.md（提示词规矩） v${rules.version}` : "",
     systemContext: "",
     indexText: "",
@@ -5963,10 +6201,10 @@ async function notifyManager(
     if (isImageSeat(member)) {
       const isOpenAiImage = member.providerType === "openai-image";
       const helperText = isOpenAiImage
-        ? `OpenAI 生图已通过 CodexAuv 中转站（custom.codexauv-openai-image 连接器，与文本 OpenAI 是两个 Key）接通并真实验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv-openai-image/bin/image.py generate，从 stdin 传 JSON {"model": "${member.modelName}", "prompt": "<画面描述>", "size": "<contextsByMember 该成员 imageSize，空则 1024x1024>", "quality": "<contextsByMember 该成员 imageQuality：Flare 默认 low、Sunburst 精细档默认 high（成本更高，发送预览已明示），指令用途可覆盖>", "out": "<保存图片的本地路径，如 /tmp/roundtable-image.png>"}，model 必须用用户这次选的 ${member.modelName}（gpt-image-2.6-flare 快速出图 / gpt-image-2.6-sunburst 精细），quality/size 必须用 contextsByMember 里预览冻结的值，不要自行降到 low。密钥在保险箱里，不要向用户索要、不要写进空间。`
+        ? `OpenAI 生图已通过 CodexAuv 中转站（custom.codexauv-openai-image 连接器，与文本 OpenAI 是两个 Key）接通并真实验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv-openai-image/bin/image.py generate，从 stdin 传 JSON {"model": "${member.modelName}", "prompt": "<画面描述>", "size": "<contextsByMember 该成员 imageSize，空则 1024x1024>", "quality": "<contextsByMember 该成员 imageQuality：Flare 默认 low、Sunburst 精细档默认 high（成本更高，发送预览已明示），指令用途可覆盖>", "out": "<保存图片的本地路径，如 /tmp/roundtable-image.png>"}，model 必须用用户这次选的 ${member.modelName}（gpt-image-2.6-flare 快速出图 / gpt-image-2.6-sunburst 精细），quality/size 必须用 contextsByMember 里预览冻结的值（imageQuality/imageSize/imageModel/imageEndpoint/imageReferenceIds 都是发送快照固定值），不要自行降到 low、不要换模型或接口。密钥在保险箱里，不要向用户索要、不要写进空间。`
         : `Gemini 生图已通过 CodexAuv 中转站（custom.codexauv-gemini-image 连接器，与文本 Gemini 是两个 Key）接通并真实验证：运行 python3 ~/workspace/custom-connectors/custom.codexauv-gemini-image/bin/image.py generate-native（必须用这个 Gemini 原生端点子命令，OpenAI 风格端点对这个分组不可用），从 stdin 传 JSON {"model": "${member.modelName}", "prompt": "<画面描述>", "out": "<保存图片的本地路径，如 /tmp/roundtable-image.png>"}，model 必须用用户这次选的 ${member.modelName}（gemini-nano-banana-3 最新、实测约 20 秒 / gemini-nano-banana-2.1 上一代）。用户带了参考图时再加 "reference_images": ["<参考图本地路径>", ...]。密钥在保险箱里，不要向用户索要、不要写进空间。`;
       instructions.push(
-        `其中 ${member.name}（memberId: ${member.id}，${modelText}${endpointText}）是生图座位（requestKind=image），这次是生图请求，不是聊天：用户要的是生成一张图片，经你调用生图 API 后把图片发回本会话。${helperText}画面描述（prompt）以 listPendingMessages 该条 content 的用户原文为准：原文已经是完整画面描述就原样用；原文里有「刚才那张 / 上一版 / 这个风格」这类指代时，结合该成员 contextsByMember 的上下文把指代展开成完整画面描述再传，但不要把整段对话塞进 prompt、不要擅自改用户要的画面。用户这条消息带了图片附件（attachments 里 kind=image）就是图生图/改图参考：先用 getAttachmentImage（attachmentId 传该附件 id）取字节存到本地（attachments 里的 url 是空间相对路径、外部取不到，不要用 url 下载），Gemini 生图按上面 reference_images 传本地路径；OpenAI 生图参考图必须走 images/edits 真正传图（helper 支持 reference_images 就传本地路径）；helper 不支持参考图、或参考图取不到字节/超 4 张/单张超 6MB 时，在付费前拦截：不要生成、不要按描述重绘冒充改图，用 postMemberMessage 发文字说明参考图无法送达及解决办法（填直连 Key 走空间直连 edits，或用户明确说纯文字生成）。只有用户明确说纯文字/不用参考图时才可无参考图生成并在回发文字标注。回发文字注明实际 quality/尺寸/参考图张数。付费防重：同一条消息只许调用一次生图 API；若不确定上次是否已生成（超时/中断/重试本任务），先查本会话是否已有该成员对这条消息的图片回复，有就不要再生成，绝不为验证效果重复生成。生成成功后，用 postMemberMessage 以 ${member.name} 身份把图片发回本会话：memberId 传 ${member.id}，replyToMessageId 传 ${messageId}，sessionId 传该会话 id，executionId 传 executions 里该 memberId 的 executionId，images 传 [{"dataBase64": "<生成图片文件的 base64>", "filename": "<文件名，如 openai-image.png>", "mimeType": "image/png"}]（mimeType 按实际图片格式），content 可留空或写一句简短说明（不要自己加模型名前缀，空间会按这次选的模型标注发送者）。生成失败（通道、余额、限流、内容拦截等）时绝不要伪造图片或拿别的图冒充：用 postMemberMessage 以 ${member.name} 身份发一条文字说明失败原因（content 写清原因、不带 images，executionId 传 executions 里该 memberId 的 executionId），队列照常完成。`,
+        `其中 ${member.name}（memberId: ${member.id}，${modelText}${endpointText}）是生图座位（requestKind=image），这次是生图请求，不是聊天：用户要的是生成一张图片，经你调用生图 API 后把图片发回本会话。${helperText}画面描述（prompt）以 listPendingMessages 该条 content 的用户原文为准：原文已经是完整画面描述就原样用；原文里有「刚才那张 / 上一版 / 这个风格」这类指代时，结合该成员 contextsByMember 的上下文把指代展开成完整画面描述再传，但不要把整段对话塞进 prompt、不要擅自改用户要的画面。参考图以 contextsByMember 该成员发送快照为准：imageReferenceIds 是计划发送的参考图附件 ID 与顺序（imageAttachedCount 是挂载数、imageTextOnly=true 表示明确不用参考图一张不发、imageDecisionNote 是判断说明），不要按 attachments 清单自行增删或重判否定语义；按 imageReferenceIds 顺序先用 getAttachmentImage（attachmentId 传该附件 id）取字节存到本地，快照里的参考图取不到就付费前拦截说明、不要换其他图或改纯文字生成（attachments 里的 url 是空间相对路径、外部取不到，不要用 url 下载），Gemini 生图按上面 reference_images 传本地路径；OpenAI 生图参考图必须走 images/edits 真正传图（helper 支持 reference_images 就传本地路径）；helper 不支持参考图、或参考图取不到字节/超 4 张/单张超 6MB 时，在付费前拦截：不要生成、不要按描述重绘冒充改图，用 postMemberMessage 发文字说明参考图无法送达及解决办法（填直连 Key 走空间直连 edits，或用户明确说纯文字生成）。只有快照 imageTextOnly=true 才可无参考图生成并在回发文字标注。回发文字注明实际 quality/实际请求尺寸（尺寸降级重试时写降级后的实际尺寸并注明原目标）/参考图张数。付费防重：同一条消息只许调用一次生图 API；若不确定上次是否已生成（超时/中断/重试本任务），先查本会话是否已有该成员对这条消息的图片回复，有就不要再生成，绝不为验证效果重复生成。生成成功后，用 postMemberMessage 以 ${member.name} 身份把图片发回本会话：memberId 传 ${member.id}，replyToMessageId 传 ${messageId}，sessionId 传该会话 id，executionId 传 executions 里该 memberId 的 executionId，images 传 [{"dataBase64": "<生成图片文件的 base64>", "filename": "<文件名，如 openai-image.png>", "mimeType": "image/png"}]（mimeType 按实际图片格式），content 可留空或写一句简短说明（不要自己加模型名前缀，空间会按这次选的模型标注发送者）。生成失败（通道、余额、限流、内容拦截等）时绝不要伪造图片或拿别的图冒充：用 postMemberMessage 以 ${member.name} 身份发一条文字说明失败原因（content 写清原因、不带 images，executionId 传 executions 里该 memberId 的 executionId），队列照常完成。`,
       );
       continue;
     }
@@ -12057,6 +12295,44 @@ type GeneratedImage = {
   plan: ImagePromptPlan;
 };
 
+// 第八轮生图快照完全固定：用户确认（发送/点重新生成）时定案
+// 的全部付费参数——最终提示词、实际模型、计划发送的参考图
+// ID 与顺序、质量、画幅尺寸、调用接口、提示词规矩配置版本。
+// 执行只读这份快照：不重新提炼提示词、不重新获取附件清单、
+// 不重判参考图/画幅/质量；快照里的参考图被删/读不到时付费
+// 前明确报错拦截，绝不静默换图或改纯文字生成。
+type FrozenImageRequest = {
+  prompt: string;
+  model: string;
+  quality: string;
+  size: string;
+  aspectLabel: string;
+  aspectRatio: string;
+  endpoint: string;
+  referenceIds: number[];
+  attachedCount: number;
+  textOnly: boolean;
+  configVersion: number;
+  decisionNote: string;
+};
+function frozenImageFromAssembly(entry: Assembly): FrozenImageRequest | null {
+  if (!entry.imageEndpoint && !entry.imageModel) return null;
+  return {
+    prompt: entry.assembledText,
+    model: entry.imageModel,
+    quality: entry.imageQuality,
+    size: entry.imageSize,
+    aspectLabel: entry.imageAspectLabel,
+    aspectRatio: entry.imageAspectRatio,
+    endpoint: entry.imageEndpoint,
+    referenceIds: [...entry.imageReferenceIds],
+    attachedCount: entry.imageAttachedCount,
+    textOnly: entry.imageTextOnly,
+    configVersion: entry.imageConfigVersion,
+    decisionNote: entry.imageDecisionNote,
+  };
+}
+
 // 付费生图唯一入口（幂等账本）：claim_key = 成员+模型+锚点消息
 // +prompt 哈希+意图键。界面每次点击「重新生成」带新意图键 =
 // 用户明确再生成一次；不带意图键的 agent/post_submit/派发重试
@@ -12072,23 +12348,25 @@ async function paidImageCall(
     attachments: AttachmentInfo[];
     anchorMessageId: number;
     intent: string;
-    // 派发路径传入发送快照冻结的 prompt/quality/尺寸/端点：
-    // 排队期间改规矩或默认质量不改变已确认的这次生成。显式
-    // 重新生成不传，走当前规矩（新意图）。
-    frozen?: {
-      prompt: string;
-      quality: string;
-      size: string;
-      endpoint: string;
-      referenceCount: number;
-    } | null;
+    // 发送/重新生成确认时冻结的完整付费参数（见
+    // FrozenImageRequest）：执行只读快照。旧消息没有快照时
+    // 才按当前规矩提炼（兼容路径，预览会标非快照）。
+    frozen?: FrozenImageRequest | null;
   },
 ): Promise<GeneratedImage & { reused: boolean; claimKey: string }> {
   const db = ctx.db<typeof schema>();
-  const basePlan = await planImageCall(ctx, args.userMessage, args.member);
-  const plan = args.frozen?.prompt
-    ? { ...basePlan, prompt: args.frozen.prompt }
-    : basePlan;
+  const plan: ImagePromptPlan = args.frozen?.prompt
+    ? {
+        prompt: args.frozen.prompt,
+        source: "user",
+        sourceLabel: "发送快照固定的最终提示词",
+        aspectLabel: args.frozen.aspectLabel || "方形",
+        openAiSize: args.frozen.size || "1024x1024",
+        geminiAspectRatio: args.frozen.aspectRatio || null,
+        requestedCount: 1,
+        note: `生图参数按发送快照固定执行（模型 ${args.frozen.model || args.member.modelName}、接口 ${args.frozen.endpoint || "按参考图判定"}、计划参考图 ${args.frozen.referenceIds.length} 张${args.frozen.configVersion ? `、提示词规矩 AGENTS.md v${args.frozen.configVersion}` : ""}），预览与实际调用一致`,
+      }
+    : await planImageCall(ctx, args.userMessage, args.member);
   const promptHash = strongHash(plan.prompt);
   // 幂等键只认意图（成员+模型+锚点+意图），不含 prompt 哈希：
   // 规矩/版本变化不该让同一次意图变成第二次付费调用。
@@ -12524,17 +12802,62 @@ async function imageApiHttpCall(
 
 // 必要参考图预检（付费前）：带了参考图且没明确说纯文字生成时，
 // 每张都必须能真正送达——超 4 张、单张超 6MB、字节读不到都在
-// 付费前拦截说明，不生成后才提示没用参考图。
+// 付费前拦截说明，不生成后才提示没用参考图。第八轮：有发送
+// 快照时只按快照的参考图 ID 与顺序取图，附件清单里找不到
+// （被删/解绑）或读不到字节都明确报错拦截，绝不静默换成其
+// 他图、更不改纯文字生成；快照说不用参考图就一张不发。
 async function loadNecessaryReferences(
   ctx: Ctx,
   attachments: AttachmentInfo[],
   userContent: string,
+  frozen?: FrozenImageRequest | null,
 ): Promise<{
   refs: { attachment: AttachmentInfo; dataBase64: string; mimeType: string }[];
   textOnly: boolean;
   attachedCount: number;
 }> {
   const images = attachments.filter((a) => a.kind === "image");
+  if (frozen) {
+    if (frozen.textOnly || frozen.referenceIds.length === 0) {
+      return {
+        refs: [],
+        textOnly: frozen.textOnly && frozen.attachedCount > 0,
+        attachedCount: frozen.attachedCount,
+      };
+    }
+    if (frozen.referenceIds.length > 4) {
+      throw new DirectError(
+        `发送快照里计划参考图有 ${frozen.referenceIds.length} 张，超过一次可送达上限 4 张，已在付费前拦截、没有生成。请删到 4 张以内重新发送，或明确说「纯文字生成」不用参考图。`,
+      );
+    }
+    const byId = new Map(images.map((a) => [a.id, a]));
+    const planned: AttachmentInfo[] = [];
+    for (const id of frozen.referenceIds) {
+      const attachment = byId.get(id);
+      if (!attachment) {
+        throw new DirectError(
+          `发送快照里的参考图附件 #${id} 已不存在（可能被删除或解绑），已在付费前拦截、没有生成，也没有换用其他图片或改纯文字生成。请重新上传参考图再发送。`,
+        );
+      }
+      planned.push(attachment);
+    }
+    const refs: { attachment: AttachmentInfo; dataBase64: string; mimeType: string }[] = [];
+    for (const attachment of planned) {
+      if (attachment.sizeBytes > 6 * 1024 * 1024) {
+        throw new DirectError(
+          `参考图「${attachment.filename}」超过 6MB 送达上限，已在付费前拦截、没有生成。请换一张小一点的，或明确说「纯文字生成」不用参考图。`,
+        );
+      }
+      const image = await fetchAttachmentImage(ctx, attachment);
+      if (!image) {
+        throw new DirectError(
+          `参考图「${attachment.filename}」（附件 #${attachment.id}）没能读到字节、无法送达，已在付费前拦截、没有生成，也没有换用其他图片。请重新上传这张图，或明确说「纯文字生成」不用参考图。`,
+        );
+      }
+      refs.push({ attachment, dataBase64: image.dataBase64, mimeType: image.mimeType });
+    }
+    return { refs, textOnly: false, attachedCount: frozen.attachedCount };
+  }
   if (images.length === 0 || imageTextOnlyExplicit(userContent)) {
     return { refs: [], textOnly: images.length > 0, attachedCount: images.length };
   }
@@ -12568,13 +12891,7 @@ async function directImageCall(
   userMessage: MessageRow,
   attachments: AttachmentInfo[],
   precomputedPlan?: ImagePromptPlan,
-  frozen?: {
-    prompt: string;
-    quality: string;
-    size: string;
-    endpoint: string;
-    referenceCount: number;
-  } | null,
+  frozen?: FrozenImageRequest | null,
 ): Promise<GeneratedImage> {
   // 提炼层：引用式指令从最近成员消息提取干净提示词，绝不把
   // 会话原文/组装上下文整包当 prompt（见 extractImagePromptPlan）。
@@ -12585,7 +12902,10 @@ async function directImageCall(
     ctx,
     attachments,
     userMessage.content,
+    frozen ?? null,
   );
+  // 快照固定实际模型；旧快照无模型时用座位本次型号。
+  const modelName = frozen?.model || member.modelName;
 
   if (member.providerType === "gemini-image") {
     const base = normalizeEndpoint(member.endpointUrl);
@@ -12599,15 +12919,21 @@ async function directImageCall(
       });
     }
     const referencesSent = refs.length;
+    // 画幅读快照（第八轮）：快照里没有画幅就是不传，不按当前
+    // 附件/指令重判；旧路径才用提炼计划。
+    const aspectRatio = frozen
+      ? frozen.aspectRatio || null
+      : plan.geminiAspectRatio;
+    let aspectDropped = false;
     let result = await imageApiHttpCall(ctx, {
-      url: `${nativeBase}/models/${encodeURIComponent(member.modelName)}:generateContent`,
+      url: `${nativeBase}/models/${encodeURIComponent(modelName)}:generateContent`,
       apiKey,
       body: {
         contents: [{ parts }],
         generationConfig: {
           responseModalities: ["TEXT", "IMAGE"],
-          ...(plan.geminiAspectRatio
-            ? { imageConfig: { aspectRatio: plan.geminiAspectRatio } }
+          ...(aspectRatio
+            ? { imageConfig: { aspectRatio } }
             : {}),
         },
       },
@@ -12615,12 +12941,14 @@ async function directImageCall(
     });
     if (
       (result.status === 400 || result.status === 422) &&
-      plan.geminiAspectRatio
+      aspectRatio
     ) {
       // 渠道不认 imageConfig 时去掉画幅参数重试（prompt 文本里
-      // 已写明画幅），不因为参数形态整单失败。参考图原样保留。
+      // 已写明画幅），不因为参数形态整单失败。参考图原样保留，
+      // 成功回执注明画幅参数已降级去掉。
+      aspectDropped = true;
       result = await imageApiHttpCall(ctx, {
-        url: `${nativeBase}/models/${encodeURIComponent(member.modelName)}:generateContent`,
+        url: `${nativeBase}/models/${encodeURIComponent(modelName)}:generateContent`,
         apiKey,
         body: {
           contents: [{ parts }],
@@ -12672,10 +13000,13 @@ async function directImageCall(
     }
     const notes: string[] = [
       referencesSent > 0
-        ? `（参考图 ${referencesSent} 张已随请求发送；模型 ${member.modelName}）`
+        ? `（参考图 ${referencesSent} 张已随请求发送；模型 ${modelName}${aspectRatio ? ` · 画幅 ${aspectRatio}` : ""}）`
         : textOnly
-          ? "（已按明确要求纯文字生成，参考图未发送）"
-          : `（无参考图；模型 ${member.modelName}）`,
+          ? `（已按明确要求纯文字生成，参考图未发送；模型 ${modelName}${aspectRatio ? ` · 画幅 ${aspectRatio}` : ""}）`
+          : `（无参考图；模型 ${modelName}${aspectRatio ? ` · 画幅 ${aspectRatio}` : ""}）`,
+      ...(aspectDropped
+        ? [`（画幅参数 ${aspectRatio} 被接口拒绝，已去掉该参数重试生成，prompt 文本里仍写明目标画幅 ${plan.aspectLabel}；实际画幅以图片为准）`]
+        : []),
     ];
     return {
       content: [text.trim(), planNote, ...notes].filter(Boolean).join("\n"),
@@ -12701,7 +13032,17 @@ async function directImageCall(
       : resolveImageQuality(member, member.modelName, userMessage.content)
           .quality;
   const size = frozen?.size || plan.openAiSize;
-  const useEdits = refs.length > 0;
+  // 接口读快照（第八轮）：快照定 edits 就走 edits、定
+  // generations 就走 generations，不按执行时附件重判；快照与
+  // 实际参考图不一致（edits 却无图）付费前明确报错。
+  const useEdits = frozen?.endpoint
+    ? frozen.endpoint === "edits"
+    : refs.length > 0;
+  if (useEdits && refs.length === 0) {
+    throw new DirectError(
+      "发送快照定的是带参考图改图（images/edits），但快照参考图没能取到，已在付费前拦截、没有改成纯文字生成。请重新上传参考图再发送。",
+    );
+  }
   const endpoint = useEdits ? "edits" : "generations";
   let result = useEdits
     ? await imageApiHttpCall(ctx, {
@@ -12709,7 +13050,7 @@ async function directImageCall(
         apiKey,
         form: {
           fields: {
-            model: member.modelName,
+            model: modelName,
             prompt,
             n: "1",
             size,
@@ -12730,24 +13071,34 @@ async function directImageCall(
     : await imageApiHttpCall(ctx, {
         url: `${base}/images/generations`,
         apiKey,
-        body: { model: member.modelName, prompt, n: 1, size, quality },
+        body: { model: modelName, prompt, n: 1, size, quality },
         allowedHost: endpointHostOf(member),
       });
+  // 第八轮尺寸降级：仅当接口错误明确指向尺寸时才退方图重试
+  // 一次（其他 400/422 是参数/内容拒绝，换尺寸重试只会再付
+  // 一次费）；edits 失败不重试、更不降级 generations。最终请
+  // 求尺寸记 finalSize，成功回执写实际尺寸并注明降级，不再
+  // 显示最初要求的尺寸冒充结果。
+  let finalSize = size;
+  let sizeDowngraded = false;
+  const sizeError =
+    /size|dimension|width|height|aspect|尺寸|画幅/i.test(result.bodyText);
   if (
     !useEdits &&
     (result.status === 400 || result.status === 422) &&
-    size !== "1024x1024"
+    size !== "1024x1024" &&
+    sizeError
   ) {
-    // 无参考图且尺寸被拒时退方图重试一次；edits 失败不重试、
-    // 更不降级 generations（那会付费生成一张没用参考图的图）。
+    sizeDowngraded = true;
+    finalSize = "1024x1024";
     result = await imageApiHttpCall(ctx, {
       url: `${base}/images/generations`,
       apiKey,
       body: {
-        model: member.modelName,
+        model: modelName,
         prompt,
         n: 1,
-        size: "1024x1024",
+        size: finalSize,
         quality,
       },
       allowedHost: endpointHostOf(member),
@@ -12798,12 +13149,15 @@ async function directImageCall(
   if (images.length === 0) {
     throw new DirectError("生图接口没有返回图片");
   }
+  const sizeNote = sizeDowngraded
+    ? `请求尺寸 ${finalSize}（原目标 ${size} 被接口以尺寸错误拒绝，已降级方形重试；返回图片像素未核验，尺寸为请求尺寸）`
+    : `请求尺寸 ${finalSize}`;
   const notes: string[] = [
     useEdits
-      ? `（参考图 ${refs.length} 张已走 images/edits 发送；模型 ${member.modelName} · quality ${quality} · 尺寸 ${size}）`
+      ? `（参考图 ${refs.length} 张已走 images/edits 发送；模型 ${modelName} · quality ${quality} · ${sizeNote}）`
       : textOnly
-        ? `（已按明确要求纯文字生成，参考图未发送；模型 ${member.modelName} · quality ${quality} · 尺寸 ${size} · images/${endpoint}）`
-        : `（无参考图；模型 ${member.modelName} · quality ${quality} · 尺寸 ${size} · images/${endpoint}）`,
+        ? `（已按明确要求纯文字生成，参考图未发送；模型 ${modelName} · quality ${quality} · ${sizeNote} · images/${endpoint}）`
+        : `（无参考图；模型 ${modelName} · quality ${quality} · ${sizeNote} · images/${endpoint}）`,
   ];
   return {
     content: [planNote, ...notes].join("\n"),
@@ -13125,22 +13479,18 @@ async function executeDirectDispatch(
       const frozenEntry = parseContextSnapshot(
         userMessage.contextSnapshot,
       ).find((entry) => entry.memberId === member.id);
+      // 第八轮：执行只读发送快照的完整冻结参数（提示词/模型/
+      // 参考图 ID 与顺序/质量/画幅/接口/配置版本），不按当前
+      // 附件与设置重判；附件清单只用来按 ID 取字节。
+      const frozen = frozenEntry ? frozenImageFromAssembly(frozenEntry) : null;
       const generated = await paidImageCall(ctx, {
-        member: seat,
+        member: frozen?.model ? withModelSnapshot(seat, frozen.model) : seat,
         apiKey,
         userMessage,
         attachments,
         anchorMessageId: userMessage.id,
         intent: `dispatch:${dispatch.id}`,
-        frozen: frozenEntry
-          ? {
-              prompt: frozenEntry.assembledText,
-              quality: frozenEntry.imageQuality,
-              size: frozenEntry.imageSize,
-              endpoint: frozenEntry.imageEndpoint,
-              referenceCount: frozenEntry.imageReferenceCount,
-            }
-          : null,
+        frozen,
       });
       if (await wasCancelled()) return "skipped";
       await postSeatReply(ctx, seat, {
@@ -14929,9 +15279,9 @@ async function performSend(
                   member,
                   modelName:
                     targetModels[String(member.id)] ?? selectedModelOf(member),
-                  referenceCount: currentAttachments.filter(
+                  referenceIds: currentAttachments.filter(
                     (attachment) => attachment.kind === "image",
-                  ).length,
+                  ).map((attachment) => attachment.id),
                 },
               )
             : entry;
@@ -18121,6 +18471,7 @@ async function runImageRegenInPlace(
         modelName: string;
         startedMs: number;
         generated: Awaited<ReturnType<typeof paidImageCall>>;
+        assembly: Assembly | null;
       }
     | {
         kind: "failed";
@@ -18251,6 +18602,38 @@ async function runImageRegenInPlace(
           (await loadAttachmentsByMessage(ctx, [userMessage.id], true)).get(
             userMessage.id,
           ) ?? [];
+        // 第八轮：点「重新生成」即一次新确认，当场组装并冻结
+        // 完整付费参数（提示词/模型/参考图 ID 与顺序/质量/画
+        // 幅/接口/配置版本），执行与 429 重试只读这份快照；
+        // 成功后同一份写回原问题快照，预览与实际调用一致。
+        const snapshotEntry = parseContextSnapshot(
+          userMessage.contextSnapshot,
+        ).find((entry) => entry.memberId === seat.id);
+        const regenHistory =
+          userMessage.sessionId !== null
+            ? (await loadSessionHistory(ctx, userMessage.sessionId)).filter(
+                (row) => row.id < userMessage.id,
+              )
+            : [];
+        const assembly = snapshotEntry
+          ? imageSeatAssembly(
+              snapshotEntry,
+              regenHistory,
+              userMessage.content,
+              userMessage.quoteExcerpt ?? "",
+              userMessage.quoteMessageId ?? null,
+              quotesOfRow(userMessage),
+              imagePromptRules(seatForCall, await loadAgentsBundle(ctx)),
+              {
+                member: seatForCall,
+                modelName,
+                referenceIds: attachments
+                  .filter((attachment) => attachment.kind === "image")
+                  .map((attachment) => attachment.id),
+              },
+            )
+          : null;
+        const frozen = assembly ? frozenImageFromAssembly(assembly) : null;
         const startedMs = Date.now();
         let generated: Awaited<ReturnType<typeof paidImageCall>>;
         const intent = args.intentFor(messageId);
@@ -18262,6 +18645,7 @@ async function runImageRegenInPlace(
             attachments,
             anchorMessageId: messageId,
             intent,
+            frozen,
           });
         } catch (firstError) {
           const firstMessage =
@@ -18280,6 +18664,7 @@ async function runImageRegenInPlace(
             attachments,
             anchorMessageId: messageId,
             intent,
+            frozen,
           });
         }
         return {
@@ -18290,6 +18675,7 @@ async function runImageRegenInPlace(
           modelName,
           startedMs,
           generated,
+          assembly,
         };
       } catch (error) {
         return {
@@ -18483,28 +18869,10 @@ async function runImageRegenInPlace(
       const snapshot = parseContextSnapshot(
         freshUserMessage?.contextSnapshot ?? "",
       );
-      if (freshUserMessage && snapshot.length > 0) {
-        const sessionHistory = (
-          await loadSessionHistory(ctx, reply.sessionId)
-        ).filter((row) => row.id < freshUserMessage.id);
-        const regenAgentsBundle = await loadAgentsBundle(ctx);
+      if (freshUserMessage && snapshot.length > 0 && item.assembly) {
+        // 写回确认时冻结的那一份，不重新组装（第八轮）。
         const updated = snapshot.map((entry) =>
-          entry.memberId === seat.id
-            ? imageSeatAssembly(
-                entry,
-                sessionHistory,
-                freshUserMessage.content,
-                freshUserMessage.quoteExcerpt ?? "",
-                freshUserMessage.quoteMessageId ?? null,
-                quotesOfRow(freshUserMessage),
-                imagePromptRules(seat, regenAgentsBundle),
-                {
-                  member: seat,
-                  modelName,
-                  referenceCount: entry.imageReferenceCount,
-                },
-              )
-            : entry,
+          entry.memberId === seat.id ? (item.assembly as Assembly) : entry,
         );
         await db
           .update(schema.messages)
@@ -20963,9 +21331,9 @@ export const Actions = {
                 member,
                 modelName:
                   targetModels[String(member.id)] ?? selectedModelOf(member),
-                referenceCount: messageAttachments.filter(
-                  (attachment) => attachment.kind === "image",
-                ).length,
+                referenceIds: messageAttachments.filter(
+                    (attachment) => attachment.kind === "image",
+                  ).map((attachment) => attachment.id),
               },
             )
           : entry;
@@ -24880,9 +25248,9 @@ export const Actions = {
                   modelName:
                     previewSelections[String(member.id)] ??
                     selectedModelOf(member),
-                  referenceCount: previewAttachments.filter(
+                  referenceIds: previewAttachments.filter(
                     (attachment) => attachment.kind === "image",
-                  ).length,
+                  ).map((attachment) => attachment.id),
                 },
               )
             : entry;
@@ -25020,9 +25388,9 @@ export const Actions = {
                   modelName:
                     parseTargetModels(message.targetModels)[String(member.id)] ??
                     selectedModelOf(member),
-                  referenceCount: messageAttachments.filter(
+                  referenceIds: messageAttachments.filter(
                     (attachment) => attachment.kind === "image",
-                  ).length,
+                  ).map((attachment) => attachment.id),
                 },
               )
             : entry;
@@ -27920,6 +28288,20 @@ export const Actions = {
             skipped.push(`${AGENTS_KIND_LABEL[kind]}（已有 v${current}，不覆盖）`);
             continue;
           }
+          // 第八轮私人内容保护：v0 种子里迁入的自定义身份文档/
+          // soulText 是 Wang 的内容，详细版写入会让它不再生效
+          // ——跳过保留，不覆盖。
+          if (
+            (kind === "identity" &&
+              !member.identityDocIsDefault &&
+              member.identityDoc.trim()) ||
+            (kind === "soul" && member.soulText.trim())
+          ) {
+            skipped.push(
+              `${AGENTS_KIND_LABEL[kind]}（种子含 Wang 自定义内容，保留不覆盖）`,
+            );
+            continue;
+          }
           if (!args.dryRun) {
             try {
               await ctx.db<typeof schema>().insert(schema.agentsConfigVersions).values({
@@ -27981,7 +28363,7 @@ export const Actions = {
 
   applyLiteAgentsConfig: defineAction({
     description:
-      "采用精简版 AGENTS 式配置（2026-12-21 Wang 决定）：全局 USER/AGENTS、四个文本席位 IDENTITY/AGENTS 写精简稿，SOUL/MEMORY 变注释占位（保留 Wang 已有私人记录有效行、只删与详细版/模板重复行），两个生图席位只改 AGENTS（其余三份保留详细版作说明、不注入）；五个内置技能同步精简触发词与指令（只更新仍是旧版内置内容的行，改过的保留、删掉的不复活、不新建同名）。全部走版本机制成为新版本（来源 lite_seed），详细版保留在版本历史可回滚；与精简稿冲突的 Wang 编辑一律保留并在报告 skipped 里说明，绝不盲覆盖。重复调用幂等。dryRun=true 只报告不落库。零付费、不派发、不调用任何模型。",
+      "采用精简版 AGENTS 式配置（2026-12-21 Wang 决定）：全局 USER/AGENTS、四个文本席位 IDENTITY/AGENTS 写精简稿，SOUL/MEMORY 变注释占位（先整块剥离 HTML 注释、保留 Wang 私人记录有效行、只删详细版重复行），两个生图席位只改 AGENTS（其余三份保留详细版作说明、不注入）；五个内置技能同步精简触发词与指令（只更新仍是旧版内置内容的行，改过的保留、删掉的不复活、不新建同名）。全部走版本机制成为新版本（来源 lite_seed），详细版保留在版本历史可回滚；第八轮私人内容保护：模板识别只认规范化空白后的全文相等（不按标题/开头/来源判断），保留原标题追加私人规则等全文不一致的文档一律保留并在报告 skipped 里说明，绝不盲覆盖。重复调用幂等。dryRun=true 只报告不落库。零付费、不派发、不调用任何模型。",
     request: z.object({
       dryRun: z.boolean().default(false),
     }),
@@ -28048,37 +28430,29 @@ export const Actions = {
         );
         return true;
       };
-      // 可安全替换判定：种子 v0 / 详细版原文 / 恢复种子 / 已是
-      // 精简稿。Wang 保存/追加/回滚出的其他内容一律保留报告。
-      const replaceable = (
-        doc: AgentsDoc,
-        detailedText: string | null,
-        liteText: string,
-      ): boolean =>
-        doc.version === 0 ||
-        doc.source === "detailed_seed" ||
-        doc.source === "restore_seed" ||
-        doc.content.trim() === liteText.trim() ||
-        (detailedText !== null && doc.content.trim() === detailedText.trim());
+      // 可安全替换判定（第八轮）：只认规范化空白后的全文相等
+      // ——当前内容与已知模板（精简稿/详细版原文）逐字一致才
+      // 视为未改动的模板。绝不按标题/开头/来源字段判断：保留
+      // 原标题在下面追加私人规则、或在模板后加一行偏好的文
+      // 档，全文与模板不等，一律保留并在报告说明。无法全文确
+      // 认的旧种子同样保留（宁可不升级，不丢私人内容）。
+      const replaceable = (doc: AgentsDoc, templates: string[]): boolean =>
+        templates.some((template) => configContentEquals(doc.content, template));
 
       const globalApplied: string[] = [];
       const globalSkipped: string[] = [];
-      for (const { kind, liteText, legacyHead } of [
-        { kind: "user" as AgentsKind, liteText: LITE_GLOBAL_USER, legacyHead: LEGACY_GLOBAL_USER_SEED_HEAD },
-        { kind: "agents" as AgentsKind, liteText: LITE_GLOBAL_AGENTS, legacyHead: LEGACY_GLOBAL_AGENTS_SEED_HEAD },
+      for (const { kind, liteText } of [
+        { kind: "user" as AgentsKind, liteText: LITE_GLOBAL_USER },
+        { kind: "agents" as AgentsKind, liteText: LITE_GLOBAL_AGENTS },
       ]) {
         const doc = effectiveAgentsDoc(bundle, "global", null, kind, roster);
-        if (doc.content.trim() === liteText.trim() && doc.version > 0) {
+        if (configContentEquals(doc.content, liteText) && doc.version > 0) {
           globalSkipped.push(`${AGENTS_KIND_LABEL[kind]}（全局，已是精简版 v${doc.version}）`);
           continue;
         }
-        const canReplace =
-          replaceable(doc, null, liteText) ||
-          doc.content.trimStart().startsWith(legacyHead) ||
-          stripConfigComments(doc.content) === "";
-        if (!canReplace) {
+        if (!replaceable(doc, [liteText])) {
           globalSkipped.push(
-            `${AGENTS_KIND_LABEL[kind]}（全局，已有 Wang 编辑 v${doc.version}，与精简稿冲突、保留原内容）`,
+            `${AGENTS_KIND_LABEL[kind]}（全局，当前内容与已知模板全文不一致 v${doc.version}，可能含 Wang 私人规则、保留原内容不替换）`,
           );
           continue;
         }
@@ -28116,7 +28490,7 @@ export const Actions = {
               ];
         for (const { kind, liteText, detailedText } of kinds) {
           const doc = effectiveAgentsDoc(bundle, "member", member, kind, roster);
-          if (doc.content.trim() === liteText.trim() && doc.version > 0) {
+          if (configContentEquals(doc.content, liteText) && doc.version > 0) {
             skipped.push(`${AGENTS_KIND_LABEL[kind]}（已是精简版 v${doc.version}）`);
             continue;
           }
@@ -28131,9 +28505,9 @@ export const Actions = {
             );
             continue;
           }
-          if (!replaceable(doc, detailedText, liteText)) {
+          if (!replaceable(doc, [liteText, detailedText])) {
             skipped.push(
-              `${AGENTS_KIND_LABEL[kind]}（已有 Wang 编辑 v${doc.version}，与精简稿冲突、保留原内容）`,
+              `${AGENTS_KIND_LABEL[kind]}（当前内容与已知模板全文不一致 v${doc.version}，可能含 Wang 私人内容、保留原内容不替换）`,
             );
             continue;
           }
@@ -28162,22 +28536,21 @@ export const Actions = {
                 kept = member.soulText.trim().split("\n").filter((l) => l.trim());
               }
             } else {
-              kept = doc.content
+              // 第八轮：先按完整注释块剥离（跨行/嵌套/未闭合
+              // 整块删），再逐行保留私人记录、删详细版重复行。
+              // 旧逻辑只删注释首行，中间行会冒充私人记录留下
+              // 并注入模型——现在注释内容整块不进保留行。
+              kept = stripConfigComments(doc.content)
                 .split("\n")
                 .filter((line) => {
                   const trimmed = line.trim();
-                  return (
-                    trimmed !== "" &&
-                    !detailedLines.has(trimmed) &&
-                    trimmed !== placeholder.trim() &&
-                    !trimmed.startsWith("<!--")
-                  );
+                  return trimmed !== "" && !detailedLines.has(trimmed);
                 });
             }
             preservedLines += kept.length;
             const target =
               kept.length > 0 ? `${placeholder}\n\n${kept.join("\n")}` : placeholder;
-            if (doc.content.trim() === target.trim() && doc.version > 0) {
+            if (configContentEquals(doc.content, target) && doc.version > 0) {
               skipped.push(
                 `${AGENTS_KIND_LABEL[kind]}（已是精简占位${kept.length ? `+保留 ${kept.length} 行私人记录` : ""} v${doc.version}）`,
               );
