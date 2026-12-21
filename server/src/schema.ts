@@ -894,6 +894,9 @@ export const discussionRuns = sqliteTable("discussion_runs", {
   tokensUsed: integer("tokens_used").notNull().default(0),
   reservedTokens: integer("reserved_tokens").notNull().default(0),
   budgetStatus: text("budget_status", { enum: ["ok", "paused", "exceeded"] }).notNull().default("ok"),
+  // 预算暂停发生在哪个阶段（第四轮审查）：总结/投票预留不足后
+  // 不重复认领同一回合，等追加预算或按已有票数结束。
+  budgetPausedPhase: text("budget_paused_phase").notNull().default(""),
   tokensEstimated: integer("tokens_estimated", { mode: "boolean" })
     .notNull()
     .default(false),
@@ -1138,6 +1141,10 @@ export const messageExecutions = sqliteTable("message_executions", {
   actualTotalTokens: integer("actual_total_tokens"),
   // 无真实 usage 时按预留估算结算并如实标记（第三轮审查）。
   usageEstimated: integer("usage_estimated", { mode: "boolean" }).notNull().default(false),
+  // 原地重新生图独立消耗记录（第四轮审查）：每次实际付费生成
+  // 一条执行记录，imageCount 单列次数；无可比 usage 时
+  // actualTotalTokens 为空并标估算，不报零成本。
+  imageCount: integer("image_count").notNull().default(0),
   planId: integer("plan_id"),
   planStepId: integer("plan_step_id"),
   chainStepId: integer("chain_step_id"),
@@ -1220,6 +1227,11 @@ export const planRuns = sqliteTable("plan_runs", {
   actualEstimated: integer("actual_estimated", { mode: "boolean" }).notNull().default(false),
   // 自动检查点创建失败留痕（第三轮审查）：界面可补建，不静默吞错。
   checkpointError: text("checkpoint_error").notNull().default(""),
+  // 保存中状态（第四轮审查）：编辑保存先认领 saving 租约、步骤
+  // 与材料写完才发布新 configVersion；saving 期间确认被拦截，
+  // 不会确认到主表新、步骤旧的混合版本。
+  savingToken: text("saving_token"),
+  savingLeaseExpiresAt: integer("saving_lease_expires_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [
@@ -1254,6 +1266,10 @@ export const planSteps = sqliteTable("plan_steps", {
   failedMemberIds: text("failed_member_ids").notNull().default("[]"),
   // 中断恢复（审查 09）：尝试编号+稳定请求键+认领有效期。
   attempt: integer("attempt").notNull().default(0),
+  // 历史归档行（第四轮审查）：0040 把重复步骤改负序号 cancelled
+  // 保留追溯，与编辑中的临时负序号分开标记；所有执行流程只读
+  // archivedAt 为空的有效步骤，归档行永不派发/确认/重试。
+  archivedAt: integer("archived_at", { mode: "timestamp_ms" }),
   requestKey: text("request_key"),
   leaseExpiresAt: integer("lease_expires_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),

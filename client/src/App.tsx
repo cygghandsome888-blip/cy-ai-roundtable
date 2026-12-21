@@ -9609,7 +9609,10 @@ export function App() {
   >(null);
   const [planEditorId, setPlanEditorId] = useState<number | null>(null);
   const [planListOpen, setPlanListOpen] = useState(false);
-  const [costBudgetDraft, setCostBudgetDraft] = useState<string | null>(null);
+  // 会话预算输入绑定会话 ID（第四轮审查 P2）：切换会话自动关闭，
+  // 不会把 A 会话填的值保存给 B 会话。
+  const [costBudgetDraft, setCostBudgetDraft] = useState<{ sessionId: number; value: string } | null>(null);
+  const [rerunConfirmPlanId, setRerunConfirmPlanId] = useState<number | null>(null);
   // 排队回执前本地行（审查 11）：收到服务端回执才标已排队，
   // 失败行单独保留原文/引用/成员，可重试或复制回输入框。
   const [localQueueRows, setLocalQueueRows] = useState<{
@@ -10868,7 +10871,7 @@ export function App() {
   const controlDiscussion = useMutation({
     mutationFn: (args: {
       discussionId: number;
-      action: "steer" | "end" | "extend" | "stop" | "retry" | "addBudget";
+      action: "steer" | "end" | "extend" | "stop" | "retry" | "addBudget" | "finishVote";
       text?: string;
     }) =>
       api.controlDiscussion({
@@ -15169,6 +15172,8 @@ return true;
                         {plan.budgetTokens !== null ? ` · 计划预算 ${Math.round(plan.budgetTokens / 1000)}k（已用约 ${Math.round(plan.actualTokens / 1000)}k、剩约 ${Math.max(0, Math.round((plan.budgetTokens - plan.actualTokens) / 1000))}k）` : " · 计划未设上限"}
                         {plan.sessionBudgetTokens !== null ? ` · 会话预算 ${Math.round(plan.sessionBudgetTokens / 1000)}k（已用约 ${Math.round(plan.sessionUsedTokens / 1000)}k${plan.sessionReservedTokens > 0 ? `、预留约 ${Math.round(plan.sessionReservedTokens / 1000)}k` : ""}、剩约 ${Math.max(0, Math.round((plan.sessionBudgetTokens - plan.sessionUsedTokens - plan.sessionReservedTokens) / 1000))}k）` : " · 会话未设预算"}
                         {(plan.attachmentIds.length > 0 || plan.quotes.length > 0) ? ` · 绑定附件 ${plan.attachmentIds.length} 个/引用 ${plan.quotes.length} 条` : ""}
+                        {plan.saving ? " · 另一端保存中，确认暂不可用" : ""}
+                        {plan.archivedStepCount > 0 ? ` · 另有 ${plan.archivedStepCount} 条历史归档步骤（不执行）` : ""}
                       </span></p>
                       {plan.steps.map((step) => (
                         <p key={step.id} className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
@@ -15187,15 +15192,16 @@ return true;
                         </p>
                       ))}
                       <div className="mt-2 flex flex-wrap gap-2">
-                        {plan.status === "awaiting_confirmation" && <button type="button" aria-label="确认执行计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "confirm", expectedConfigVersion: plan.configVersion })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">确认执行</button>}
+                        {plan.status === "awaiting_confirmation" && <button type="button" aria-label="确认执行计划" disabled={controlPlan.isPending || plan.saving} onClick={() => controlPlan.mutate({ planId: plan.id, action: "confirm", expectedConfigVersion: plan.configVersion })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">{plan.saving ? "保存中…" : "确认执行"}</button>}
                         {plan.status === "running" && <button type="button" aria-label="暂停计划后续步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "pause" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">暂停后续</button>}
-                        {(plan.status === "paused" || plan.status === "failed") && plan.pauseReason === "unknown_result" && (
+                        {(plan.status === "paused" || plan.status === "failed") && (plan.pauseReason === "unknown_result" || plan.steps.some((st) => st.status === "running")) && (
                           <>
-                            <button type="button" aria-label="查询未知派发状态" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "checkUnknown" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">查询状态</button>
+                            <button type="button" aria-label="查询未知派发状态，只查询不推进" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "checkUnknown" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">查询状态</button>
+                            <button type="button" aria-label="按派发证据继续计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "resume" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">继续</button>
                             <button type="button" aria-label="确认未发出后重试计划步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "resume", confirmNotSent: true })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">确认未发出后重试</button>
                           </>
                         )}
-                        {(plan.status === "paused" || plan.status === "failed") && plan.pauseReason !== "unknown_result" && (
+                        {(plan.status === "paused" || plan.status === "failed") && plan.pauseReason !== "unknown_result" && !plan.steps.some((st) => st.status === "running") && (
                           <button type="button" aria-label="继续执行计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "resume" })} className="rounded-full bg-[var(--text)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">继续</button>
                         )}
                         {plan.checkpointError && (
@@ -15204,13 +15210,27 @@ return true;
                             className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">补建检查点（{plan.checkpointError.slice(0, 40)}）</button>
                         )}
                         {plan.status !== "running" && plan.status !== "done" && <button type="button" aria-label="编辑计划步骤" onClick={() => setPlanEditorId(plan.id)} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px]">编辑计划</button>}
-                        {plan.steps.some((st) => st.status === "failed") && (
+                        {plan.steps.some((st) => st.status === "failed") && (() => {
+                          const failedStep = plan.steps.find((st) => st.status === "failed");
+                          const hasSuccess = (failedStep?.replyMessageIds.length ?? 0) > 0;
+                          return (
                           <>
                             <button type="button" aria-label="只重试失败成员" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "retryStep" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">只重试失败成员</button>
-                            <button type="button" aria-label="整步重跑失败步骤" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "retryStep", rerunAll: true })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">整步重跑</button>
+                            <button type="button" aria-label="整步重跑失败步骤" disabled={controlPlan.isPending} onClick={() => {
+                              if (hasSuccess) setRerunConfirmPlanId(plan.id);
+                              else controlPlan.mutate({ planId: plan.id, action: "retryStep", rerunAll: true });
+                            }} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">整步重跑</button>
+                            {rerunConfirmPlanId === plan.id && failedStep && (
+                              <span role="alert" className="flex w-full flex-wrap items-center gap-2 rounded-xl bg-[var(--warn-bg)] px-3 py-2 text-[13px] leading-relaxed text-[var(--warn)]">
+                                <span className="min-w-0 flex-1">整步重跑会再次调用 {failedStep.memberNames.join("、")}（含已成功的成员，旧产出作废），预计再消耗约 {Math.round(failedStep.estimatedTokens / 100) / 10}k token。只补失败成员不会重复调用已成功成员。</span>
+                                <button type="button" aria-label="确认整步重跑，再次调用全部成员" disabled={controlPlan.isPending} onClick={() => { setRerunConfirmPlanId(null); controlPlan.mutate({ planId: plan.id, action: "retryStep", rerunAll: true }); }} className="shrink-0 rounded-full bg-[var(--text)] px-3 py-1.5 font-medium text-[var(--bg)] disabled:opacity-50">确认整步重跑</button>
+                                <button type="button" aria-label="取消整步重跑" onClick={() => setRerunConfirmPlanId(null)} className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1.5">取消</button>
+                              </span>
+                            )}
                           </>
-                        )}
-                        {plan.budgetTokens !== null && <button type="button" aria-label="追加计划预算" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "addBudget" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">追加 100k 预算</button>}
+                          );
+                        })()}
+                        {plan.budgetTokens !== null && <button type="button" aria-label="追加计划预算" disabled={controlPlan.isPending || plan.saving} onClick={() => controlPlan.mutate({ planId: plan.id, action: "addBudget", expectedConfigVersion: plan.configVersion })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">追加 100k 预算</button>}
                         {plan.status !== "done" && <button type="button" aria-label="取消计划" disabled={controlPlan.isPending} onClick={() => controlPlan.mutate({ planId: plan.id, action: "cancel" })} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] text-[var(--danger)] disabled:opacity-50">取消计划</button>}
                       </div>
                     </div>
@@ -15225,13 +15245,13 @@ return true;
             })()}
             <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-[12.5px] text-[var(--dim)]">
               {displayedSessionId !== null && draftSaveStatus[displayedSessionId] && <span role="status">{draftSaveStatus[displayedSessionId]}</span>}
-              {state.data?.cost && <span>成本 已用约 {Math.round(state.data.cost.usedTokens / 100) / 10}k{state.data.cost.usedEstimated ? "（含估算）" : ""}{state.data.cost.reservedTokens > 0 ? ` · 预留约 ${Math.round(state.data.cost.reservedTokens / 100) / 10}k` : ""}{state.data.cost.budgetTokens !== null ? ` / 会话预算 ${Math.round(state.data.cost.budgetTokens / 1000)}k（剩约 ${Math.max(0, Math.round((state.data.cost.budgetTokens - state.data.cost.usedTokens - state.data.cost.reservedTokens) / 1000))}k）` : " / 会话未设预算"}</span>}
-              {costBudgetDraft === null ? (
-                <button type="button" aria-label="设置会话预算" disabled={displayedSessionId === null} onClick={() => setCostBudgetDraft(state.data?.cost.budgetTokens !== null && state.data?.cost.budgetTokens !== undefined ? String(Math.round(state.data.cost.budgetTokens / 1000)) : "")} className="underline-offset-2 hover:underline disabled:opacity-50">会话预算</button>
+              {state.data?.cost && <span>成本 已用约 {Math.round(state.data.cost.usedTokens / 100) / 10}k{state.data.cost.usedEstimated ? "（含估算）" : ""}{state.data.cost.reservedTokens > 0 ? ` · 预留约 ${Math.round(state.data.cost.reservedTokens / 100) / 10}k` : ""}{state.data.cost.budgetTokens !== null ? ` / 会话预算 ${Math.round(state.data.cost.budgetTokens / 1000)}k（剩约 ${Math.max(0, Math.round((state.data.cost.budgetTokens - state.data.cost.usedTokens - state.data.cost.reservedTokens) / 1000))}k）` : " / 会话未设预算"}{state.data.cost.imageGenerations > 0 ? ` · 原地生图 ${state.data.cost.imageGenerations} 次${state.data.cost.imageCostUnknown > 0 ? `（${state.data.cost.imageCostUnknown} 次用量未知，未计入 token）` : ""}` : ""}</span>}
+              {costBudgetDraft === null || costBudgetDraft.sessionId !== displayedSessionId ? (
+                <button type="button" aria-label="设置会话预算" disabled={displayedSessionId === null} onClick={() => { if (displayedSessionId !== null) setCostBudgetDraft({ sessionId: displayedSessionId, value: state.data?.cost.budgetTokens !== null && state.data?.cost.budgetTokens !== undefined ? String(Math.round(state.data.cost.budgetTokens / 1000)) : "" }); }} className="underline-offset-2 hover:underline disabled:opacity-50">会话预算</button>
               ) : (
                 <span className="flex items-center gap-1">
-                  <input aria-label="会话预算千 token，留空不设上限" inputMode="numeric" value={costBudgetDraft} onChange={(e) => setCostBudgetDraft(e.target.value.replace(/[^\d]/g, ""))} placeholder="k，留空不设" className="w-24 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[12.5px] text-[var(--text)] outline-none" />
-                  <button type="button" aria-label="保存会话预算" disabled={displayedSessionId === null || sessionFlags.isPending} onClick={() => { if (displayedSessionId !== null) sessionFlags.mutate({ sessionId: displayedSessionId, costBudgetTokens: costBudgetDraft.trim() === "" ? null : Math.round(Number(costBudgetDraft) * 1000) }, { onSuccess: () => setCostBudgetDraft(null) }); }} className="underline-offset-2 hover:underline disabled:opacity-50">保存</button>
+                  <input aria-label="会话预算千 token，留空不设上限，填 0 表示限额为零" inputMode="numeric" value={costBudgetDraft.value} onChange={(e) => setCostBudgetDraft({ sessionId: costBudgetDraft.sessionId, value: e.target.value.replace(/[^\d]/g, "") })} placeholder="k，留空不设" className="w-24 rounded-full border border-[var(--border)] bg-[var(--bg)] px-2 py-0.5 text-[12.5px] text-[var(--text)] outline-none" />
+                  <button type="button" aria-label="保存会话预算" disabled={sessionFlags.isPending} onClick={() => { const draft = costBudgetDraft; sessionFlags.mutate({ sessionId: draft.sessionId, costBudgetTokens: draft.value.trim() === "" ? null : Math.round(Number(draft.value) * 1000) }, { onSuccess: () => setCostBudgetDraft(null) }); }} className="underline-offset-2 hover:underline disabled:opacity-50">保存</button>
                   <button type="button" aria-label="取消设置会话预算" onClick={() => setCostBudgetDraft(null)} className="underline-offset-2 hover:underline">取消</button>
                 </span>
               )}
@@ -15328,7 +15348,13 @@ return true;
                       {activeDiscussion.reservedTokens > 0 ? ` · 预留约 ${Math.round(activeDiscussion.reservedTokens / 1000)}k` : ""} /
                       上限 {Math.round(activeDiscussion.tokenBudget / 1000)}k
                       {" · "}{activeDiscussion.contextScope === "full" ? "完整会话" : `仅话题+材料 ${activeDiscussion.materialMessageIds.length} 条+本场发言`}
-                      {activeDiscussion.budgetStatus === "paused" ? " · 预算暂停：追加预算继续或提前总结" : ""}
+                      {activeDiscussion.budgetStatus === "paused"
+                        ? activeDiscussion.phase === "vote"
+                          ? " · 预算暂停：总结已保留，追加预算表态或按已有票数结束"
+                          : activeDiscussion.phase === "summary"
+                            ? " · 预算暂停：追加预算后总结，或停止结束"
+                            : " · 预算暂停：追加预算继续或提前总结"
+                        : ""}
                     </span>
                     {activeDiscussion.focusQuestion &&
                       activeDiscussion.phase === "round" && (
@@ -15447,6 +15473,17 @@ return true;
                           </>
                         )}
                     </>
+                  )}
+                  {activeDiscussion.phase === "vote" && activeDiscussion.budgetStatus === "paused" && (
+                    <button
+                      type="button"
+                      aria-label="按已有票数结束讨论，保留总结"
+                      disabled={controlDiscussion.isPending}
+                      onClick={() => controlDiscussion.mutate({ discussionId: activeDiscussion.id, action: "finishVote" })}
+                      className="shrink-0 rounded-full bg-[var(--text)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--bg)] transition-opacity hover:opacity-85 disabled:opacity-50"
+                    >
+                      按已有票数结束
+                    </button>
                   )}
                   <button
                     type="button"
@@ -16692,6 +16729,7 @@ return true;
         if (!plan) return null;
         return (
           <PlanEditor
+            key={plan.id}
             plan={plan}
             members={members}
             skills={state.data?.skills ?? []}

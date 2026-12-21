@@ -1583,12 +1583,20 @@ export function PlanEditor({
   onSaved: () => void;
 }) {
   const eligible = members.filter((m) => m.kind === "ai" && !m.hidden);
-  const [title, setTitle] = useState(plan.title);
-  const [budget, setBudget] = useState(
-    plan.budgetTokens !== null ? String(Math.round(plan.budgetTokens / 1000)) : "",
-  );
-  const [steps, setSteps] = useState<PlanStepDraft[]>(() =>
-    plan.steps.map((st) => ({
+  // 打开编辑器时的版本与表单一起固定（第四轮审查 P0-2）：后台
+  // 刷新拿到另一端新版本时，本地旧稿绝不带新版本号提交。
+  const [baseVersion, setBaseVersion] = useState(plan.configVersion);
+  const [baseSnapshot, setBaseSnapshot] = useState(() => JSON.stringify({
+    title: plan.title, budgetTokens: plan.budgetTokens,
+    steps: plan.steps.map((st) => ({
+      id: st.id, title: st.title, instruction: st.instruction, memberIds: st.memberIds,
+      modelSelections: st.modelSelections ?? {}, toolsEnabled: st.toolsEnabled,
+      skillId: st.skillId ?? null, contextScope: st.contextScope,
+      attachmentIds: st.attachmentIds ?? [], expectedOutput: st.expectedOutput,
+    })),
+  }));
+  const draftStepsOf = (source: Plan): PlanStepDraft[] =>
+    source.steps.map((st) => ({
       id: st.id,
       title: st.title,
       instruction: st.instruction,
@@ -1607,14 +1615,61 @@ export function PlanEditor({
       locked: ["done", "skipped", "running"].includes(st.status),
       partial: st.status === "failed" && st.replyMessageIds.length > 0,
       status: st.status,
-    })),
+    }));
+  const [title, setTitle] = useState(plan.title);
+  const [budget, setBudget] = useState(
+    plan.budgetTokens !== null ? String(Math.round(plan.budgetTokens / 1000)) : "",
   );
+  const [steps, setSteps] = useState<PlanStepDraft[]>(() => draftStepsOf(plan));
+  const remoteChanged = plan.configVersion !== baseVersion;
+  const remoteDiffs = (() => {
+    if (!remoteChanged) return [] as string[];
+    const base = JSON.parse(baseSnapshot) as {
+      title: string; budgetTokens: number | null;
+      steps: { id: number; title: string; instruction: string; memberIds: number[]; modelSelections: Record<string, string>; toolsEnabled: boolean; skillId: number | null; contextScope: string; attachmentIds: number[]; expectedOutput: string }[];
+    };
+    const diffs: string[] = [];
+    if (base.title !== plan.title) diffs.push(`标题「${base.title}」→「${plan.title}」`);
+    if (base.budgetTokens !== plan.budgetTokens) diffs.push(`计划预算 ${base.budgetTokens === null ? "未设" : `${Math.round(base.budgetTokens / 1000)}k`} → ${plan.budgetTokens === null ? "未设" : `${Math.round(plan.budgetTokens / 1000)}k`}`);
+    if (base.steps.length !== plan.steps.length) diffs.push(`步骤数 ${base.steps.length} → ${plan.steps.length}`);
+    plan.steps.forEach((st, index) => {
+      const old = base.steps.find((entry) => entry.id === st.id);
+      if (!old) { diffs.push(`第 ${index + 1} 步是另一端新增的`); return; }
+      const fields: string[] = [];
+      if (old.instruction !== st.instruction) fields.push("指令");
+      if (JSON.stringify(old.memberIds) !== JSON.stringify(st.memberIds)) fields.push("成员");
+      if (JSON.stringify(old.modelSelections) !== JSON.stringify(st.modelSelections ?? {})) fields.push("模型");
+      if (old.toolsEnabled !== st.toolsEnabled) fields.push("工具");
+      if (old.skillId !== (st.skillId ?? null)) fields.push("技能");
+      if (old.contextScope !== st.contextScope) fields.push("上下文范围");
+      if (JSON.stringify(old.attachmentIds) !== JSON.stringify(st.attachmentIds ?? [])) fields.push("材料");
+      if (old.expectedOutput !== st.expectedOutput) fields.push("预计产物");
+      if (fields.length > 0) diffs.push(`第 ${index + 1} 步改了${fields.join("、")}`);
+    });
+    return diffs.length > 0 ? diffs : ["配置版本已变化"];
+  })();
+  const loadLatest = () => {
+    setBaseVersion(plan.configVersion);
+    setBaseSnapshot(JSON.stringify({
+      title: plan.title, budgetTokens: plan.budgetTokens,
+      steps: plan.steps.map((st) => ({
+        id: st.id, title: st.title, instruction: st.instruction, memberIds: st.memberIds,
+        modelSelections: st.modelSelections ?? {}, toolsEnabled: st.toolsEnabled,
+        skillId: st.skillId ?? null, contextScope: st.contextScope,
+        attachmentIds: st.attachmentIds ?? [], expectedOutput: st.expectedOutput,
+      })),
+    }));
+    setTitle(plan.title);
+    setBudget(plan.budgetTokens !== null ? String(Math.round(plan.budgetTokens / 1000)) : "");
+    setSteps(draftStepsOf(plan));
+    setError("");
+  };
   const [error, setError] = useState("");
   const save = useMutation({
     mutationFn: () =>
       api.updatePlan({
         planId: plan.id,
-        expectedConfigVersion: plan.configVersion,
+        expectedConfigVersion: baseVersion,
         title: title.trim() || plan.title,
         budgetTokens: budget.trim() === "" ? null : Math.max(0, Math.round(Number(budget) * 1000)),
         steps: steps.map(({ done: _done, locked: _locked, partial: _partial, status: _status, ...rest }) => rest),
@@ -1645,8 +1700,21 @@ export function PlanEditor({
     <Sheet label="编辑计划" onClose={onClose}>
       <h2 className="font-display text-xl font-semibold">编辑计划</h2>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-        保存后回到待确认（配置 v{plan.configVersion} → v{plan.configVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份；另一端改过配置时旧版本保存会被拒绝。已完成与正在执行的步骤锁定保留、不会重复执行；部分成功步骤保留已成功产出，只补失败成员（整步重跑在计划卡单独确认）。
+        保存后回到待确认（配置 v{baseVersion} → v{baseVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份。已完成与正在执行的步骤锁定保留、不会重复执行；部分成功步骤按最新成员名单重算待执行：换人只派新人，移除失败成员且成果齐全直接结算，改指令/模型/材料时旧产出仍复用并会明示（不认可在计划卡整步重跑）。
       </p>
+      {remoteChanged && (
+        <div role="alert" className="mt-3 rounded-2xl bg-[var(--warn-bg)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[var(--warn)]">
+          另一端已保存新配置（v{baseVersion} → v{plan.configVersion}：{remoteDiffs.join("；")}）。你的本地编辑稿已保留、不会被覆盖，保存已暂停，避免旧稿带新版本号提交。
+          <button type="button" aria-label="放弃本地编辑稿，载入另一端最新计划配置" onClick={loadLatest} className="ml-2 font-medium underline underline-offset-2">
+            放弃本地稿，载入最新版
+          </button>
+        </div>
+      )}
+      {plan.saving && !remoteChanged && (
+        <p role="status" className="mt-3 rounded-2xl bg-[var(--surface-alt)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
+          计划正在另一端保存中，保存完成前确认与再次保存都会被拦截，稍后刷新看清新配置。
+        </p>
+      )}
       <label className="mt-4 block">
         <span className="text-[13px] font-medium text-[var(--dim)]">计划标题</span>
         <input {...FIELDS.updatePlan.title} aria-label="计划标题" value={title} onChange={(e) => setTitle(e.target.value)} className={`${inputClass} mt-1.5`} />
@@ -1661,7 +1729,7 @@ export function PlanEditor({
         {steps.map((step, index) => (
           <div key={index} className="rounded-2xl border border-[var(--border)] px-3.5 py-3">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.status === "running" ? "（正在执行，锁定）" : step.done ? "（已完成，保留）" : step.partial ? "（部分成功，产出保留，只补失败成员）" : ""}</span>
+              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.status === "running" ? "（正在执行，锁定）" : step.done ? "（已完成，保留）" : step.partial ? "（部分成功：按最新名单只补未成功成员；改指令/模型/材料旧产出仍复用并明示）" : ""}</span>
               <span className="flex-1" />
               {!step.locked && (
                 <>
@@ -1747,7 +1815,7 @@ export function PlanEditor({
       </button>
       {error && <p role="alert" className="mt-3 text-sm text-[var(--danger)]">{error}</p>}
       <div className="mt-5 flex gap-2">
-        <button type="button" aria-label="保存计划编辑" disabled={save.isPending}
+        <button type="button" aria-label="保存计划编辑" disabled={save.isPending || remoteChanged}
           onClick={() => {
             if (steps.some((st) => !st.title.trim() || !st.instruction.trim() || st.memberIds.length === 0)) {
               setError("每步都要有标题、指令和至少一位成员");
@@ -1757,7 +1825,7 @@ export function PlanEditor({
             save.mutate();
           }}
           className="flex-1 rounded-full bg-[var(--text)] py-2.5 text-[15px] font-medium text-[var(--bg)] disabled:opacity-50">
-          {save.isPending ? "保存中…" : "保存并回到待确认"}
+          {save.isPending ? "保存中…" : remoteChanged ? "另一端已改版，保存已暂停" : "保存并回到待确认"}
         </button>
         <button type="button" aria-label="取消编辑计划" onClick={onClose} className="rounded-full border border-[var(--border)] px-5 py-2.5 text-[15px] font-medium hover:bg-[var(--surface-alt)]">取消</button>
       </div>

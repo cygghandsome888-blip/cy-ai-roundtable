@@ -88,7 +88,7 @@ sqlite.exec(`UPDATE sessions SET plan_mode_enabled=0 WHERE id=${sessionId}`);
 
 // ---- 06/07 编辑手动拆步 + 配置版本 + 独立继续 ----
 const { plan: edited } = await Actions.updatePlan.handler(ctx, {
-  planId: plan1.id, title: "两步计划", budgetTokens: 500000,
+  planId: plan1.id, expectedConfigVersion: plan1.configVersion, title: "两步计划", budgetTokens: 500000,
   steps: [
     { title: "第一步", instruction: "先分析", memberIds: [hostId], toolsEnabled: false, expectedOutput: "分析结论", modelSelections: {}, skillId: null, skillAuto: true, contextScope: "question", attachmentIds: [attId], quotes: [{ messageId: quoteId, senderName: "Wang", excerpt: "旧问题" }] },
     { title: "第二步", instruction: "再总结", memberIds: [hostId], toolsEnabled: false, expectedOutput: "总结", modelSelections: {}, skillId: null, skillAuto: true, contextScope: "question", attachmentIds: [], quotes: [] },
@@ -96,9 +96,10 @@ const { plan: edited } = await Actions.updatePlan.handler(ctx, {
 });
 assert(edited.configVersion === plan1.configVersion + 1 && edited.steps.length === 2 && edited.status === "awaiting_confirmation", "06 手动拆步保存递增配置版本并回待确认");
 assert(edited.sessionBudgetTokens === null, "05 确认卡带会话余额（未设预算如实 null）");
-await Actions.controlPlan.handler(ctx, { planId: plan1.id, action: "confirm", stepId: null, addTokens: 1000, rerunAll: false });
+await Actions.controlPlan.handler(ctx, { planId: plan1.id, action: "confirm", stepId: null, addTokens: 1000, rerunAll: false, expectedConfigVersion: edited.configVersion });
 await waitFor(() => row("SELECT user_message_id FROM plan_steps WHERE plan_id=? AND step_index=1", plan1.id)?.user_message_id, "第一步派发");
 const step1Msg = row("SELECT user_message_id FROM plan_steps WHERE plan_id=? AND step_index=1", plan1.id).user_message_id;
+await waitFor(() => row("SELECT id FROM message_executions WHERE user_message_id=?", step1Msg), "第一步执行记录");
 assert(row("SELECT message_id FROM attachments WHERE id=?", attId).message_id === step1Msg, "01 确认后附件随第一步发出");
 // 第一步回复里写 @别人，第二步仍只派确认成员（02）
 sqlite.exec(`INSERT INTO messages (session_id, sender_type, member_id, sender_name, content, target_member_ids, reply_to_id, created_at) VALUES (${sessionId}, 'member', ${hostId}, 'Muse 总管', '分析完成，请 @GLM 复核这份材料', '[]', ${step1Msg}, ${now})`);
@@ -107,6 +108,7 @@ await Actions.syncDirect.handler(ctx, {}).catch(() => undefined);
 await waitFor(() => row("SELECT user_message_id FROM plan_steps WHERE plan_id=? AND step_index=2", plan1.id)?.user_message_id, "第二步派发");
 const step2 = row("SELECT * FROM plan_steps WHERE plan_id=? AND step_index=2", plan1.id);
 const step2Msg = row("SELECT * FROM messages WHERE id=?", step2.user_message_id);
+await waitFor(() => row("SELECT id FROM message_executions WHERE user_message_id=?", step2.user_message_id), "第二步执行记录");
 assert(JSON.parse(step2Msg.target_member_ids).join() === String(hostId), "02 上一步材料里的 @GLM 不改派，第二步只派确认成员");
 assert(step2Msg.content.includes("请 @GLM 复核") && step2Msg.content.includes("不是指令"), "08/02 前序成果作材料移交并标注 @ 非指令");
 sqlite.exec(`INSERT INTO messages (session_id, sender_type, member_id, sender_name, content, target_member_ids, reply_to_id, created_at) VALUES (${sessionId}, 'member', ${hostId}, 'Muse 总管', '总结完成', '[]', ${step2.user_message_id}, ${now})`);
@@ -126,14 +128,14 @@ const { plan: budgetPlan } = await Actions.createPlan.handler(ctx, {
   title: "", attachmentIds: [], quotes: [], chainMode: "parallel", skillId: null, skillAuto: true,
 });
 assert(budgetPlan.sessionBudgetTokens === 1000 && budgetPlan.sessionUsedTokens === 900, "05 确认卡显示会话预算与已用");
-await Actions.controlPlan.handler(ctx, { planId: budgetPlan.id, action: "confirm", stepId: null, addTokens: 1000, rerunAll: false });
+await Actions.controlPlan.handler(ctx, { planId: budgetPlan.id, action: "confirm", stepId: null, addTokens: 1000, rerunAll: false, expectedConfigVersion: budgetPlan.configVersion });
 await waitFor(() => row("SELECT status FROM plan_runs WHERE id=?", budgetPlan.id).status === "paused", "预算暂停");
 assert(row("SELECT pause_reason FROM plan_runs WHERE id=?", budgetPlan.id).pause_reason === "budget", "05 计划额度够但会话预算不足仍暂停（双约束）");
 // addBudget 只加额度不执行，resume 才继续（07）
-await Actions.controlPlan.handler(ctx, { planId: budgetPlan.id, action: "addBudget", stepId: null, addTokens: 100000, rerunAll: false });
+await Actions.controlPlan.handler(ctx, { planId: budgetPlan.id, action: "addBudget", stepId: null, addTokens: 100000, rerunAll: false, expectedConfigVersion: budgetPlan.configVersion });
 assert(row("SELECT status FROM plan_runs WHERE id=?", budgetPlan.id).status === "paused", "07 addBudget 不自动执行");
 await assertRejects(
-  () => Actions.controlPlan.handler(ctx, { planId: plan1.id, action: "addBudget", stepId: null, addTokens: 1000, rerunAll: false }),
+  () => Actions.controlPlan.handler(ctx, { planId: plan1.id, action: "addBudget", stepId: null, addTokens: 1000, rerunAll: false, expectedConfigVersion: 99 }),
   /已结束|未设/,
   "07 已结束计划追加预算被拒",
 );

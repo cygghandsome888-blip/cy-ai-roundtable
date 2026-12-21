@@ -173,7 +173,7 @@ await Actions.controlPlan.handler(ctx, { planId: planC.id, action: "confirm", ex
 await waitFor(() => row("SELECT status FROM plan_runs WHERE id=?", planC.id).status === "paused", "预算暂停");
 const firstAttemptMsg = row("SELECT user_message_id FROM plan_steps WHERE plan_id=?", planC.id).user_message_id;
 assert(firstAttemptMsg && row("SELECT message_id FROM attachments WHERE id=?", retryAttId).message_id === firstAttemptMsg, "首次尝试附件绑到派发消息");
-await Actions.controlPlan.handler(ctx, { planId: planC.id, action: "addBudget", addTokens: 500000 });
+await Actions.controlPlan.handler(ctx, { planId: planC.id, action: "addBudget", addTokens: 500000, expectedConfigVersion: planC.configVersion });
 await Actions.controlPlan.handler(ctx, { planId: planC.id, action: "resume" });
 await waitFor(() => {
   const m = row("SELECT user_message_id FROM plan_steps WHERE plan_id=?", planC.id).user_message_id;
