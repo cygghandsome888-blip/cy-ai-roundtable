@@ -7,6 +7,14 @@ AGENTS.md / SOUL.md 运行文件，不走这套，仍用身份文档混合方案
 本文所有种子模板均与源码 `server/src/actions.ts` 的 `seedAgentsDoc` 一致；
 `<成员名>`、角色、圆桌名单等是生成时按成员与当前名单填入的动态部分。
 
+每位 API 模型的专属详细版文件（IDENTITY / SOUL / AGENTS / MEMORY，
+具体到该厂商的定位、强项弱项与典型分工，已写入空间配置为 v1、
+模板 v0 可回滚）在 [agents-config/](agents-config/README.md) 下，
+按成员分目录：deepseek / glm / openai / gemini / openai-image /
+gemini-image。详细版源码在 `server/src/agentsDetailed.ts`，
+由 `applyDetailedAgentsConfig` 写入（只写仍是 v0 的文档、
+已保存过的绝不覆盖、重复调用幂等，来源标记 `detailed_seed`）。
+
 ## 一、文档构成
 
 | 文档 | 范围 | 用途 |
@@ -215,7 +223,8 @@ IDENTITY.md（成员）
 - 种子模板由代码按成员/名单确定性生成，记为 v0，不落库；
   第一次保存落 v1，之后每次保存版本号 +1。
 - 来源标记（source）：`seed` 种子模板、`save` 保存、`append` 追加记忆、
-  `rollback` 回滚生成、`restore_seed` 恢复种子模板。
+  `rollback` 回滚生成、`restore_seed` 恢复种子模板、
+  `detailed_seed` 专属详细版写入（见 agents-config/ 目录）。
 - 保存与回滚都带 expectedVersion（打开时的版本号）做 CAS：
   另一端改过（当前版本 ≠ expectedVersion）时拒绝并说明，
   本地编辑稿保留、不静默覆盖；并发保存撞唯一索引同样拒绝并提示刷新对照。

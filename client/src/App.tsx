@@ -5502,6 +5502,7 @@ function agentsSourceLabel(source: string): string {
     : source === "append" ? "追加记忆"
     : source === "rollback" ? "回滚生成"
     : source === "restore_seed" ? "恢复种子"
+    : source === "detailed_seed" ? "专属详细版"
     : "保存";
 }
 // 行级 diff（LCS）：历史版本与当前草稿对照，新增/删除行着色。

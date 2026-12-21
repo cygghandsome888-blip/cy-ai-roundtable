@@ -101,6 +101,10 @@ formatWeather,
 normalizeCurrency,
 } from "./commonTools";
 import * as schema from "./schema";
+import {
+  DETAILED_AGENTS_DOCS,
+  type DetailedSeatKey,
+} from "./agentsDetailed";
 import type { BatchItem } from "drizzle-orm/batch";
 
 // 后台推进失败不再静默吞错：记日志（带环节名）后返回兜底值，
@@ -3098,6 +3102,38 @@ async function currentAgentsVersion(
     .catch(() => [{ version: null }]);
   return row?.version ?? 0;
 }
+
+// 专属详细版配置的座位识别：生图座位先按 providerType 分开，
+// 文本座位按厂商事实（providerType/名称/模型名）判定，不要求
+// 已接入——待接入座位也先把文件备好，接入即生效。
+function detailedSeatKeyOf(member: MemberRow): DetailedSeatKey | null {
+  if (!isApiSeat(member) || member.hidden || member.mergedIntoId) return null;
+  if (member.providerType === "openai-image") return "openai-image";
+  if (member.providerType === "gemini-image") return "gemini-image";
+  if (isGlmSeat(member)) return "glm";
+  const name = member.name.toLowerCase();
+  const model = member.modelName.toLowerCase();
+  const selected = member.selectedModel.toLowerCase();
+  if (
+    name.includes("deepseek") ||
+    model.startsWith("deepseek") ||
+    selected.startsWith("deepseek") ||
+    (member.endpointUrl ?? "").includes("api.deepseek.com")
+  ) {
+    return "deepseek";
+  }
+  if (isOpenAiSeat(member)) return "openai";
+  if (member.providerType === "gemini" || name.includes("gemini")) {
+    return "gemini";
+  }
+  return null;
+}
+const DETAILED_KINDS: { kind: AgentsKind; field: "identity" | "soul" | "agents" | "memory" }[] = [
+  { kind: "identity", field: "identity" },
+  { kind: "soul", field: "soul" },
+  { kind: "agents", field: "agents" },
+  { kind: "memory", field: "memory" },
+];
 
 // ---- Skills 技能包 --------------------------------------------------
 // 外部文本座位共享的「做事方法」库：内置首批首次加载时种入
@@ -27418,6 +27454,104 @@ export const Actions = {
         scope: args.scope, memberId, kind: args.kind,
         version: row.version, content: row.content, source: row.source,
       };
+    },
+  }),
+
+  applyDetailedAgentsConfig: defineAction({
+    description:
+      "把每位 API 座位（DeepSeek/GLM/OpenAI/Gemini 文本座位与 OpenAI/Gemini 生图座位）的专属详细版 IDENTITY/SOUL/AGENTS/MEMORY 写入 AGENTS 式配置：只写当前仍是种子模板 v0 的文档，成为 v1（来源 detailed_seed），模板 v0 保留可回滚；已保存过任何版本的文档一律跳过、绝不覆盖 Wang 的编辑，重复调用幂等。全局 USER/AGENTS 不动。dryRun=true 只报告将写/将跳过与预计注入 token、不落库。零付费、不派发、不调用任何模型。",
+    request: z.object({
+      dryRun: z.boolean().default(false),
+    }),
+    response: z.object({
+      dryRun: z.boolean(),
+      members: z.array(z.object({
+        memberId: z.number(),
+        name: z.string(),
+        seatKey: z.string(),
+        applied: z.array(z.string()),
+        skipped: z.array(z.string()),
+        memberDocsTokens: z.number(),
+        injectedTokens: z.number(),
+        summary: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const roster = await loadMembers(ctx);
+      const bundle = await loadAgentsBundle(ctx);
+      const report: {
+        memberId: number; name: string; seatKey: string;
+        applied: string[]; skipped: string[];
+        memberDocsTokens: number; injectedTokens: number; summary: string;
+      }[] = [];
+      for (const member of roster) {
+        const seatKey = detailedSeatKeyOf(member);
+        if (!seatKey) continue;
+        const detailed = DETAILED_AGENTS_DOCS[seatKey];
+        const applied: string[] = [];
+        const skipped: string[] = [];
+        for (const { kind, field } of DETAILED_KINDS) {
+          const current = await currentAgentsVersion(ctx, "member", member.id, kind);
+          if (current !== 0) {
+            skipped.push(`${AGENTS_KIND_LABEL[kind]}（已有 v${current}，不覆盖）`);
+            continue;
+          }
+          if (!args.dryRun) {
+            try {
+              await ctx.db<typeof schema>().insert(schema.agentsConfigVersions).values({
+                scope: "member",
+                memberId: member.id,
+                kind,
+                version: 1,
+                content: detailed[field],
+                source: "detailed_seed",
+              });
+            } catch {
+              skipped.push(`${AGENTS_KIND_LABEL[kind]}（刚被另一端保存，跳过）`);
+              continue;
+            }
+          }
+          // dryRun 也进内存 bundle，让报告的注入量/版本摘要是
+          // 写入后的预计口径（不落库）。
+          bundle.saved.set(agentsKey("member", member.id, kind), {
+            scope: "member", memberId: member.id, kind, version: 1,
+            content: detailed[field], source: "detailed_seed",
+            updatedAt: new Date().toISOString(),
+          });
+          applied.push(`${AGENTS_KIND_LABEL[kind]} v1`);
+        }
+        const memberDocsTokens = DETAILED_KINDS.reduce(
+          (sum, { field }) => sum + estimateTokens(stripConfigComments(detailed[field])),
+          0,
+        );
+        // 注入量按真实组装口径：文本座位六份合并（含全局），
+        // 生图座位只有保存过的成员 AGENTS 进 prompt。
+        let injectedTokens = 0;
+        let summary = "";
+        if (isImageSeat(member)) {
+          const rules = imagePromptRules(member, bundle);
+          injectedTokens = rules ? estimateTokens(rules.text) : 0;
+          summary = rules ? `AGENTS.md（提示词规矩） v${rules.version}` : "";
+        } else {
+          const composed = composeAgentsInjection(member, roster, bundle);
+          injectedTokens = composed?.tokens ?? 0;
+          summary = composed?.summary ?? "";
+        }
+        report.push({
+          memberId: member.id,
+          name: vendorName(member),
+          seatKey,
+          applied,
+          skipped,
+          memberDocsTokens,
+          injectedTokens,
+          summary,
+        });
+      }
+      if (!args.dryRun && report.some((row) => row.applied.length > 0)) {
+        ctx.invalidateQueries();
+      }
+      return { dryRun: args.dryRun, members: report };
     },
   }),
 
