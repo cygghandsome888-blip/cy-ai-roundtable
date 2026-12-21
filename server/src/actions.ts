@@ -114,6 +114,13 @@ import {
   LITE_SOUL_PLACEHOLDER,
 } from "./agentsLite";
 import type { BatchItem } from "drizzle-orm/batch";
+import {
+  extractNativeOptions,
+  formatOptionsBlock,
+  normalizeReplyContent,
+  OPTION_RULE_TEXT,
+  parseReplyOptions,
+} from "./replyOptions";
 
 // 后台推进失败不再静默吞错：记日志（带环节名）后返回兜底值，
 // 排查断续问题时能看到是哪一环在持续失败。
@@ -2177,9 +2184,13 @@ type ContextRow = {
   roundKind?: string;
 };
 
-const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+// 单文件上限 64MB（与 Hub 上传上限一致，2026-12-21 Wang 反馈 8MB 太小：
+// 音频 ogg 被拦）。>4MB 的文件前端走 uploadAttachmentChunk 分块上传
+// （2MB/块），不靠单请求大 base64 硬扛宿主传输。
+const MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+const ATTACHMENT_CHUNK_BYTES = 2 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MESSAGE = 6;
-const MAX_ATTACHMENTS_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_ATTACHMENTS_TOTAL_BYTES = 128 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT_CHARS = 50000;
 
 const TEXT_EXTENSIONS = new Set([
@@ -2589,6 +2600,7 @@ function defaultIdentityDoc(
     "",
     "## 输出规范",
     `- ${OUTPUT_NORMS.replace(/^输出规范：/, "")}`,
+    `- 选项按钮：${OPTION_RULE_TEXT}`,
   );
   return lines.join("\n");
 }
@@ -2666,9 +2678,12 @@ function dispatchContextLine(
   const rosterText =
     rosterNames.length > 0 ? rosterNames.join("、") : `${vendorName(member)}（你）`;
   const modelText = modelLabel ? ` · 本次模型 ${modelLabel}` : "";
-  return options?.direct
+  const base = options?.direct
     ? `「本次派发」${sessionText}是你和 Wang 的单聊${modelText}，由 Wang 指挥；圆桌其他成员（${rosterText}）不在这个会话里。只依据本次材料，不假设其他成员已收到全文。`
     : `「本次派发」${sessionText}是圆桌群聊${modelText}，Wang 指挥，当前成员：${rosterText}。这是群聊，引用成员时署名；只依据本次材料，不假设其他成员已收到全文。`;
+  // 选项约定随每次派发行走（API 座位每次都带；Muse 成员增量
+  // 派发不带这行，靠身份文档里的同一条，文档更新会自动补发）。
+  return `${base}${OPTION_RULE_TEXT}`;
 }
 
 // 外部座位每次派发的身份注入：完整文档（固定前缀）+ 本次派发
@@ -2728,8 +2743,8 @@ function minimalIdentityLine(
 ): string {
   const name = vendorName(member);
   return direct
-    ? `「身份提醒」你是「${name}」，这是你和 Wang 在「CY与AI伙伴们」里的单聊，由 Wang 指挥；需要其他成员参与就说明建议叫谁、不要假装已转交。结论先行简洁，交付物单独成块干净可取用，引用他人点名。`
-    : `「身份提醒」你是「${name}」，在「CY与AI伙伴们」圆桌开会，Wang 指挥，你的回复所有成员都能看到并会直接接着用，不要说「发给另一个模型看」；结论先行简洁，交付物单独成块干净可取用，引用他人点名。`;
+    ? `「身份提醒」你是「${name}」，这是你和 Wang 在「CY与AI伙伴们」里的单聊，由 Wang 指挥；需要其他成员参与就说明建议叫谁、不要假装已转交。结论先行简洁，交付物单独成块干净可取用，引用他人点名。给 Wang 选项时在回复末尾用「选项：」逐行列「- 选项文本」，不要用原生选项按钮（空间看不到）。`
+    : `「身份提醒」你是「${name}」，在「CY与AI伙伴们」圆桌开会，Wang 指挥，你的回复所有成员都能看到并会直接接着用，不要说「发给另一个模型看」；结论先行简洁，交付物单独成块干净可取用，引用他人点名。给 Wang 选项时在回复末尾用「选项：」逐行列「- 选项文本」，不要用原生选项按钮（空间看不到）。`;
 }
 
 // Muse 成员身份文档已送达追踪：app_meta
@@ -5335,7 +5350,21 @@ async function ensureSessionChannel(
   session: SessionRow,
   agentIds: number[],
 ): Promise<number> {
-  const slug = `rt-session-${session.id}`;
+  // 重置代次（resetHubSessionChannel 递增）：代次 >0 时开新
+  // slug 的新频道，成员在新频道是干净 side-chat；旧频道保留
+  // 在 Hub 里只作对账，空间历史不受影响。
+  const [genRow] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.appMeta)
+    .where(eq(schema.appMeta.key, `hub-session-channel-gen:${session.id}`))
+    .limit(1)
+    .catch(() => [undefined]);
+  const generation = Number.parseInt(genRow?.value ?? "0", 10) || 0;
+  const slug =
+    generation > 0
+      ? `rt-session-${session.id}-r${generation}`
+      : `rt-session-${session.id}`;
   let mapping = await loadSessionChannel(ctx, session.id);
   if (!mapping) {
     try {
@@ -6874,6 +6903,9 @@ async function postSeatReply(
     // Hub 同批导入时传 true：入库/附件/结算/成果补录照常，只暂缓
     // 链/计划/讨论推进，整批写完由外层统一推进一次。
     deferAdvance?: boolean;
+    // Hub meta 里提取的原生选项（extractNativeOptions）：入库时
+    // 归一化成正文末尾「选项：」文本块，气泡渲染成可点按钮。
+    nativeOptions?: string[];
   },
 ): Promise<{
   accepted: boolean;
@@ -7040,14 +7072,21 @@ async function postSeatReply(
   // 回读请求：模型在回复末尾写 [[回读:#id]] 表示摘要不够、需要
   // 旧消息原文。标记从正文摘掉（不污染阅读），id 校验属于本会
   // 话后记进会话，下一轮组装自动补原文；系统提示如实告知用户。
+  // 选项归一化：摘 widget token、原生选项补成「选项：」文本
+  // 块（气泡渲染虚线按钮）；只有 token 没选项数据时如实标注，
+  // 不让成员以为按钮已显示、Wang 却看不到（2026-12-21 实证）。
+  const normalizedContent = normalizeReplyContent(
+    args.content,
+    args.nativeOptions,
+  );
   const recallRequested = [
     ...new Set(
-      [...args.content.matchAll(/\[\[回读:#(\d+)\]\]/g)].map((match) =>
+      [...normalizedContent.matchAll(/\[\[回读:#(\d+)\]\]/g)].map((match) =>
         Number(match[1]),
       ),
     ),
   ].slice(0, 5);
-  let replyContent = args.content;
+  let replyContent = normalizedContent;
   let recallAccepted: number[] = [];
   if (!lateReplyReason && recallRequested.length > 0) {
     const valid = await db
@@ -7061,7 +7100,7 @@ async function postSeatReply(
         ),
       );
     recallAccepted = valid.map((row) => row.id);
-    replyContent = args.content
+    replyContent = normalizedContent
       .replace(/\[\[回读:#\d+\]\]/g, "")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
@@ -7529,6 +7568,13 @@ async function dispatchToHub(
   // 成员频道并下发 hubctl fetch 命令+sha256 的张数；
   // failed=取图/上传失败没交付的张数。
   imageDelivery: { delivered: number; failed: number };
+  // 按附件类型分开计数（2026-12-21 Wang 实证：8.2MB 音频被
+  // 误报「1 张原图已随派发」——音频/视频交付混进了图片计数）。
+  fileDelivery: {
+    images: { delivered: number; failed: number };
+    audio: { delivered: number; failed: number };
+    video: { delivered: number; failed: number };
+  };
   imageFiles: {
     attachmentId: number;
     filename: string;
@@ -7557,6 +7603,24 @@ async function dispatchToHub(
   const recentImages = [...imageAttachmentsById.values()]
     .sort((a, b) => a.id - b.id)
     .slice(-4);
+  // 音频/视频附件同样经 Hub 文件通道交付原件（2026-12-21：单文件
+  // 上限提到 64MB 后 Wang 上传 ogg 派发给成员）：最近 2 个、≤64MB，
+  // blob 引用上传 + hubctl fetch + sha256，与图片同一条端到端路径。
+  const mediaAttachmentsById = new Map<number, AttachmentInfo>();
+  for (const assembly of args.assemblies.values()) {
+    for (const attachment of assembly.attachments) {
+      if (
+        (attachment.mimeType.startsWith("audio/") ||
+          attachment.mimeType.startsWith("video/")) &&
+        attachment.sizeBytes <= MAX_ATTACHMENT_BYTES
+      ) {
+        mediaAttachmentsById.set(attachment.id, attachment);
+      }
+    }
+  }
+  const recentMedia = [...mediaAttachmentsById.values()]
+    .sort((a, b) => a.id - b.id)
+    .slice(-2);
   const hubFileIdByAttachmentId = new Map<number, string>();
   // 文件交付信息（端到端，2026-12-20）：图片上传 Hub 媒体库后
   // 随派发消息 attachment_ids 附到成员所在频道，派发文本写明
@@ -7606,6 +7670,68 @@ async function dispatchToHub(
           });
         } catch {
           // 单张上传失败不挡派发；文本与会话提示里如实标注没交付。
+        }
+      }),
+    );
+    await Promise.all(
+      recentMedia.map(async (attachment) => {
+        try {
+          // sha256 需整文件字节：分块读回拼装（≤64MB 瞬时内存）。
+          const parts: Uint8Array[] = [];
+          for (
+            let offset = 0;
+            offset < attachment.sizeBytes;
+            offset += ATTACHMENT_CHUNK_BYTES
+          ) {
+            const length = Math.min(
+              ATTACHMENT_CHUNK_BYTES,
+              attachment.sizeBytes - offset,
+            );
+            const result = await ctx.executePrivileged(privileged.blobRead, {
+              spaceDir: ctx.spaceDir,
+              blobKey: attachment.blobKey,
+              expectedSize: attachment.sizeBytes,
+              expectedMtimeMs: attachment.createdAt
+                ? Date.parse(attachment.createdAt) || 0
+                : 0,
+              maxBytes: ATTACHMENT_CHUNK_BYTES + 1024,
+              offset,
+              length,
+            });
+            if (!result.ok || !result.dataBase64) return;
+            parts.push(base64ToBytes(result.dataBase64));
+          }
+          const all = new Uint8Array(attachment.sizeBytes);
+          let cursor = 0;
+          for (const part of parts) {
+            all.set(part, cursor);
+            cursor += part.length;
+          }
+          if (cursor !== attachment.sizeBytes) return;
+          const [fileId, sha256] = await Promise.all([
+            uploadHubMedia(ctx, {
+              filename: attachment.filename,
+              mimeType: attachment.mimeType,
+              blobRef: {
+                spaceDir: ctx.spaceDir,
+                blobKey: attachment.blobKey,
+                expectedSize: attachment.sizeBytes,
+                expectedMtimeMs: attachment.createdAt
+                  ? Date.parse(attachment.createdAt) || 0
+                  : 0,
+              },
+            }),
+            sha256HexOfBytes(all),
+          ]);
+          hubFileIdByAttachmentId.set(attachment.id, fileId);
+          fileDeliveryByAttachmentId.set(attachment.id, {
+            filename: attachment.filename,
+            sizeBytes: attachment.sizeBytes,
+            sha256,
+            fileId,
+          });
+        } catch {
+          // 单个媒体上传失败不挡派发；派发文本里如实标注没交付。
         }
       }),
     );
@@ -7677,7 +7803,7 @@ async function dispatchToHub(
         .catch(() => undefined);
     }),
   );
-  if (matched.length === 0) return { dispatched: [], missing, stopped: [], failed: [], imageDelivery: { delivered: 0, failed: 0 }, imageFiles: [] };
+  if (matched.length === 0) return { dispatched: [], missing, stopped: [], failed: [], imageDelivery: { delivered: 0, failed: 0 }, fileDelivery: { images: { delivered: 0, failed: 0 }, audio: { delivered: 0, failed: 0 }, video: { delivered: 0, failed: 0 } }, imageFiles: [] };
   // Hub 服务端 PUBLIC_BASE_URL 未设公网地址时，hubctl 配置里
   // 的 hub_url 是 localhost:8910，成员 VM 连不上（2026-12-20
   // 执行三号实测 Connection refused）。派发文本带上空间保存
@@ -7686,7 +7812,10 @@ async function dispatchToHub(
   // 设 PUBLIC_BASE_URL=<公网地址> 后重启并 hubctl-repair。
   const hubBaseUrlForFiles = (hubConfig?.baseUrl ?? "").replace(/\/+$/, "");
   const omittedImages =
-    imageAttachmentsById.size - hubFileIdByAttachmentId.size;
+    imageAttachmentsById.size -
+    [...imageAttachmentsById.keys()].filter((id) =>
+      hubFileIdByAttachmentId.has(id),
+    ).length;
   const directSession = args.session.directMemberId !== null;
   // 明确需要文件本体时确认 hubctl 已装（正向缓存 10 分钟，普通
   // 看图聊天不查、不触发转交），与会话频道确认并行；检查失败
@@ -7807,11 +7936,11 @@ async function dispatchToHub(
     const assembly = args.assemblies.get(member.id);
     const placeholder = `@${member.accountName ?? member.name}`;
     const attachmentIds = (assembly?.attachments ?? [])
-      .filter((attachment) => attachment.kind === "image")
       .map((attachment) => hubFileIdByAttachmentId.get(attachment.id))
       .filter((fileId): fileId is string => Boolean(fileId))
       .slice(0, 6);
     const deliveredFiles = (assembly?.attachments ?? [])
+      .filter((attachment) => attachment.kind === "image")
       .map((attachment) => fileDeliveryByAttachmentId.get(attachment.id))
       .filter((file): file is NonNullable<typeof file> => Boolean(file));
     const hubctlState = hubctlByAgentId.get(agent.id);
@@ -7830,6 +7959,25 @@ async function dispatchToHub(
             ? `\n\n「图片文件交付 · 端到端」上下文里有 ${deliveredFiles.length} 张图片，原图已作为附件附到你所在的 Hub 频道（附件可能只显示占位框，你未必能直接看到、工作区里也没有原图文件——不要假装看过）。这项任务需要原图文件本体：先用你 VM 里的 hubctl 把原图取到工作区并校验，再开工：${fetchLines}\n若 fetch 报 Connection refused：检查与 hubctl.py 同目录 config.json 的 hub_url，若是 localhost/127.0.0.1，把它改成 ${hubBaseUrlForFiles}（Hub 公网地址，token 不要改、不要外泄）再重跑 fetch。\n任务需要以图为参考生成（生图/视频/改图）时必须以落盘的这个文件为唯一参考。${hubctlState && !hubctlState.installed ? `注意：派发前检查 hubctl 未就绪（${hubctlState.error || "状态未知"}），fetch 可能失败；` : ""}下载失败或校验不一致就明确报告卡点（把报错原文发回圆桌），禁止按画面描述复刻冒充原图，禁止把文件上传到任何第三方文件托管或生成无密码分享链接。${omittedImages > 0 ? `另有 ${omittedImages} 张图片没能随附（取图/上传失败或超过单次上限），那些图你看不到也拿不到文件，不要假装看过。` : ""}`
             : `\n\n「图片文件交付 · 端到端」上下文里有 ${deliveredFiles.length} 张图片，原图已作为附件附到你所在的 Hub 频道（附件可能只显示占位框，你未必能直接看到、工作区里也没有原图文件——不要假装看过）。普通看图/评价先看附件；看不到或需要看清时，用你 VM 里的 hubctl 自取原图文件再回答：${fetchLines}\n若 fetch 报 Connection refused：检查与 hubctl.py 同目录 config.json 的 hub_url，若是 localhost/127.0.0.1，把它改成 ${hubBaseUrlForFiles}（Hub 公网地址，token 不要改、不要外泄）再重跑 fetch。\n取不到文件就明确说明没看到原图，不要按文件名或描述猜测画面；禁止把文件上传到任何第三方文件托管或生成无密码分享链接。${omittedImages > 0 ? `另有 ${omittedImages} 张图片没能随附（取图/上传失败或超过单次上限），那些图你看不到也拿不到文件，不要假装看过。` : ""}`
           : `\n\n「图片文件交付」上下文里有 ${imageAttachmentsById.size} 张图片，这次没能把原图附到 Hub 频道（取图/上传失败）：你看不到这些图、工作区里也没有原图文件。需要文件本体时明确报告文件没到、等 Wang 在 Muse 对话里直接把原图发给你，不要假装看过，也不要根据文件名或描述复刻冒充原图；禁止把文件上传到任何第三方文件托管或生成无密码分享链接。`
+        : "";
+    const deliveredMedia = (assembly?.attachments ?? []).filter(
+      (attachment) =>
+        mediaAttachmentsById.has(attachment.id) &&
+        fileDeliveryByAttachmentId.has(attachment.id),
+    );
+    const mediaFetchLines = deliveredMedia
+      .map((attachment) => fileDeliveryByAttachmentId.get(attachment.id))
+      .filter((file): file is NonNullable<typeof file> => Boolean(file))
+      .map(
+        (file) =>
+          `\n- ${file.filename}（${file.sizeBytes} 字节，sha256 ${file.sha256}，file_id ${file.fileId}）：在 workspace 目录运行 python3 ~/your_files/.hub/hubctl.py fetch（若不在该处，试 workspace/your_files/.hub/hubctl.py） ${file.fileId} ${shellQuote(`your_files/${file.filename}`)}，再运行 sha256sum ${shellQuote(`your_files/${file.filename}`)} 校验与此处一致，一致才算拿到原件。`,
+      )
+      .join("");
+    const mediaNote =
+      mediaAttachmentsById.size > 0
+        ? deliveredMedia.length > 0
+          ? `\n\n「音频/视频文件交付 · 端到端」上下文里有 ${deliveredMedia.length} 个音频/视频文件，原件已作为附件附到你所在的 Hub 频道，工作区里还没有本体——不要假装听过/看过。需要处理原件（转码、剪辑、配乐、抽帧等）时，先用 hubctl 取到工作区并校验 sha256 再开工：${mediaFetchLines}\n若 fetch 报 Connection refused：检查与 hubctl.py 同目录 config.json 的 hub_url，若是 localhost/127.0.0.1，把它改成 ${hubBaseUrlForFiles} 再重跑 fetch。下载失败或校验不一致就明确报告卡点，禁止把文件上传到任何第三方文件托管或生成无密码分享链接。`
+          : `\n\n「音频/视频文件交付」上下文里有音频/视频附件，这次没能把原件附到 Hub 频道（上传失败）：你听不到/看不到内容、工作区里也没有本体。需要原件时明确报告文件没到，不要根据文件名猜测内容。`
         : "";
     // 先落 claim 行再 POST：(userMessageId, memberId) 活跃唯一
     // 索引 + 链 attempt 唯一键保证并发派发只有一个能发进 Hub；
@@ -7915,8 +8063,8 @@ async function dispatchToHub(
     let content =
       (assembly
         ? assembly.assembledText.replace(placeholder, `@${agent.handle}`) +
-          imageNote
-        : `@${agent.handle}${imageNote}`) +
+          imageNote + mediaNote
+        : `@${agent.handle}${imageNote}${mediaNote}`) +
       `\n\n（空间派发标记 RT-DISPATCH-${claimRowId}，回复时不用提这个标记。）`;
     // Hub 按 @handle 路由触发成员：组装文本的历史原文/上一步
     // 成果里若出现其他成员的 @handle、@显示名或 @all（成员
@@ -8067,9 +8215,38 @@ async function dispatchToHub(
     stopped,
     failed,
     imageDelivery: {
-      delivered: fileDeliveryByAttachmentId.size,
-      failed: Math.max(0, imageAttachmentsById.size - fileDeliveryByAttachmentId.size),
+      delivered: [...imageAttachmentsById.keys()].filter((id) =>
+        fileDeliveryByAttachmentId.has(id),
+      ).length,
+      failed: Math.max(
+        0,
+        imageAttachmentsById.size -
+          [...imageAttachmentsById.keys()].filter((id) =>
+            fileDeliveryByAttachmentId.has(id),
+          ).length,
+      ),
     },
+    fileDelivery: (() => {
+      const count = (
+        pool: Map<number, AttachmentInfo>,
+        pred: (a: AttachmentInfo) => boolean,
+      ) => {
+        const ids = [...pool.values()].filter(pred).map((a) => a.id);
+        const delivered = ids.filter((id) =>
+          fileDeliveryByAttachmentId.has(id),
+        ).length;
+        return { delivered, failed: Math.max(0, ids.length - delivered) };
+      };
+      return {
+        images: count(imageAttachmentsById, () => true),
+        audio: count(mediaAttachmentsById, (a) =>
+          a.mimeType.startsWith("audio/"),
+        ),
+        video: count(mediaAttachmentsById, (a) =>
+          a.mimeType.startsWith("video/"),
+        ),
+      };
+    })(),
     imageFiles: [...fileDeliveryByAttachmentId.entries()].map(
       ([attachmentId, file]) => ({
         attachmentId,
@@ -8832,6 +9009,25 @@ async function loadHubGroupChannelIds(
       // 映射损坏忽略。
     }
   }
+  // 重置前的旧会话频道仍是群频道：迟到回复的划界不能把它
+  // 当 DM 处理（真人派发消息会被误判新一轮边界）。
+  const [retired] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.appMeta)
+    .where(eq(schema.appMeta.key, "hub-retired-channels"))
+    .limit(1)
+    .catch(() => [undefined]);
+  if (retired) {
+    try {
+      const list = JSON.parse(retired.value) as unknown;
+      if (Array.isArray(list)) {
+        for (const id of list) if (typeof id === "number") ids.add(id);
+      }
+    } catch {
+      // 损坏忽略。
+    }
+  }
   return ids;
 }
 
@@ -9037,8 +9233,13 @@ async function importHubTurnMessage(
         ),
       )
       .orderBy(asc(schema.messages.id));
+    // 比较前剥掉末尾选项块：入库时原生选项归一化追加的文本块
+    // 不在 Hub 原文里，不剥会把同一条回复误判成新消息重复发。
     const normalize = (text: string) =>
-      text.replace(/RT-DISPATCH-\d+/g, "").replace(/\s+/g, " ").trim();
+      (parseReplyOptions(text)?.body ?? text)
+        .replace(/RT-DISPATCH-\d+/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
     const itemText = normalize(stripHubMediaLinks(item.content));
     // 内容相同的多条附件消息（正文同为「（见附件）」）靠已绑
     // 附件文件名区分：存量误折恢复的行没 source_key，同步补绑
@@ -9118,6 +9319,7 @@ async function importHubTurnMessage(
       revision: dispatch.messageRevision ?? null,
       trustedDispatch: true,
       deferAdvance: true,
+      nativeOptions: extractNativeOptions(item.meta),
     });
     [existing] = await db
       .select()
@@ -10051,13 +10253,19 @@ async function syncHubReplies(
           () => undefined,
         );
         // 瞬时生成失败（MuseDirectError 网络/代理等）自动降档
-        // 重试：Hub 已明确这一轮失败、不会再有回复，重新派发
-        // 与用户点「重新发送」完全等价，不会重复生成。护栏：
-        // 同一条问题对该成员最多自动重试两次（阶梯两级），已
-        // 到仅问题档还失败就停；用户已停止等待（isLate）、Hub
-        // 单聊导入的问题、失败已过去太久（页面关了很久后才同
-        // 步到）都不自动重试，尊重停止语义、不隔夜烧额度。
+        // 重试，但只重试一次、且只限「快速失败」：2026-12-21
+        // 执行三号带 8.2MB 音频的派发每轮生成约 5 分钟才报
+        // MuseDirectError，旧逻辑连环自动重试两次共三轮，成员
+        // 端其实在重复处理同一音频（最后回「这条和刚才那条是
+        // 同一个音频，我已经处理完了」），白烧额度还重复干活。
+        // 生成数分钟才失败说明成员端可能仍在处理/已产出，迟到
+        // 回复会补拉进来，不再自动重派；带音视频附件同理。
+        // 快速失败（<2 分钟，多半网络/代理当场断）才自动降档
+        // 重试一次。用户已停止等待（isLate）、Hub 单聊导入的
+        // 问题、失败已过去太久都不自动重试。
         let autoRetried = false;
+        let generationMs = 0;
+        let hasMediaAttachment = false;
         const transient =
           /MuseDirectError|网络|代理|超时|timeout|操作失败|temporar|unavailable|\b50[234]\b/i.test(
             detail,
@@ -10088,9 +10296,22 @@ async function syncHubReplies(
             .from(schema.messages)
             .where(eq(schema.messages.id, dispatch.userMessageId))
             .limit(1);
+          generationMs =
+            hubMessageTime(failure).getTime() -
+            (dispatch.sentAt ?? dispatch.createdAt).getTime();
+          const messageAttachments =
+            (await loadAttachmentsByMessage(ctx, [dispatch.userMessageId], false))
+              .get(dispatch.userMessageId) ?? [];
+          hasMediaAttachment = messageAttachments.some(
+            (a) =>
+              a.mimeType.startsWith("audio/") ||
+              a.mimeType.startsWith("video/"),
+          );
           if (
-            priorFailures.length < 2 &&
+            priorFailures.length < 1 &&
             failedLevel < 2 &&
+            generationMs < 2 * 60_000 &&
+            !hasMediaAttachment &&
             userMessage &&
             userMessage.supersededAt === null &&
             !(userMessage.sourceKey ?? "").startsWith("hub-inbound:")
@@ -10120,15 +10341,17 @@ async function syncHubReplies(
             detail,
             autoRetried
               ? nextLevel >= 2
-                ? "已自动降为仅带当前问题重试，等回复中。"
+                ? "已自动降为仅带当前问题重试（只自动重试这一次），等回复中。"
                 : reroutedToDm
-                  ? "已自动改走他的单聊频道并精简上下文重试，等回复中。"
-                  : "已自动精简上下文重试，等回复中。"
-              : failedLevel >= 2
-                ? "点「重新发送」再试（仍只带当前问题；若还失败，多半要去 Hub 后台重置他的会话）。"
-                : failedInGeneral
-                  ? "点「重新发送」再试（会改走他的单聊频道并降级上下文）。"
-                  : "点「重新发送」再试（会降级上下文）。",
+                  ? "已自动改走他的单聊频道并精简上下文重试（只自动重试这一次），等回复中。"
+                  : "已自动精简上下文重试（只自动重试这一次），等回复中。"
+              : generationMs >= 2 * 60_000 || hasMediaAttachment
+                ? "这一轮生成了数分钟才失败，成员端可能还在处理同一附件，为避免重复烧额度不再自动重试。先等几分钟，迟到回复会自动补进来；没有再点「重新发送」，若反复失败可在会话菜单「重置 Hub 频道映射」后重发（空间历史不丢）。"
+                : failedLevel >= 2
+                  ? "点「重新发送」再试（仍只带当前问题）；若还失败，在会话菜单「重置 Hub 频道映射」后重发（空间历史不丢），或换一位成员先答。"
+                  : failedInGeneral
+                    ? "点「重新发送」再试（会改走他的单聊频道并降级上下文）。"
+                    : "点「重新发送」再试（会降级上下文）；反复失败可在会话菜单「重置 Hub 频道映射」。",
           ),
           replyToId: dispatch.userMessageId,
           sourceKey: `hub-failure:${dispatch.hubChannelId}:${failure.id}`,
@@ -10205,6 +10428,7 @@ async function syncHubReplies(
           revision: dispatch.messageRevision ?? null,
           trustedDispatch: true,
           deferAdvance: true,
+          nativeOptions: extractNativeOptions(reply.meta),
         });
         // 迟到/历史回复按 Hub 里的真实时间显示，不冒充刚收到。
         const replyTime = hubMessageTime(reply);
@@ -10733,6 +10957,7 @@ async function syncHubInbound(ctx: Ctx): Promise<number> {
           attachmentOrigin: "hub",
           sourceKey,
           deferAdvance: true,
+          nativeOptions: extractNativeOptions(item.meta),
         });
         const itemTime = hubMessageTime(item);
         if (Date.now() - itemTime.getTime() > 5 * 60_000) {
@@ -14855,7 +15080,7 @@ async function performSend(
           0,
         );
         if (totalBytes > MAX_ATTACHMENTS_TOTAL_BYTES) {
-          throw new Error("附件总大小上限 20MB，请减少几个文件再发");
+          throw new Error("附件总大小上限 128MB，请减少几个文件再发");
         }
       }
       if (!args.content && attachmentRows.length === 0) {
@@ -15625,8 +15850,9 @@ async function performSend(
       const runDispatchPhase = async (): Promise<void> => {
         let dispatchedSeats: MemberRow[] = [...alreadyDispatchingSeats];
         const stoppedIds = new Set<number>();
-        let imageDeliveredCount = 0;
-        let imageDeliveryFailedCount = 0;
+        // 按类型记交付数，文案如实区分原图/音频/视频。
+        let fileDeliveredNote = "";
+        let fileDeliveryFailedNote = "";
         // Hub 里找不到成员 / 逐座位发送失败：不进总管中转（发送
         // 结果未知时中转会重复派活），移出结算集合并如实说明。
         const hubUndeliveredIds = new Set<number>();
@@ -15652,8 +15878,27 @@ async function performSend(
             });
             dispatchedSeats = [...alreadyDispatchingSeats, ...result.dispatched];
             for (const seat of result.stopped) stoppedIds.add(seat.id);
-            imageDeliveredCount = result.imageDelivery.delivered;
-            imageDeliveryFailedCount = result.imageDelivery.failed;
+            {
+              const fd = result.fileDelivery;
+              const parts = [
+                fd.images.delivered > 0 ? `${fd.images.delivered} 张原图` : "",
+                fd.audio.delivered > 0 ? `${fd.audio.delivered} 个音频文件` : "",
+                fd.video.delivered > 0 ? `${fd.video.delivered} 个视频文件` : "",
+              ].filter(Boolean);
+              fileDeliveredNote =
+                parts.length > 0
+                  ? `其中 ${parts.join("、")}已随派发附到成员所在 Hub 频道，派发里带 hubctl fetch 命令+sha256，成员端到端取文件落工作区校验（不经第三方）。`
+                  : "";
+              const failedParts = [
+                fd.images.failed > 0 ? `${fd.images.failed} 张图片的原图文件` : "",
+                fd.audio.failed > 0 ? `${fd.audio.failed} 个音频文件` : "",
+                fd.video.failed > 0 ? `${fd.video.failed} 个视频文件` : "",
+              ].filter(Boolean);
+              fileDeliveryFailedNote =
+                failedParts.length > 0
+                  ? `有 ${failedParts.join("、")}没能交付给 Hub 成员（取文件或上传 Hub 媒体失败）：成员工作区里没有原件。需要原件处理时请先确认文件到位，不要按文件名猜测内容。`
+                  : "";
+            }
             for (const seat of result.missing) hubUndeliveredIds.add(seat.id);
             for (const entry of result.failed) {
               hubUndeliveredIds.add(entry.member.id);
@@ -15682,13 +15927,13 @@ async function performSend(
                 replyToId: inserted.id,
               });
             }
-            if (imageDeliveryFailedCount > 0) {
+            if (fileDeliveryFailedNote) {
               await db.insert(schema.messages).values({
                 sessionId: session.id,
                 senderType: "system",
                 memberId: null,
                 senderName: "系统",
-                content: `有 ${imageDeliveryFailedCount} 张图片的原图文件没能交付给 Hub 成员（取图或上传 Hub 媒体失败）：成员可能只能看图、工作区里没有原图文件。需要以原图为参考生成时请先确认文件到位，不要按描述复刻。`,
+                content: fileDeliveryFailedNote,
                 targetMemberIds: "[]",
                 hostStatus: null,
                 replyToId: inserted.id,
@@ -15733,7 +15978,7 @@ async function performSend(
             senderType: "system",
             memberId: null,
             senderName: "系统",
-            content: `已直发 Hub 给 ${dispatchedSeats.map(seatLabel).join("、")}${slimDispatched.length > 0 ? `（${slimDispatched.map((seat) => seat.name).join("、")} 近期生成失败过，这次降级上下文派发）` : ""}，等他们回复后会以各自身份显示在这里。${imageDeliveredCount > 0 ? `其中 ${imageDeliveredCount} 张原图已随派发附到成员所在 Hub 频道，派发里带 hubctl fetch 命令+sha256，成员端到端取文件落工作区校验（不经第三方）。` : ""}`,
+            content: `已直发 Hub 给 ${dispatchedSeats.map(seatLabel).join("、")}${slimDispatched.length > 0 ? `（${slimDispatched.map((seat) => seat.name).join("、")} 近期生成失败过，这次降级上下文派发）` : ""}，等他们回复后会以各自身份显示在这里。${fileDeliveredNote}`,
             targetMemberIds: "[]",
             hostStatus: null,
             replyToId: inserted.id,
@@ -19869,6 +20114,93 @@ async function advancePlans(ctx: Ctx): Promise<number> {
   return advanced;
 }
 
+
+// 上传附件落库共用逻辑：单请求 uploadAttachment 与分块拼装
+// uploadAttachmentChunk 都走这里（magic bytes 校验、媒体 mime
+// 补齐、文本/PDF 正文提取、blob+附件行，失败清 blob）。
+async function storeUploadedAttachment(
+  ctx: Ctx,
+  sessionId: number,
+  filename: string,
+  mimeTypeArg: string,
+  bytes: Uint8Array,
+  fixedBlobKey?: string,
+): Promise<AttachmentInfo> {
+  const db = ctx.db<typeof schema>();
+// magic bytes 校验：声明的图片/PDF 必须真是那个格式，
+// SVG/HTML 等可执行内容不按图片存（防伪造类型混淆）。
+const sniffed = sniffMimeType(bytes);
+const declared = (mimeTypeArg || "").toLowerCase();
+if (
+  declared.startsWith("image/") &&
+  sniffed !== declared &&
+  !(declared === "image/jpg" && sniffed === "image/jpeg")
+) {
+  throw new Error("这个文件内容和声明的图片格式对不上，已拒绝上传");
+}
+if (
+  (declared === "application/pdf" ||
+    filename.toLowerCase().endsWith(".pdf")) &&
+  sniffed !== "application/pdf"
+) {
+  throw new Error("这个文件不是有效的 PDF，已拒绝上传");
+}
+const mimeType = mediaMimeOf(
+  filename,
+  sniffed ??
+    (declared.startsWith("image/") || declared === "text/html"
+      ? "application/octet-stream"
+      : mimeTypeArg || "application/octet-stream"),
+);
+const kind = attachmentKind(filename, mimeType);
+let textContent = "";
+if (kind === "text") {
+  textContent = new TextDecoder("utf-8", { fatal: false })
+    .decode(bytes)
+    .slice(0, MAX_EXTRACTED_TEXT_CHARS);
+} else if (
+  mimeType === "application/pdf" ||
+  filename.toLowerCase().endsWith(".pdf")
+) {
+  // PDF 正文提取进上下文；扫描件提取不到时为空，界面与组装
+  // 文本都会如实标注未能提取，不假装读过。
+  textContent = await extractPdfText(
+    bytes,
+    MAX_EXTRACTED_TEXT_CHARS,
+  ).catch(() => "");
+}
+const safeName = filename.replace(/[^\w.\-()\u3400-\u9fff]+/g, "_");
+const blobKey =
+    fixedBlobKey ??
+    `attachments/${sessionId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${safeName}`;
+await ctx.blobs.put(blobKey, bytes, { contentType: mimeType });
+let created: typeof schema.attachments.$inferSelect | undefined;
+try {
+  [created] = await db
+    .insert(schema.attachments)
+    .values({
+      messageId: null,
+    sessionId: sessionId,
+    blobKey,
+    filename: filename,
+    mimeType,
+    sizeBytes: bytes.length,
+    kind,
+    textContent,
+      origin: "upload",
+    })
+    .returning();
+} catch (error) {
+  await ctx.blobs.delete(blobKey).catch(() => undefined);
+  throw error;
+}
+if (!created) {
+  await ctx.blobs.delete(blobKey).catch(() => undefined);
+  throw new Error("附件没存下来，请再试一次");
+}
+return toAttachment(ctx, created, false);
+}
+
 export const Actions = {
   getState: defineAction({
     description:
@@ -20133,10 +20465,19 @@ export const Actions = {
       const summaries = sessionRows.map((session) => {
         const agg = aggBySession.get(session.id);
         const last = lastBySession.get(session.id);
+        // 预览剥掉末尾选项块（气泡里渲染成按钮，列表里不露
+        // 原始「选项：- …」文本）；只有选项没正文时列选项。
+        const lastOptions =
+          last && last.senderType === "member"
+            ? parseReplyOptions(last.content)
+            : null;
+        const lastText = lastOptions
+          ? lastOptions.body || lastOptions.options.join(" / ")
+          : (last?.content ?? "");
         const preview = last
           ? last.senderType === "system"
-            ? last.content
-            : `${last.senderName}：${last.content}`
+            ? lastText
+            : `${last.senderName}：${lastText}`
           : "";
         return {
           id: session.id,
@@ -23272,7 +23613,7 @@ export const Actions = {
 
   postHostMessage: defineAction({
     description:
-      "供总管 agent 使用：以 Muse 总管（主持人）身份把回复发回被回复消息所在的会话（replyToMessageId 决定会话，sessionId 作校验/无回复目标时指定）。若该消息还叫了执行号或已接入外部模型且他们还没回复，队列保持 processing，remainingTargetNames 列出还差谁。不要发到用户当前打开的会话。若这条是链式流水线的一步，回复落地后空间会自动把成果发给下一步成员，不需要总管再转交。executionId 必须传 listPendingMessages 该条 pending 的 executions 里总管 memberId 对应的 executionId，只传 revision 不算数；返回 accepted:false 且带 executionId 时不要重新生成，把同一份 content 带上返回值里的 executionId 原样重试一次即可，accepted:true 才算写回成功。",
+      "供总管 agent 使用：以 Muse 总管（主持人）身份把回复发回被回复消息所在的会话（replyToMessageId 决定会话，sessionId 作校验/无回复目标时指定）。需要 Wang 在几个选项里选时，在 content 末尾空一行写「选项：」逐行列「- 选项文本」（2–6 个），空间渲染成可点按钮、他点选后以他的消息发回；不要只发原生 widget token，空间显示不出来。若该消息还叫了执行号或已接入外部模型且他们还没回复，队列保持 processing，remainingTargetNames 列出还差谁。不要发到用户当前打开的会话。若这条是链式流水线的一步，回复落地后空间会自动把成果发给下一步成员，不需要总管再转交。executionId 必须传 listPendingMessages 该条 pending 的 executions 里总管 memberId 对应的 executionId，只传 revision 不算数；返回 accepted:false 且带 executionId 时不要重新生成，把同一份 content 带上返回值里的 executionId 原样重试一次即可，accepted:true 才算写回成功。",
     privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       content: z.string().trim().min(1).max(8000),
@@ -23302,7 +23643,7 @@ export const Actions = {
 
   postMemberMessage: defineAction({
     description:
-      "供总管 agent 使用：把一位成员的真实回复以该成员身份写回被回复消息所在的会话（链式流水线的某一步回复落地后，空间会自动把这条成果全文与图片发给下一步成员，总管不要再手动转交下一步）（memberId 指定成员，replyToMessageId 决定会话）——Muse 执行号（liangzaizhenshuai / xiaocaozhenshuai）经 Muse Hub 的回复，已接入外部模型（智谱 GLM、DeepSeek、OpenAI、Gemini，connectionStatus=connected）由总管调用其 API 得到的回复，或生图座位（OpenAI 生图 / Gemini 生图，requestKind=image）由总管调用生图 API 真实生成的图片。生图回发：images 传 [{dataBase64: 生成图片文件的 base64, filename, mimeType: image/png 等}]（最多 4 张、单张 8MB 内），图片存空间自己的存储、随消息显示可点开大图可下载，content 可留空或写一句简短说明；生图失败时不要传 images、不要伪造图片，用 content 以该成员身份如实说明失败原因。可选模型的成员回复会自动标注当次所选模型（如 GLM-5.3-Flash / GPT Image 2.6 Flare / Nano Banana 3），content 不要自己加模型名前缀。待接入（pending）成员不能用它冒充回复。被叫成员全部回复后队列自动标记 replied，remainingTargetNames 列出还差谁，attachmentIds 是这次存下的图片附件 id。executionId 必须传 listPendingMessages 该条 pending 的 executions 里该 memberId 对应的 executionId，只传 revision 不算数；返回 accepted:false 且带 executionId 时不要重新调用上游模型/执行号，把同一份内容（含 images、usage）带上返回值里的 executionId 原样重试一次即可，accepted:true 才算写回成功。",
+      "供总管 agent 使用：把一位成员的真实回复以该成员身份写回被回复消息所在的会话（链式流水线的某一步回复落地后，空间会自动把这条成果全文与图片发给下一步成员，总管不要再手动转交下一步）（memberId 指定成员，replyToMessageId 决定会话）——Muse 执行号（liangzaizhenshuai / xiaocaozhenshuai）经 Muse Hub 的回复，已接入外部模型（智谱 GLM、DeepSeek、OpenAI、Gemini，connectionStatus=connected）由总管调用其 API 得到的回复，或生图座位（OpenAI 生图 / Gemini 生图，requestKind=image）由总管调用生图 API 真实生成的图片。生图回发：images 传 [{dataBase64: 生成图片文件的 base64, filename, mimeType: image/png 等}]（最多 4 张、单张 8MB 内），图片存空间自己的存储、随消息显示可点开大图可下载，content 可留空或写一句简短说明；生图失败时不要传 images、不要伪造图片，用 content 以该成员身份如实说明失败原因。可选模型的成员回复会自动标注当次所选模型（如 GLM-5.3-Flash / GPT Image 2.6 Flare / Nano Banana 3），content 不要自己加模型名前缀。成员回复带选项时在 content 末尾空一行写「选项：」逐行列「- 选项文本」（2–6 个），空间渲染成可点按钮；原生 widget token 同步不过来、不要只发 token。待接入（pending）成员不能用它冒充回复。被叫成员全部回复后队列自动标记 replied，remainingTargetNames 列出还差谁，attachmentIds 是这次存下的图片附件 id。executionId 必须传 listPendingMessages 该条 pending 的 executions 里该 memberId 对应的 executionId，只传 revision 不算数；返回 accepted:false 且带 executionId 时不要重新调用上游模型/执行号，把同一份内容（含 images、usage）带上返回值里的 executionId 原样重试一次即可，accepted:true 才算写回成功。",
     privileged: [privileged.hubHttp, privileged.apiHttp, privileged.secretCrypto, privileged.blobRead, privileged.hubUpload, privileged.hubMediaDownload],
     request: z.object({
       memberId: z.number().int().positive(),
@@ -23378,6 +23719,48 @@ export const Actions = {
     },
   }),
 
+  restoreReplyOptions: defineAction({
+    description:
+      "供总管 agent 使用：成员回复的原生选项按钮经 Hub 同步丢失时（入库正文只剩提问、选项不在原始数据里），按成员原会话的真实选项把「选项：」文本块补回该条成员回复，气泡即渲染成可点按钮。只限成员消息、已有选项块不重复追加；expectedContent 传了则正文必须逐字一致才补（防补错消息）。选项必须来自成员原文/截图实证，不要编造。",
+    request: z.object({
+      messageId: z.number().int().positive(),
+      options: z.array(z.string().trim().min(1).max(100)).min(2).max(6),
+      expectedContent: z.string().max(8000).default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      detail: z.string(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [message] = await db
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.id, args.messageId))
+        .limit(1);
+      if (!message) return { ok: false, detail: "找不到这条消息" };
+      if (message.senderType !== "member") {
+        return { ok: false, detail: "只能给成员回复补选项" };
+      }
+      if (parseReplyOptions(message.content)) {
+        return { ok: true, detail: "这条回复已有选项块，不重复追加" };
+      }
+      if (args.expectedContent && message.content !== args.expectedContent) {
+        return { ok: false, detail: "正文与预期不一致，没补（防补错消息）" };
+      }
+      const options = [...new Set(args.options)];
+      if (options.length < 2) return { ok: false, detail: "选项至少 2 个" };
+      await db
+        .update(schema.messages)
+        .set({
+          content: `${message.content.trim()}\n\n${formatOptionsBlock(options)}`,
+        })
+        .where(eq(schema.messages.id, message.id));
+      ctx.invalidateQueries();
+      return { ok: true, detail: `已补回 ${options.length} 个选项按钮` };
+    },
+  }),
+
   markHandled: defineAction({
     description:
       "供总管 agent 使用：把一条待处理的用户消息标记为正在处理（processing）或已处理（handled）。",
@@ -23412,7 +23795,7 @@ export const Actions = {
 
   uploadAttachment: defineAction({
     description:
-      "上传一个消息附件（图片 png/jpg/webp/gif、pdf、txt/md/csv/json/代码等文本文件）：文件本体存空间自己的 blob 存储，文本类提取正文进上下文；单文件上限 8MB。上传后拿到附件引用，发送消息时把 id 传给 sendMessage 的 attachmentIds 绑到消息上。",
+      "上传一个消息附件（图片、音频、视频、pdf、文本文件）：文件本体存空间自己的 blob 存储，文本类提取正文进上下文；单文件上限 64MB，本动作单请求 base64 适合 ≤8MB，超过请用 uploadAttachmentChunk 分块上传。上传后拿到附件引用，发送消息时把 id 传给 sendMessage 的 attachmentIds 绑到消息上。",
     request: z.object({
       sessionId: z.number().int().positive(),
       filename: z.string().trim().min(1, "文件名不能为空").max(200),
@@ -23421,7 +23804,6 @@ export const Actions = {
     }),
     response: z.object({ attachment: attachmentSchema }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
       await loadSession(ctx, args.sessionId);
       let bytes: Uint8Array;
       try {
@@ -23436,79 +23818,157 @@ export const Actions = {
       if (bytes.length === 0) throw new Error("这个文件是空的");
       if (bytes.length > MAX_ATTACHMENT_BYTES) {
         throw new Error(
-          `单个文件上限 8MB，这个文件 ${(bytes.length / 1024 / 1024).toFixed(1)}MB，太大了`,
+          `单个文件上限 64MB，这个文件 ${(bytes.length / 1024 / 1024).toFixed(1)}MB，太大了`,
         );
       }
-      // magic bytes 校验：声明的图片/PDF 必须真是那个格式，
-      // SVG/HTML 等可执行内容不按图片存（防伪造类型混淆）。
-      const sniffed = sniffMimeType(bytes);
-      const declared = (args.mimeType || "").toLowerCase();
-      if (
-        declared.startsWith("image/") &&
-        sniffed !== declared &&
-        !(declared === "image/jpg" && sniffed === "image/jpeg")
-      ) {
-        throw new Error("这个文件内容和声明的图片格式对不上，已拒绝上传");
-      }
-      if (
-        (declared === "application/pdf" ||
-          args.filename.toLowerCase().endsWith(".pdf")) &&
-        sniffed !== "application/pdf"
-      ) {
-        throw new Error("这个文件不是有效的 PDF，已拒绝上传");
-      }
-      const mimeType = mediaMimeOf(
-        args.filename,
-        sniffed ??
-          (declared.startsWith("image/") || declared === "text/html"
-            ? "application/octet-stream"
-            : args.mimeType || "application/octet-stream"),
-      );
-      const kind = attachmentKind(args.filename, mimeType);
-      let textContent = "";
-      if (kind === "text") {
-        textContent = new TextDecoder("utf-8", { fatal: false })
-          .decode(bytes)
-          .slice(0, MAX_EXTRACTED_TEXT_CHARS);
-      } else if (
-        mimeType === "application/pdf" ||
-        args.filename.toLowerCase().endsWith(".pdf")
-      ) {
-        // PDF 正文提取进上下文；扫描件提取不到时为空，界面与组装
-        // 文本都会如实标注未能提取，不假装读过。
-        textContent = await extractPdfText(
+      return {
+        attachment: await storeUploadedAttachment(
+          ctx,
+          args.sessionId,
+          args.filename,
+          args.mimeType,
           bytes,
-          MAX_EXTRACTED_TEXT_CHARS,
-        ).catch(() => "");
+        ),
+      };
+    },
+  }),
+
+  uploadAttachmentChunk: defineAction({
+    description:
+      "分块上传大附件（单文件上限 64MB，与 Hub 一致）：文件按 2MB 切块逐块传（chunkIndex 从 0 起、chunkCount=ceil(totalBytes/2MB)、uploadId 同一文件保持不变），服务端逐块存临时 blob，最后一块到达时拼装校验总字节数后落库为正式附件并清理临时块；同一 uploadId 重传同一块是覆盖、拼装成功后重发最后一块返回已建附件不重复建。图片/音频/视频/PDF/文本都可，音频视频消息内可直接播放，派发给 Hub 成员时经 Hub 文件通道交付原件。",
+    request: z.object({
+      sessionId: z.number().int().positive(),
+      uploadId: z.string().regex(/^[A-Za-z0-9-]{8,64}$/),
+      filename: z.string().trim().min(1, "文件名不能为空").max(200),
+      mimeType: z.string().trim().max(120).default("application/octet-stream"),
+      totalBytes: z.number().int().min(1).max(MAX_ATTACHMENT_BYTES),
+      chunkIndex: z.number().int().min(0).max(64),
+      chunkCount: z.number().int().min(1).max(64),
+      dataBase64: z.string().min(1).max(3_000_000),
+    }),
+    response: z.object({
+      done: z.boolean(),
+      receivedChunks: z.number(),
+      attachment: attachmentSchema.nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await loadSession(ctx, args.sessionId);
+      if (args.totalBytes > MAX_ATTACHMENT_BYTES) {
+        throw new Error(
+          `单个文件上限 64MB，这个文件 ${(args.totalBytes / 1024 / 1024).toFixed(1)}MB，太大了`,
+        );
       }
-      const safeName = args.filename.replace(/[^\w.\-()\u3400-\u9fff]+/g, "_");
-      const blobKey = `attachments/${args.sessionId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${safeName}`;
-      await ctx.blobs.put(blobKey, bytes, { contentType: mimeType });
-      let created: typeof schema.attachments.$inferSelect | undefined;
+      const expectedChunks = Math.ceil(args.totalBytes / ATTACHMENT_CHUNK_BYTES);
+      if (args.chunkCount !== expectedChunks || args.chunkIndex >= args.chunkCount) {
+        throw new Error("分块参数对不上，请重新选择文件上传");
+      }
+      const expectedSize = Math.min(
+        ATTACHMENT_CHUNK_BYTES,
+        args.totalBytes - args.chunkIndex * ATTACHMENT_CHUNK_BYTES,
+      );
+      let chunkBytes: Uint8Array;
       try {
-        [created] = await db
-          .insert(schema.attachments)
-          .values({
-            messageId: null,
+        chunkBytes = base64ToBytes(args.dataBase64);
+      } catch {
+        throw new Error("这一块没能读进来，请重试上传");
+      }
+      if (chunkBytes.length !== expectedSize) {
+        throw new Error("这一块大小对不上，请重试上传");
+      }
+      // 临时块落 DB 表（不走 blob 回读：新写 blob 经 blobRead
+      // 索引解析不可靠，2026-12-21 沙箱实证）。顺手清一天前
+      // 上传中断的残留块，不阻塞本次。
+      if (args.chunkIndex === 0) {
+        await db
+          .delete(schema.attachmentUploadChunks)
+          .where(
+            lt(
+              schema.attachmentUploadChunks.createdAt,
+              new Date(Date.now() - 24 * 60 * 60 * 1000),
+            ),
+          )
+          .catch(() => undefined);
+      }
+      await db
+        .insert(schema.attachmentUploadChunks)
+        .values({
           sessionId: args.sessionId,
-          blobKey,
-          filename: args.filename,
-          mimeType,
-          sizeBytes: bytes.length,
-          kind,
-          textContent,
-            origin: "upload",
-          })
-          .returning();
-      } catch (error) {
-        await ctx.blobs.delete(blobKey).catch(() => undefined);
-        throw error;
+          uploadId: args.uploadId,
+          chunkIndex: args.chunkIndex,
+          dataBase64: args.dataBase64,
+        })
+        .onConflictDoUpdate({
+          target: [
+            schema.attachmentUploadChunks.sessionId,
+            schema.attachmentUploadChunks.uploadId,
+            schema.attachmentUploadChunks.chunkIndex,
+          ],
+          set: { dataBase64: args.dataBase64, createdAt: new Date() },
+        });
+      if (args.chunkIndex < args.chunkCount - 1) {
+        return { done: false, receivedChunks: args.chunkIndex + 1, attachment: null };
       }
-      if (!created) {
-        await ctx.blobs.delete(blobKey).catch(() => undefined);
-        throw new Error("附件没存下来，请再试一次");
+      // 最后一块：拼装。正式 blobKey 由 uploadId 决定，拼装成功后
+      // 响应丢失重发最后一块时直接返回已建附件，不重复建行。
+      const safeName = args.filename.replace(/[^\w.\-()\u3400-\u9fff]+/g, "_");
+      const finalBlobKey = `attachments/${args.sessionId}/upload-${args.uploadId}-${safeName}`;
+      const [existing] = await db
+        .select()
+        .from(schema.attachments)
+        .where(eq(schema.attachments.blobKey, finalBlobKey))
+        .limit(1);
+      if (existing) {
+        return {
+          done: true,
+          receivedChunks: args.chunkCount,
+          attachment: await toAttachment(ctx, existing, false),
+        };
       }
-      return { attachment: await toAttachment(ctx, created, false) };
+      const chunkRows = await db
+        .select()
+        .from(schema.attachmentUploadChunks)
+        .where(
+          and(
+            eq(schema.attachmentUploadChunks.sessionId, args.sessionId),
+            eq(schema.attachmentUploadChunks.uploadId, args.uploadId),
+          ),
+        )
+        .orderBy(asc(schema.attachmentUploadChunks.chunkIndex));
+      if (chunkRows.length !== args.chunkCount) {
+        throw new Error("有分块丢了，请重新上传这个文件");
+      }
+      const bytes = new Uint8Array(args.totalBytes);
+      let offset = 0;
+      for (const chunkRow of chunkRows) {
+        const part = base64ToBytes(chunkRow.dataBase64);
+        if (offset + part.length > args.totalBytes) {
+          throw new Error("拼装后大小对不上，请重新上传这个文件");
+        }
+        bytes.set(part, offset);
+        offset += part.length;
+      }
+      if (offset !== args.totalBytes) {
+        throw new Error("拼装后大小对不上，请重新上传这个文件");
+      }
+      const attachment = await storeUploadedAttachment(
+        ctx,
+        args.sessionId,
+        args.filename,
+        args.mimeType,
+        bytes,
+        finalBlobKey,
+      );
+      await db
+        .delete(schema.attachmentUploadChunks)
+        .where(
+          and(
+            eq(schema.attachmentUploadChunks.sessionId, args.sessionId),
+            eq(schema.attachmentUploadChunks.uploadId, args.uploadId),
+          ),
+        )
+        .catch(() => undefined);
+      return { done: true, receivedChunks: args.chunkCount, attachment };
     },
   }),
 
@@ -30483,6 +30943,80 @@ export const Actions = {
           2,
         ),
       };
+    },
+  }),
+
+  resetHubSessionChannel: defineAction({
+    description:
+      "重置一个空间会话的 Hub 频道映射：成员在该会话反复生成失败（MuseDirectError 等）时用。递增频道代次并清掉映射与该会话的增量水位，下一次派发在 Hub 开一个全新频道（成员干净 side-chat、带精简背景对齐），空间会话历史与消息原样保留，旧频道留在 Hub 只作对账、迟到回复仍能补拉。1v1 单聊走成员 DM 频道、无法重置，会明确报错。不派发、不烧额度。",
+    request: z.object({ sessionId: z.number().int().positive() }),
+    response: z.object({
+      ok: z.literal(true),
+      generation: z.number(),
+      previousChannelId: z.number().nullable(),
+    }),
+    async handler(ctx, args): Promise<{ ok: true; generation: number; previousChannelId: number | null }> {
+      const db = ctx.db<typeof schema>();
+      await ensureSeed(ctx);
+      const [session] = await db
+        .select()
+        .from(schema.sessions)
+        .where(eq(schema.sessions.id, args.sessionId))
+        .limit(1);
+      if (!session) throw new Error("会话不存在");
+      if (session.directMemberId !== null) {
+        throw new Error("1v1 单聊走成员的 DM 频道，没有可重置的会话频道映射；成员反复失败时先等几分钟再发，或在群聊会话里叫他。");
+      }
+      const mapping = await loadSessionChannel(ctx, session.id);
+      const [genRow] = await db
+        .select()
+        .from(schema.appMeta)
+        .where(eq(schema.appMeta.key, `hub-session-channel-gen:${session.id}`))
+        .limit(1);
+      const generation = (Number.parseInt(genRow?.value ?? "0", 10) || 0) + 1;
+      await db
+        .insert(schema.appMeta)
+        .values({ key: `hub-session-channel-gen:${session.id}`, value: String(generation) })
+        .onConflictDoUpdate({ target: schema.appMeta.key, set: { value: String(generation) } });
+      await db
+        .delete(schema.appMeta)
+        .where(eq(schema.appMeta.key, `hub-session-channel:${session.id}`));
+      // 清该会话全部成员的增量水位：新频道首次派发带精简背景。
+      await db
+        .delete(schema.appMeta)
+        .where(like(schema.appMeta.key, `hub-watermark:%:${session.id}`))
+        .catch(() => undefined);
+      if (mapping) {
+        const [retired] = await db
+          .select()
+          .from(schema.appMeta)
+          .where(eq(schema.appMeta.key, "hub-retired-channels"))
+          .limit(1);
+        let list: number[] = [];
+        try {
+          const parsed = JSON.parse(retired?.value ?? "[]") as unknown;
+          if (Array.isArray(parsed)) list = parsed.filter((id): id is number => typeof id === "number");
+        } catch { list = []; }
+        if (!list.includes(mapping.channelId)) list.push(mapping.channelId);
+        const value = JSON.stringify(list.slice(-50));
+        await db
+          .insert(schema.appMeta)
+          .values({ key: "hub-retired-channels", value })
+          .onConflictDoUpdate({ target: schema.appMeta.key, set: { value } })
+          .catch(() => undefined);
+      }
+      await db.insert(schema.messages).values({
+        sessionId: session.id,
+        senderType: "system",
+        memberId: null,
+        senderName: "系统",
+        content: `已重置本会话的 Hub 频道映射（第 ${generation} 代）：下一次派发会在 Hub 开全新频道，成员带精简背景重新对齐；空间里的历史消息原样保留，旧频道的迟到回复仍会自动补进来。`,
+        targetMemberIds: "[]",
+        hostStatus: null,
+        replyToId: null,
+      });
+      ctx.invalidateQueries();
+      return { ok: true, generation, previousChannelId: mapping?.channelId ?? null };
     },
   }),
 

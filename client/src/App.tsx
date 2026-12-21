@@ -18,10 +18,11 @@
 // external APIs. No fake replies; API keys are typed once into the
 // console settings, stored encrypted server-side, never echoed here.
 //
-// Visual language: native Muse's clean near-white light system (white
-// cards, very light neutral-grey pills/hover, near-black text) — narrow session
-// sidebar, a centered reading column, model replies set as plain text,
-// the user's own messages in soft warm-grey bubbles, and one floating
+// Visual language: Codex/Muse clean white system (pure-white ground,
+// neutral-grey sidebar/cards/borders, near-black text) — narrow session
+// sidebar, a centered reading column, member replies in light-grey
+// bubbles, the user's own messages in Muse-style light-blue bubbles,
+// and one floating
 // rounded composer. Desktop keeps sessions + members in the left rail
 // and a resident right panel modelled on native Muse's chat side
 // panel (big avatar, connection status, pill tabs for 活动 / 审批 /
@@ -48,6 +49,10 @@ import { SafeAreaTopScrim, fileToBase64 } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import {
+  parseReplyOptions,
+  stripWidgetTokens,
+} from "@space/server/replyOptions";
 import { planFmp4Stream, ProgressiveSegmentFeeder, transmuxMp4ToFmp4 } from "./mp4";
 import {
 enforceLruBudget,
@@ -1128,6 +1133,16 @@ function PlusIcon({ size = 16 }: { size?: number }) {
   );
 }
 
+// 放大镜（Wang 截图同款：圆 + 斜柄，灰色细线，无边框）。
+function SearchIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20.5 20.5-4.6-4.6" />
+    </svg>
+  );
+}
+
 function MicIcon({ size = 16 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -2191,60 +2206,63 @@ function SidebarContent({
             </button>
           )}
         </div>
-        <div
-          className="mt-4 flex rounded-full border border-[var(--border)] bg-[var(--surface-alt)] p-1"
-          role="tablist"
-          aria-label="切换圆桌与指挥台"
-        >
+        {/* 搜索 / 新建收成放大镜 + 加号图标按钮（Wang 截图同款），
+            与圆桌/指挥台切换并成一行，省下的高度全给会话列表。
+            行为不变：放大镜开命令面板搜索，加号开新建会话弹窗。 */}
+        <div className="mt-3.5 flex items-center gap-1">
+          <div
+            className="flex min-w-0 flex-1 rounded-full border border-[var(--border)] bg-[var(--surface-alt)] p-1"
+            role="tablist"
+            aria-label="切换圆桌与指挥台"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === "chat"}
+              aria-label="圆桌会话"
+              onClick={() => onViewChange("chat")}
+              className={`flex-1 rounded-full py-1.5 text-sm font-medium whitespace-nowrap transition-colors ${
+                view === "chat"
+                  ? "bg-[var(--surface)] shadow-sm"
+                  : "text-[var(--dim)] hover:text-[var(--text)]"
+              }`}
+            >
+              圆桌
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === "console"}
+              aria-label="指挥台"
+              onClick={() => onViewChange("console")}
+              className={`relative flex-1 rounded-full py-1.5 text-sm font-medium whitespace-nowrap transition-colors ${
+                view === "console"
+                  ? "bg-[var(--surface)] shadow-sm"
+                  : "text-[var(--dim)] hover:text-[var(--text)]"
+              }`}
+            >
+              指挥台
+            </button>
+          </div>
           <button
             type="button"
-            role="tab"
-            aria-selected={view === "chat"}
-            aria-label="圆桌会话"
-            onClick={() => onViewChange("chat")}
-            className={`flex-1 rounded-full py-1.5 text-sm font-medium transition-colors ${
-              view === "chat"
-                ? "bg-[var(--surface)] shadow-sm"
-                : "text-[var(--dim)] hover:text-[var(--text)]"
-            }`}
+            aria-label="搜索会话、消息与成员（命令面板）"
+            title="搜索会话、消息、成员（⌘K）"
+            onClick={onOpenSearch}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
           >
-            圆桌
+            <SearchIcon size={18} />
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={view === "console"}
-            aria-label="指挥台"
-            onClick={() => onViewChange("console")}
-            className={`relative flex-1 rounded-full py-1.5 text-sm font-medium transition-colors ${
-              view === "console"
-                ? "bg-[var(--surface)] shadow-sm"
-                : "text-[var(--dim)] hover:text-[var(--text)]"
-            }`}
+            aria-label="新建会话"
+            title="新建会话"
+            onClick={onNew}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)]"
           >
-            指挥台
+            <PlusIcon size={19} />
           </button>
         </div>
-        <button
-          type="button"
-          aria-label="新建会话"
-          onClick={onNew}
-          className="mt-4 flex w-full items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-medium shadow-sm transition-colors hover:border-[var(--border-strong)]"
-        >
-          <PlusIcon size={15} />
-          新建会话
-        </button>
-        <button
-          type="button"
-          aria-label="搜索会话、消息与成员（命令面板）"
-          onClick={onOpenSearch}
-          className="mt-2.5 flex w-full items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-left text-sm text-[var(--faint)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--dim)]"
-        >
-          <span className="min-w-0 flex-1">搜索会话、消息、成员…</span>
-          <kbd className="shrink-0 rounded-md bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--dim)]">
-            ⌘K
-          </kbd>
-        </button>
       </div>
 
       <div ref={splitAreaRef} className="flex min-h-0 flex-1 flex-col">
@@ -3567,7 +3585,7 @@ function InlineTextBase({
           return (
             <code
               key={index}
-              className="rounded-md bg-[var(--surface-alt)] px-1.5 py-0.5 font-mono text-[0.87em] break-words"
+              className="inline-code rounded-md bg-[var(--surface-alt)] px-1.5 py-0.5 font-mono text-[0.87em] break-words"
             >
               {part.slice(1, -1)}
             </code>
@@ -3664,7 +3682,7 @@ function CodeBlockBase({ code, language }: { code: string; language: string }) {
     window.setTimeout(() => setCopied(false), 1600);
   };
   return (
-    <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface-alt)]">
+    <div className="code-block overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface-alt)]">
       <div className="flex items-center gap-2 px-4 pt-2.5">
         <span className="text-xs font-medium tracking-wide text-[var(--faint)]">
           {language || "代码"}
@@ -3797,7 +3815,7 @@ function MarkdownTextBase({ content }: { content: string }) {
           key={key++}
           tabIndex={0}
           aria-label="表格，可横向滚动查看"
-          className="overflow-x-auto overscroll-x-contain rounded-2xl border border-[var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-inset"
+          className="md-table overflow-x-auto overscroll-x-contain rounded-2xl border border-[var(--border)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-inset"
         >
           <table className="w-full border-collapse text-sm leading-relaxed">
             <thead>
@@ -10299,8 +10317,10 @@ export function App() {
     Record<number, Attachment[]>
   >({});
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState("");
   const pendingAttachmentsRef = useRef<Record<number, Attachment[]>>({});
   const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
   const [openAttachment, setOpenAttachment] = useState<Attachment | null>(null);
   const [quoteDrafts, setQuoteDrafts] = useState<QuoteDraft[]>([]);
   // 乐观发送：点发送立刻上屏（不等服务端组装/派发返回），输入框
@@ -12530,6 +12550,55 @@ export function App() {
     });
     refocusComposer();
   };
+  // 成员回复末尾「选项：」块渲染成虚线按钮（parseReplyOptions
+  // 与服务端同一解析）。点选 = 以 Wang 身份把选项文本发回同一
+  // 会话、只派发给该成员，走现有发送/排队路径（预算与派发
+  // 规则不变、不动输入框草稿）；等待生成时排队，与手动发送
+  // 一致。点后立即置灰防重复点，失败恢复可再点；这条之后
+  // 已有 Wang 的消息（点选或打字）时按钮整体置灰，已选的那
+  // 个标出。计划模式下点选是回答成员的问题、不是新任务，
+  // 直接发送不生成计划卡。
+  const [clickedOptionIds, setClickedOptionIds] = useState<number[]>([]);
+  const pickReplyOption = (message: Message, option: string) => {
+    if (
+      displayedSessionId === null ||
+      message.memberId === null ||
+      message.superseded ||
+      clickedOptionIds.includes(message.id)
+    ) {
+      return;
+    }
+    const sessionId = displayedSessionId;
+    const memberId = message.memberId;
+    setClickedOptionIds((prev) => [...prev, message.id]);
+    const rollback = () =>
+      setClickedOptionIds((prev) => prev.filter((id) => id !== message.id));
+    if (hostWaiting || send.isPending) {
+      enqueueSend.mutate(
+        { sessionId, content: option, targetMemberIds: [memberId] },
+        {
+          onSuccess: () =>
+            setSendNotice("已排队（服务端已保存）：等这轮回复齐了自动发出。"),
+          onError: (error) => {
+            rollback();
+            setSendError(
+              humanizeError(error, "选项没排上队，请再点一次或打字回复"),
+            );
+          },
+        },
+      );
+      return;
+    }
+    send.mutate(
+      {
+        content: option,
+        sessionId,
+        targetMemberIds: [memberId],
+        keepDraft: true,
+      },
+      { onError: rollback },
+    );
+  };
   // 信息提示几秒后自动收起，不长期占输入区上方。
   useEffect(() => {
     if (!sendNotice) return;
@@ -12580,6 +12649,11 @@ const createCheckpoint = useMutation({
   },
   onSuccess: () => { setSendNotice("检查点已创建，可在右栏时间线查看证据。"); void invalidate(); },
   onError: (error) => setSendError(humanizeError(error, "检查点没创建成功")),
+});
+const resetHubChannel = useMutation({
+  mutationFn: (sessionId: number) => api.resetHubSessionChannel({ sessionId }),
+  onSuccess: () => { setSendNotice("已重置本会话 Hub 频道映射：下次派发开新频道，空间历史不丢。"); void invalidate(); },
+  onError: (error) => setSendError(humanizeError(error, "重置没成功，请再试一次")),
 });
 const restoreCheckpoint = useMutation({
   mutationFn: (checkpointId: number) => api.restoreCheckpointSummary({ checkpointId }),
@@ -13384,13 +13458,15 @@ return true;
     const totalBytes =
       existing.reduce((sum, attachment) => sum + attachment.sizeBytes, 0) +
       files.reduce((sum, file) => sum + file.size, 0);
-    if (totalBytes > 20 * 1024 * 1024) {
-      setSendError("附件总大小上限 20MB");
+    if (totalBytes > 128 * 1024 * 1024) {
+      setSendError("附件总大小上限 128MB");
       return;
     }
-    const tooBig = files.find((file) => file.size > 8 * 1024 * 1024);
+    const tooBig = files.find((file) => file.size > 64 * 1024 * 1024);
     if (tooBig) {
-      setSendError(`单个文件上限 8MB，「${tooBig.name}」太大了`);
+      setSendError(
+        `单个文件上限 64MB，「${tooBig.name}」${(tooBig.size / 1024 / 1024).toFixed(1)}MB 太大了`,
+      );
       return;
     }
     setUploading(true);
@@ -13398,14 +13474,59 @@ return true;
     const uploaded: Attachment[] = [];
     try {
       for (const file of files) {
-        const { dataBase64, mimeType } = await fileToBase64(file);
-        const result = await api.uploadAttachment({
-          sessionId,
-          filename: file.name || "粘贴的图片.png",
-          mimeType: mimeType || file.type || "application/octet-stream",
-          dataBase64,
-        });
-        uploaded.push(result.attachment);
+        const filename = file.name || "粘贴的图片.png";
+        if (file.size <= 4 * 1024 * 1024) {
+          const { dataBase64, mimeType } = await fileToBase64(file);
+          const result = await api.uploadAttachment({
+            sessionId,
+            filename,
+            mimeType: mimeType || file.type || "application/octet-stream",
+            dataBase64,
+          });
+          uploaded.push(result.attachment);
+          continue;
+        }
+        // 大文件（>4MB，上限 64MB）分块上传：2MB 一块逐块传，
+        // 进度实时显示；单块失败自动重试一次，再失败如实报错。
+        const chunkBytes = 2 * 1024 * 1024;
+        const chunkCount = Math.ceil(file.size / chunkBytes);
+        const uploadId =
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+        let attachment: Attachment | null = null;
+        for (let index = 0; index < chunkCount; index += 1) {
+          setUploadProgress(
+            `上传中「${filename}」${Math.round((index / chunkCount) * 100)}%`,
+          );
+          const slice = file.slice(
+            index * chunkBytes,
+            Math.min(file.size, (index + 1) * chunkBytes),
+          );
+          const { dataBase64 } = await fileToBase64(
+            new File([slice], filename, { type: file.type }),
+          );
+          const payload = {
+            sessionId,
+            uploadId,
+            filename,
+            mimeType: file.type || "application/octet-stream",
+            totalBytes: file.size,
+            chunkIndex: index,
+            chunkCount,
+            dataBase64,
+          };
+          let result;
+          try {
+            result = await api.uploadAttachmentChunk(payload);
+          } catch {
+            result = await api.uploadAttachmentChunk(payload);
+          }
+          if (result.done) attachment = result.attachment;
+        }
+        setUploadProgress("");
+        if (!attachment) throw new Error(`「${filename}」上传没完成，请重试`);
+        uploaded.push(attachment);
       }
     } catch (error) {
       setSendError(
@@ -13424,8 +13545,157 @@ return true;
         }));
       }
       setUploading(false);
+      setUploadProgress("");
     }
   };
+
+  // 整窗拖放上传：拖到会话区任意位置（不只输入框）都能放下，
+  // 与加号走同一条 addFiles 路径。
+  // 2026-12-21 Wang 实测拖 docx 进来无投放层、松不开后加固：
+  // - 监听挂 window 捕获阶段，页面内任何元素的 stopPropagation
+  //   都挡不住（旧版是冒泡阶段）；
+  // - 文件判断放宽：types 大小写不敏感、items 里有 kind=file、
+  //   types 为空（部分 webview 拖拽中不报 types）都算文件拖拽；
+  //   纯文本拖拽（text/plain、text/html）不拦截，仍可拖进输入框；
+  // - dropEffect 按 effectAllowed 选：写死 "copy" 时若拖拽源只
+  //   允许 move/link，浏览器会拒绝 drop、光标呈禁止；
+  // - 投放层显隐不用 dragenter/leave 计数（子元素边界易失衡），
+  //   改 dragover 心跳：持续收到 dragover 就亮，800ms 没收到
+  //   （拖出窗口/按 Esc）自动熄；指挥台/无会话时也亮层并说明，
+  //   让「事件到了但不能放」和「事件根本没进来」可区分；
+  // - drop 时 files 为空如实报错并给替代路径，不静默吞掉。
+  const addFilesRef = useRef(addFiles);
+  addFilesRef.current = addFiles;
+  const canDropFilesRef = useRef(false);
+  canDropFilesRef.current = view === "chat" && displayedSessionId !== null;
+  useEffect(() => {
+    let hideTimer: number | undefined;
+    const hideOverlay = () => {
+      window.clearTimeout(hideTimer);
+      dragDepthRef.current = 0;
+      setDragOver(false);
+    };
+    const showOverlay = () => {
+      setDragOver(true);
+      window.clearTimeout(hideTimer);
+      // 心跳熄灭给足 3 秒：WKWebView 里拖拽静止时 dragover
+      // 可能不再重复触发，旧版 800ms 会在用户还按着文件时
+      // 就把投放层熄掉，看起来像「拖不进来」。拖出窗口靠
+      // dragleave relatedTarget=null 立即熄，不等心跳。
+      hideTimer = window.setTimeout(() => setDragOver(false), 3000);
+    };
+    const isFileDrag = (event: DragEvent): boolean => {
+      const dt = event.dataTransfer;
+      if (!dt) return false;
+      const types = Array.from(dt.types ?? []).map((type) =>
+        type.toLowerCase(),
+      );
+      if (types.includes("files")) return true;
+      try {
+        if (Array.from(dt.items ?? []).some((item) => item.kind === "file")) {
+          return true;
+        }
+      } catch {
+        // items 在个别 webview 里访问即抛，忽略后走 types 判断。
+      }
+      // types 为空：无法区分，按文件拖拽处理（drop 时再验 files），
+      // 免得浏览器默认把文件打开、把空间页面导航走。
+      return types.length === 0;
+    };
+    const pickDropEffect = (dt: DataTransfer): DataTransfer["dropEffect"] => {
+      if (!canDropFilesRef.current) return "none";
+      const allowed = dt.effectAllowed;
+      if (
+        allowed === "all" ||
+        allowed === "uninitialized" ||
+        allowed === "copy" ||
+        allowed === "copyLink" ||
+        allowed === "copyMove"
+      ) {
+        return "copy";
+      }
+      if (allowed === "move" || allowed === "linkMove") return "move";
+      if (allowed === "link") return "link";
+      return "copy";
+    };
+    const onDragEnter = (event: DragEvent) => {
+      if (!isFileDrag(event)) return;
+      event.preventDefault();
+      showOverlay();
+    };
+    const onDragOver = (event: DragEvent) => {
+      if (!isFileDrag(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = pickDropEffect(event.dataTransfer);
+      }
+      showOverlay();
+    };
+    const onDragLeave = (event: DragEvent) => {
+      // relatedTarget 为空 = 拖出了窗口；元素间移动靠心跳兜底。
+      if (event.relatedTarget === null) hideOverlay();
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!isFileDrag(event)) return;
+      event.preventDefault();
+      hideOverlay();
+      const dt = event.dataTransfer;
+      let files = Array.from(dt?.files ?? []);
+      if (files.length === 0 && dt) {
+        try {
+          files = Array.from(dt.items ?? [])
+            .filter((item) => item.kind === "file")
+            .map((item) => item.getAsFile())
+            .filter((file): file is File => file !== null);
+        } catch {
+          files = [];
+        }
+      }
+      if (!canDropFilesRef.current) {
+        setSendError("先切到会话页、打开一个会话，再把文件拖进来");
+        return;
+      }
+      if (files.length === 0) {
+        setSendError(
+          "拖放没拿到文件（宿主可能没把文件交给空间）：可改用复制文件后粘贴（⌘V），或点 + 选择文件",
+        );
+        return;
+      }
+      void addFilesRef.current(files);
+    };
+    const onDragEnd = () => hideOverlay();
+    // 整窗粘贴文件：访达里 ⌘C 复制文件、回空间任意处 ⌘V 即可，
+    // 不必先点进输入框（拖放被宿主拦截时的替代路径）。在其他
+    // 输入框里粘贴不抢；纯文本粘贴不拦截。
+    const onPaste = (event: ClipboardEvent) => {
+      const files = Array.from(event.clipboardData?.files ?? []);
+      if (files.length === 0 || !canDropFilesRef.current) return;
+      const target = event.target as HTMLElement | null;
+      const editable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target?.isContentEditable === true;
+      if (editable && target !== textareaRef.current) return;
+      event.preventDefault();
+      void addFilesRef.current(files);
+    };
+    const options: AddEventListenerOptions = { capture: true };
+    window.addEventListener("dragenter", onDragEnter, options);
+    window.addEventListener("dragover", onDragOver, options);
+    window.addEventListener("dragleave", onDragLeave, options);
+    window.addEventListener("drop", onDrop, options);
+    window.addEventListener("dragend", onDragEnd, options);
+    window.addEventListener("paste", onPaste, options);
+    return () => {
+      window.clearTimeout(hideTimer);
+      window.removeEventListener("dragenter", onDragEnter, options);
+      window.removeEventListener("dragover", onDragOver, options);
+      window.removeEventListener("dragleave", onDragLeave, options);
+      window.removeEventListener("drop", onDrop, options);
+      window.removeEventListener("dragend", onDragEnd, options);
+      window.removeEventListener("paste", onPaste, options);
+    };
+  }, []);
 
   const removeAttachment = (attachment: Attachment) => {
     if (displayedSessionId === null) return;
@@ -13563,6 +13833,21 @@ return true;
   return (
     <HubConnectedContext.Provider value={HUB_CONNECTED}>
     <div className="flex h-[100dvh] bg-[var(--bg)] text-[var(--text)]">
+      {dragOver && (
+        <div
+          role="status"
+          aria-label="松开上传文件到当前会话"
+          className="pointer-events-none fixed inset-0 z-[90] flex items-center justify-center bg-[var(--bg)]/70 p-6 backdrop-blur-[2px]"
+        >
+          <div className="flex h-full w-full items-center justify-center rounded-[28px] border-2 border-dashed border-[var(--accent)]">
+            <p className="rounded-full bg-[var(--surface)] px-5 py-2.5 text-[15px] font-medium text-[var(--text)] shadow-[var(--shadow-pop)]">
+              {view === "chat" && displayedSessionId !== null
+                ? "松开上传到当前会话"
+                : "先切到会话页、打开一个会话再松开"}
+            </p>
+          </div>
+        </div>
+      )}
       {/* 桌面端会话侧栏（可折叠：宽度平滑收起，聊天区随之变宽） */}
       <aside
         aria-hidden={leftCollapsed}
@@ -13714,6 +13999,7 @@ return true;
             <button
               type="button"
               aria-label="新建会话"
+              title="新建会话"
               onClick={openNewSession}
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--dim)] transition-colors hover:bg-[var(--surface-alt)] hover:text-[var(--text)] lg:hidden"
             >
@@ -13875,6 +14161,16 @@ return true;
                           run: () => {
                             if (activeSession) {
                               toggleArchiveSession(activeSession);
+                            }
+                          },
+                        },
+                        {
+                          group: "会话管理",
+                          label: "重置 Hub 频道映射",
+                          hint: "成员反复回复失败时用，下次派发开新频道，空间历史不丢",
+                          run: () => {
+                            if (displayedSessionId !== null) {
+                              resetHubChannel.mutate(displayedSessionId);
                             }
                           },
                         },
@@ -14630,11 +14926,81 @@ return true;
                               </div>
                             );
                           })}
-                          {message.content && (
-                            <div className="mt-1.5">
-                              <MarkdownText content={message.content} />
-                            </div>
-                          )}
+                          {message.content &&
+                            (() => {
+                              // 末尾「选项：」块不进正文，渲染成
+                              // Muse 式虚线框按钮；快速预筛避免
+                              // 每条消息都跑解析。
+                              const parsed = /(选项|请选择|选一个|可选操作)/.test(
+                                message.content,
+                              )
+                                ? parseReplyOptions(message.content)
+                                : null;
+                              const body =
+                                parsed?.body ??
+                                (message.content.includes("[[")
+                                  ? stripWidgetTokens(message.content)
+                                  : message.content);
+                              const laterUser = parsed
+                                ? messages.find(
+                                    (entry) =>
+                                      entry.id > message.id &&
+                                      entry.senderType === "user" &&
+                                      !entry.superseded,
+                                  )
+                                : undefined;
+                              const answered =
+                                Boolean(laterUser) ||
+                                clickedOptionIds.includes(message.id);
+                              const memberGone =
+                                !sender || !sender.enabled;
+                              return (
+                                <div className="member-bubble mt-2 min-w-0 rounded-[18px] bg-[var(--member-bubble)] px-4 py-3.5 sm:px-5 sm:py-4">
+                                  {body && <MarkdownText content={body} />}
+                                  {parsed && (
+                                    <div
+                                      className={`flex flex-col gap-2 ${body ? "mt-3" : ""}`}
+                                      role="group"
+                                      aria-label={`${senderDisplayName} 给出的选项，点选后以你的消息发回`}
+                                    >
+                                      {parsed.options.map((option) => {
+                                        const chosen =
+                                          laterUser?.content.trim() ===
+                                          option;
+                                        return (
+                                          <button
+                                            key={option}
+                                            type="button"
+                                            disabled={
+                                              answered ||
+                                              memberGone ||
+                                              message.superseded
+                                            }
+                                            aria-label={`选择：${option}（发给 ${senderDisplayName}）`}
+                                            onClick={() =>
+                                              pickReplyOption(message, option)
+                                            }
+                                            className={`w-full rounded-xl border px-4 py-3 text-left text-[15px] leading-snug transition-colors ${
+                                              chosen
+                                                ? "border-solid border-[var(--accent)] bg-[var(--surface)] font-medium"
+                                                : "border-dashed border-[var(--border-strong)] bg-[color-mix(in_srgb,var(--surface)_45%,transparent)] enabled:hover:border-[var(--faint)] enabled:hover:bg-[var(--surface)]"
+                                            } disabled:cursor-not-allowed ${answered && !chosen ? "opacity-55" : ""}`}
+                                          >
+                                            {chosen ? "✓ " : ""}
+                                            {option}
+                                          </button>
+                                        );
+                                      })}
+                                      {memberGone && !answered && (
+                                        <p className="text-xs text-[var(--faint)]">
+                                          这位成员已停用，选项点不了；可直接打字回复。
+                                        </p>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           {message.attachments.length > 0 && (
                             <div className="mt-2 flex flex-wrap gap-2">
                               {message.attachments.map((attachment) =>
@@ -15362,7 +15728,7 @@ return true;
                       className="msg-in flex items-start gap-3"
                     >
                       <Avatar member={row.member} size={30} motion="thinking" />
-                      <div>
+                      <div className="min-w-0 flex-1">
                         <p className="flex items-baseline gap-2 text-[13px]">
                           <span className="font-semibold">
                             {vendorName(row.member)}
@@ -15421,8 +15787,14 @@ return true;
                           />
                         )}
                         {row.partialContent && (
-                          <div className="mt-1.5 max-w-[640px] text-[15px] leading-relaxed">
-                            <MarkdownText content={row.partialContent} />
+                          <div className="member-bubble mt-2 min-w-0 rounded-[18px] bg-[var(--member-bubble)] px-4 py-3.5 text-[15px] leading-relaxed sm:px-5 sm:py-4">
+                            <MarkdownText
+                              content={
+                                row.partialContent.includes("[[")
+                                  ? stripWidgetTokens(row.partialContent)
+                                  : row.partialContent
+                              }
+                            />
                             <span
                               aria-hidden="true"
                               className="ml-0.5 inline-block h-4 w-[7px] translate-y-0.5 animate-pulse rounded-[2px] bg-[var(--accent)]"
@@ -15930,6 +16302,7 @@ return true;
                 ) : null
               ))}
               <button type="button" aria-label="返回原阅读位置" onClick={returnToReadingPosition} className="underline-offset-2 hover:underline">返回原位置</button>
+              <span className="hidden text-[var(--faint)] sm:inline">附件：点 + 选文件，或复制文件后 {typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘V" : "Ctrl+V"} 粘贴</span>
             </div>
             {sendError && (
               <p
@@ -16492,16 +16865,6 @@ return true;
             )}
 
             <div
-              onDragOver={(event) => {
-                event.preventDefault();
-                setDragOver(true);
-              }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={(event) => {
-                event.preventDefault();
-                setDragOver(false);
-                void addFiles(Array.from(event.dataTransfer.files));
-              }}
               className={`rounded-[24px] border bg-[var(--surface)] p-2.5 shadow-[var(--shadow-composer)] transition-colors focus-within:border-[var(--border-strong)] ${
                 dragOver
                   ? "border-[var(--accent)]"
@@ -16584,7 +16947,7 @@ return true;
                   ))}
                   {uploading && (
                     <span className="flex items-center rounded-2xl border border-dashed border-[var(--border-strong)] px-3.5 py-3 text-sm text-[var(--dim)]">
-                      上传中…
+                      {uploadProgress || "上传中…"}
                     </span>
                   )}
                 </div>
@@ -16616,13 +16979,6 @@ return true;
                   setMentionIndex(0);
                   setSlashClosed(false);
                   setSlashIndex(0);
-                }}
-                onPaste={(event) => {
-                  const files = Array.from(event.clipboardData.files);
-                  if (files.length > 0) {
-                    event.preventDefault();
-                    void addFiles(files);
-                  }
                 }}
                 onKeyDown={(event) => {
                   const slashOpen = slashCandidates.length > 0;
@@ -16735,7 +17091,7 @@ return true;
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.log,.js,.jsx,.ts,.tsx,.py,.java,.c,.h,.cpp,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sh,.sql,.html,.css,.scss"
+                  accept="image/png,image/jpeg,image/webp,image/gif,audio/*,video/*,.ogg,.mp3,.wav,.m4a,.aac,.flac,.mp4,.mov,.webm,.m4v,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.log,.js,.jsx,.ts,.tsx,.py,.java,.c,.h,.cpp,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sh,.sql,.html,.css,.scss"
                   aria-label="选择要上传的附件文件"
                   className="hidden"
                   onChange={(event) => {
@@ -16745,7 +17101,8 @@ return true;
                 />
                 <button
                   type="button"
-                  aria-label="添加附件：图片、PDF 或文本文件，单个上限 8MB"
+                  aria-label="添加附件：图片、音频、视频、PDF、办公文档或文本文件，单个上限 64MB"
+                  title="添加附件（也可把文件拖进窗口，或复制文件后 ⌘V 粘贴）"
                   disabled={uploading}
                   onClick={() => fileInputRef.current?.click()}
                   className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--border)] text-[var(--dim)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-alt)] hover:text-[var(--text)] disabled:cursor-default disabled:opacity-50 sm:h-10 sm:w-10"

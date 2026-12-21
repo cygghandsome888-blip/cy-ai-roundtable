@@ -20,21 +20,22 @@
 
 :root {
   color-scheme: light dark;
-  /* Native Muse light system: clean near-white ground, white cards,
-     very light neutral-grey pills / hover / selected states, near-
-     black text, mid-grey secondary text, one restrained clay accent.
-     Deliberately not yellow/beige. */
-  --bg: #fbfbfa;
-  --sidebar: #f6f6f5;
+  /* Codex/Muse 式干净白色：纯白底 + 纯中性灰阶（R=G=B，无暖黄调），
+     侧栏/卡片/输入框/边框全部中性化，只留一处克制的陶土强调色。 */
+  --bg: #ffffff;
+  --sidebar: #f9f9f9;
   --surface: #ffffff;
-  --surface-alt: #f2f2f1;
-  --user-bubble: #f2f2f1;
-  --hover: #ececea;
-  --text: #1f1f1e;
-  --dim: #5c5c58;
-  --faint: #666662;
-  --border: #e8e8e6;
-  --border-strong: #d8d8d5;
+  --surface-alt: #f4f4f4;
+  /* 成员回复气泡浅灰（白底上仍可辨）；用户气泡用 Muse 式浅蓝
+     （取样自 Wang 截图 #c8d9fa，黑字右对齐）。 */
+  --member-bubble: #f1f1f1;
+  --user-bubble: #c8d9fa;
+  --hover: #f0f0f0;
+  --text: #171717;
+  --dim: #5f5f5f;
+  --faint: #6b6b6b;
+  --border: #e7e7e7;
+  --border-strong: #d4d4d4;
   --accent: #ad5f40;
   --accent-deep: #985136;
   --on-accent: #ffffff;
@@ -55,17 +56,19 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1f1f1e;
-    --sidebar: #262625;
-    --surface: #2c2c2b;
-    --surface-alt: #343433;
-    --user-bubble: #353534;
-    --hover: #3a3a39;
-    --text: #f0f0ee;
-    --dim: #b2b2ad;
-    --faint: #9c9c97;
-    --border: #3a3a38;
-    --border-strong: #4a4a47;
+    /* 深色同步中性化：纯中性灰阶，用户气泡深蓝配浅字。 */
+    --bg: #191919;
+    --sidebar: #202020;
+    --surface: #242424;
+    --surface-alt: #2c2c2c;
+    --member-bubble: #262626;
+    --user-bubble: #2e4468;
+    --hover: #2e2e2e;
+    --text: #f2f2f2;
+    --dim: #b3b3b3;
+    --faint: #9a9a9a;
+    --border: #333333;
+    --border-strong: #454545;
     --accent: #d08a63;
     --accent-deep: #e0a07c;
     --on-accent: #241a13;
@@ -121,6 +124,18 @@
 .font-display {
   font-family: Georgia, "Songti SC", "STSong", "SimSun", serif;
   letter-spacing: 0.01em;
+}
+
+/* 成员回复气泡内的代码/表格：底色与气泡拉开一档，避免与浅灰
+   气泡糊成一片（行内代码、代码块、表头）。 */
+.member-bubble .inline-code {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+.member-bubble .code-block {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.member-bubble .md-table thead tr {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
 }
 
 /* Gentle entrance for messages and panels. */

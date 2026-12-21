@@ -642,6 +642,28 @@ export const attachments = sqliteTable("attachments", {
     index("attachments_plan_idx").on(table.planId, table.planStepId, table.id),
   ]);
 
+// 大附件分块上传的临时块（2026-12-21，单文件上限 64MB）：
+// >4MB 文件前端 2MB 一块逐块传，块先落这里（base64 文本），
+// 最后一块到达时拼装成正式附件后整组删除；上传中断的残留
+// 一天后顺手清。不走 blob 临时存储——新写 blob 经 blobRead
+// 索引解析回读不可靠（沙箱实证 index 不存在/滞后）。
+export const attachmentUploadChunks = sqliteTable("attachment_upload_chunks", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  sessionId: integer("session_id").notNull(),
+  uploadId: text("upload_id").notNull(),
+  chunkIndex: integer("chunk_index").notNull(),
+  dataBase64: text("data_base64").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+}, (table) => [
+    uniqueIndex("attachment_upload_chunks_unique").on(
+      table.sessionId,
+      table.uploadId,
+      table.chunkIndex,
+    ),
+  ]);
+
 // 全局「圆桌背景」（单行 id=1，类似 CLAUDE.md）：跨会话自动注入
 // 每一次组装（置顶背景之前），新会话不用手动搬背景。用户在上下
 // 文面板编辑；为空时不注入、不占 token。
