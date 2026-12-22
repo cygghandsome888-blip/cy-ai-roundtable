@@ -81,8 +81,13 @@ putPersistentMedia,
 import {
 clearSubmittedDraft,
 clearSubmittedQuotes,
+clearSubmittedSelection,
 createSubmitGuard,
+planFeedbackIsCurrent,
 } from "./planSubmit";
+import { mergeRecoveredQuotes, sameQueueRow, settleLocalQueue } from "./queueRecovery";
+import { canFlushDraft, settleDraftReply } from "./draftSync";
+import { closedPlanLabel, planStepStatusLabel } from "./planStatus";
 import musePlush from "./assets/muse-plush.webp";
 import musePlushBlink from "./assets/muse-plush-blink.webp";
 import partnersAvatar from "./assets/cy-ai-partners-avatar.webp";
@@ -4647,16 +4652,16 @@ function RightPanel({
                 {!collapsedGroups.includes("timeline") && timeline.slice(0, 20).map((item) => (
                   <PanelRow key={item.id} icon={<ListIcon size={19} />} badge={item.status === "processing" || item.status === "awaiting_approval"}
                     title={item.title}
-                    subtitle={`${item.status === "awaiting_approval" ? "等审批" : item.status === "processing" ? "进行中（上游已开始，仍可能计费）" : item.status === "pending" ? "等待中" : item.status === "failed" ? "失败" : item.status === "cancelled" ? "已取消（停止后续步骤）" : item.status === "superseded" ? "旧修订" : item.status === "replied" || item.status === "done" ? "已完成" : item.status}${item.subtitle ? ` · ${item.subtitle}` : ""}${item.reservedTokens > 0 ? ` · 预留约 ${Math.round(item.reservedTokens / 100) / 10}k` : ""}${item.actualTokens ? ` · 实际 ${item.actualTokens}` : ""}`}
+                    subtitle={`${item.status === "awaiting_approval" ? "等审批" : item.status === "processing" ? "进行中（上游已开始，仍可能计费）" : item.status === "pending" ? "等待中" : item.status === "failed" ? "失败" : item.status === "cancelled" ? "已取消（停止后续步骤）" : item.status === "superseded" ? "旧修订" : item.status === "replied" ? "已回复" : item.status === "done" ? (item.kind === "plan" ? closedPlanLabel : "已完成") : item.status}${item.subtitle ? ` · ${item.subtitle}` : ""}${item.reservedTokens > 0 ? ` · 预留约 ${Math.round(item.reservedTokens / 100) / 10}k` : ""}${item.actualTokens ? ` · 实际 ${item.actualTokens}` : ""}`}
                     time={formatTime(item.updatedAt)} ariaLabel={`${item.title}，${item.status}`}
                     onClick={() => { if (item.messageId !== null && onJumpMessage) onJumpMessage(item.messageId, item.sessionId); else onOpenSession(item.sessionId); }} />
                 ))}
                 {plans.slice(0, 3).map((plan) => (
                   <div key={plan.id} className="mt-3 rounded-[var(--radius)] bg-[var(--surface-alt)] px-3 py-2.5">
                     <p className="text-[14px] font-semibold">计划：{plan.title}</p>
-                    <p className="text-[13px] text-[var(--dim)]">{plan.status === "awaiting_confirmation" ? "待确认（未派发、未计费）" : plan.status === "running" ? "执行中" : plan.status === "paused" ? "已暂停（停止后续步骤）" : plan.status === "done" ? "已完成" : plan.status === "cancelled" ? "已取消" : plan.status} · 预估约 {Math.round(plan.steps.reduce((sum, st) => sum + st.estimatedTokens, 0) / 100) / 10}k{plan.budgetTokens !== null ? ` · 预算 ${Math.round(plan.budgetTokens / 1000)}k` : ""}</p>
+                    <p className="text-[13px] text-[var(--dim)]">{plan.status === "awaiting_confirmation" ? "待确认（未派发、未计费）" : plan.status === "running" ? "执行中" : plan.status === "paused" ? "已暂停（停止后续步骤）" : plan.status === "done" ? closedPlanLabel : plan.status === "cancelled" ? "已取消" : plan.status} · 预估约 {Math.round(plan.steps.reduce((sum, st) => sum + st.estimatedTokens, 0) / 100) / 10}k{plan.budgetTokens !== null ? ` · 预算 ${Math.round(plan.budgetTokens / 1000)}k` : ""}</p>
                     {plan.steps.map((step) => (
-                      <p key={step.id} className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{step.stepIndex}. {step.title} · {step.memberNames.join("、")} · {step.toolsEnabled ? "工具开" : "工具关"} · {step.status}{step.error ? ` · ${step.error}` : ""}<br /><span className="text-[var(--faint)]">{step.instruction.slice(0, 120)} · 预计产物：{step.expectedOutput}</span></p>
+                      <p key={step.id} className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{step.stepIndex}. {step.title} · {step.memberNames.join("、")} · {step.toolsEnabled ? "工具开" : "工具关"} · {planStepStatusLabel(step.status, step.replyMessageIds.length, step.failedMemberIds.length)}{step.error ? ` · ${step.error}` : ""}<br /><span className="text-[var(--faint)]">{step.instruction.slice(0, 120)} · 预计产物：{step.expectedOutput}</span></p>
                     ))}
                   </div>
                 ))}
@@ -10760,6 +10765,7 @@ export function App() {
     chainMode: ChainMode; skillId: number | null; skillAuto: boolean;
     status: "sending" | "failed"; error: string;
   }[]>([]);
+  const retryingLocalQueueRef = useRef(new Set<string>());
   const [draftConflicts, setDraftConflicts] = useState<Record<number, {
     sessionId: number; serverText: string; serverTargetIds: number[]; serverRevision: number;
   }>>({});
@@ -11527,6 +11533,7 @@ export function App() {
       quotes?: QuoteDraft[];
       clientRequestKey?: string;
       targetMemberIds?: number[];
+      tracksLocalRow?: boolean;
     }) =>
       api.enqueueSend({
         clientRequestKey: args.clientRequestKey ?? (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}`),
@@ -11542,7 +11549,30 @@ export function App() {
           excerpt: quote.excerpt,
         })),
       }),
-    onSuccess: () => void invalidate(),
+    onSuccess: (_result, args) => {
+      const key = args.clientRequestKey;
+      if (args.tracksLocalRow && key) {
+        setLocalQueueRows((prev) => settleLocalQueue(prev, { sessionId: args.sessionId, key }));
+        if (displayedSessionIdRef.current === args.sessionId) {
+          setSendNotice("已排队（服务端已保存）：等这轮回复齐了自动发出，关页面也不丢。");
+        }
+      }
+      void invalidate();
+    },
+    onError: (error, args) => {
+      const key = args.clientRequestKey;
+      if (args.tracksLocalRow && key) {
+        setLocalQueueRows((prev) => settleLocalQueue(prev, { sessionId: args.sessionId, key }, humanizeError(error, "排队没存上")));
+        if (displayedSessionIdRef.current === args.sessionId) {
+          setSendError("排队没存上，原文和引用保留在失败行，可重试或复制回输入框。");
+        }
+      }
+    },
+    onSettled: (_result, _error, args) => {
+      if (args.tracksLocalRow && args.clientRequestKey) {
+        retryingLocalQueueRef.current.delete(args.sessionId + ":" + args.clientRequestKey);
+      }
+    },
   });
   const cancelQueuedSend = useMutation({
     mutationFn: (id: number) => api.cancelQueuedSend({ id }),
@@ -12883,6 +12913,9 @@ export function App() {
       const quotesSnapshot = submittedQuotes;
       const attachmentsSnapshot = currentAttachments;
       const planSessionId = displayedSessionId;
+      const skillSnapshot = explicitSkill && pendingSkill?.sessionId === planSessionId
+        ? pendingSkill
+        : null;
       createPlan.mutate(
         {
           sessionId: planSessionId,
@@ -12896,7 +12929,10 @@ export function App() {
         },
         {
           onSuccess: () => {
-            suppressMentionSync(planSessionId, "");
+            if (planFeedbackIsCurrent(planSessionId, displayedSessionIdRef.current)) {
+              suppressMentionSync(planSessionId, "");
+              refocusComposer(planSessionId);
+            }
             setDrafts((prev) => clearSubmittedDraft(prev, planSessionId, draftSnapshot));
             setQuoteDrafts((prev) => clearSubmittedQuotes(prev, planSessionId, quotesSnapshot, quoteKeyOf));
             setPendingAttachments((prev) => ({
@@ -12905,16 +12941,10 @@ export function App() {
                 (a) => !attachmentsSnapshot.some((snap) => snap.id === a.id),
               ),
             }));
-            setPendingSkill(null);
-            setSendError("");
-            refocusComposer();
+            setPendingSkill((prev) => clearSubmittedSelection(prev, skillSnapshot));
           },
-          onError: () => {
-            setDrafts((prev) => ({
-              ...prev,
-              [planSessionId]: (prev[planSessionId] ?? "") ? (prev[planSessionId] ?? "") : draftSnapshot,
-            }));
-          },
+          // The failed request never cleared the draft; don't restore an older
+          // draft over an intentional edit or explicit clear.
           onSettled: () => {
             planSubmitGuardRef.current.release();
           },
@@ -12952,20 +12982,10 @@ export function App() {
       );
       setSendError("");
       setSendNotice("正在排队，等服务端回执…");
-      enqueueSend.mutate(
-        { sessionId, content, chainMode: submitChainMode, skillId: row.skillId, skillAuto: row.skillAuto, quotes: submittedQuotes, clientRequestKey: key, targetMemberIds: row.targetMemberIds },
-        {
-          onSuccess: () => {
-            setLocalQueueRows((prev) => prev.filter((entry) => entry.key !== key));
-            if (displayedSessionIdRef.current === sessionId) setSendNotice("已排队（服务端已保存）：等这轮回复齐了自动发出，关页面也不丢。");
-          },
-          onError: (error) => {
-            setLocalQueueRows((prev) => prev.map((entry) => entry.key === key ? { ...entry, status: "failed" as const, error: humanizeError(error, "排队没存上") } : entry));
-            if (displayedSessionIdRef.current === sessionId) setSendError("排队没存上，原文保留在输入框上方的失败行，可重试或复制回输入框；你新写的内容不受影响。");
-          },
-        },
-      );
-      refocusComposer();
+      enqueueSend.mutate({
+        sessionId, content, chainMode: submitChainMode, skillId: row.skillId, skillAuto: row.skillAuto,
+        quotes: submittedQuotes, clientRequestKey: key, targetMemberIds: row.targetMemberIds, tracksLocalRow: true,
+      });
       return;
     }
     if (send.isPending && currentAttachments.length > 0) {
@@ -13001,10 +13021,15 @@ export function App() {
   };
   // 发送后焦点回输入框（桌面端）：点发送按钮不丢焦点，可连发。
   // 触屏不抢焦点，避免键盘无故弹起。
-  const refocusComposer = () => {
+  const refocusComposer = (expectedSessionId?: number) => {
     if (window.matchMedia("(pointer: fine)").matches) {
       window.setTimeout(
-        () => textareaRef.current?.focus({ preventScroll: true }),
+        () => {
+          if (expectedSessionId === undefined ||
+              planFeedbackIsCurrent(expectedSessionId, displayedSessionIdRef.current)) {
+            textareaRef.current?.focus({ preventScroll: true });
+          }
+        },
         0,
       );
     }
@@ -13119,8 +13144,18 @@ setSendError(humanizeError(error, "设置没保存，请再试一次")),
 });
 const createPlan = useMutation({
   mutationFn: (args: { sessionId: number; content: string; targetMemberIds: number[]; attachmentIds?: number[]; quotes?: { messageId: number; senderName: string; excerpt: string }[]; chainMode?: ChainMode; skillId?: number | null; skillAuto?: boolean }) => api.createPlan(args),
-  onSuccess: () => { setSendNotice("计划已生成，确认前不派发、不计费。看右栏/输入框上方计划卡确认或取消。"); void invalidate(); },
-  onError: (error) => setSendError(humanizeError(error, "计划没生成，请再试一次")),
+  onSuccess: (_result, args) => {
+    if (planFeedbackIsCurrent(args.sessionId, displayedSessionIdRef.current)) {
+      setSendError("");
+      setSendNotice("计划已生成，确认前不派发、不计费。看右栏/输入框上方计划卡确认或取消。");
+    }
+    void invalidate();
+  },
+  onError: (error, args) => {
+    if (planFeedbackIsCurrent(args.sessionId, displayedSessionIdRef.current)) {
+      setSendError(humanizeError(error, "计划没生成，请再试一次"));
+    }
+  },
 });
 const controlPlan = useMutation({
   mutationFn: (args: { planId: number; action: "confirm" | "pause" | "resume" | "cancel" | "retryStep" | "addBudget" | "checkUnknown"; stepId?: number | null; stepAttempt?: number | null; rerunAll?: boolean; expectedConfigVersion?: number | null; confirmNotSent?: boolean }) => api.controlPlan(args),
@@ -13389,31 +13424,36 @@ setSelectedIds([activeSession.directMemberId]);
 const pendingDraftSavesRef = useRef(new Map<number, { sessionId: number; draftText: string; targetMemberIds: number[] }>());
 const draftRevisionsRef = useRef(new Map<number, number>());
 const draftSaveInFlightRef = useRef(new Set<number>());
+const draftConflictBlockedRef = useRef(new Set<number>());
 const draftRetryTimersRef = useRef(new Map<number, number>());
 const [draftSaveStatus, setDraftSaveStatus] = useState<Record<number, string>>({});
+const cancelDraftRetry = (sessionId: number) => {
+  const timer = draftRetryTimersRef.current.get(sessionId);
+  if (timer !== undefined) window.clearTimeout(timer);
+  draftRetryTimersRef.current.delete(sessionId);
+};
 const flushDraftSave = (sessionId?: number) => {
   const entries = sessionId !== undefined
     ? [pendingDraftSavesRef.current.get(sessionId)].filter(Boolean)
     : [...pendingDraftSavesRef.current.values()];
   for (const pending of entries) {
-    if (!pending || draftSaveInFlightRef.current.has(pending.sessionId)) continue;
+    if (!pending || !canFlushDraft(pending, draftSaveInFlightRef.current, draftConflictBlockedRef.current)) continue;
+    cancelDraftRetry(pending.sessionId);
     pendingDraftSavesRef.current.delete(pending.sessionId);
     draftSaveInFlightRef.current.add(pending.sessionId);
     setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "正在保存草稿…" }));
     const baseRevision = draftRevisionsRef.current.get(pending.sessionId) ?? 0;
     void api.saveDraft({ ...pending, draftRevision: baseRevision }).then((result) => {
       draftSaveInFlightRef.current.delete(pending.sessionId);
-      if (result.accepted) {
-        // 只认服务端确认版本，旧回包不降低本地版本（审查 11）。
-        draftRevisionsRef.current.set(pending.sessionId, Math.max(draftRevisionsRef.current.get(pending.sessionId) ?? 0, result.draftRevision));
-        setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿已保存" }));
+      const outcome = settleDraftReply(pending, result, draftRevisionsRef.current.get(pending.sessionId) ?? 0);
+      if (outcome.kind === "synced") {
+        draftRevisionsRef.current.set(pending.sessionId, outcome.revision);
         if (pendingDraftSavesRef.current.has(pending.sessionId)) flushDraftSave(pending.sessionId);
-      } else if (pending.draftText === result.serverDraftText
-        && JSON.stringify([...pending.targetMemberIds].sort((a, b) => a - b)) === JSON.stringify([...result.serverTargetIds].sort((a, b) => a - b))) {
-        draftRevisionsRef.current.set(pending.sessionId, result.draftRevision);
-        setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿已保存" }));
+        else setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿已保存" }));
       } else {
-        // 冲突：保留本地副本供选择，不显示已保存、不覆盖。
+        // Block timers, reconnects and blur flushes until the choice is explicit.
+        draftConflictBlockedRef.current.add(pending.sessionId);
+        cancelDraftRetry(pending.sessionId);
         setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿与另一端冲突，本地副本已保留" }));
         setDraftConflicts((prev) => ({ ...prev, [pending.sessionId]: { sessionId: pending.sessionId, serverText: result.serverDraftText, serverTargetIds: result.serverTargetIds, serverRevision: result.draftRevision } }));
         if (!pendingDraftSavesRef.current.has(pending.sessionId)) pendingDraftSavesRef.current.set(pending.sessionId, pending);
@@ -13423,9 +13463,11 @@ const flushDraftSave = (sessionId?: number) => {
       console.error("[roundtable] 草稿保存失败", error);
       if (!pendingDraftSavesRef.current.has(pending.sessionId)) pendingDraftSavesRef.current.set(pending.sessionId, pending);
       setDraftSaveStatus((prev) => ({ ...prev, [pending.sessionId]: "草稿保存失败，原文保留在输入框，稍后自动重试" }));
-      const existingTimer = draftRetryTimersRef.current.get(pending.sessionId);
-      if (existingTimer) window.clearTimeout(existingTimer);
-      draftRetryTimersRef.current.set(pending.sessionId, window.setTimeout(() => flushDraftSave(pending.sessionId), 5000));
+      cancelDraftRetry(pending.sessionId);
+      draftRetryTimersRef.current.set(pending.sessionId, window.setTimeout(() => {
+        draftRetryTimersRef.current.delete(pending.sessionId);
+        flushDraftSave(pending.sessionId);
+      }, 5000));
     });
   }
 };
@@ -16556,20 +16598,29 @@ return true;
                       <>
                         <button type="button" aria-label={`重试排队：${row.content}`} className="shrink-0 underline-offset-2 hover:underline"
                           onClick={() => {
-                            setLocalQueueRows((prev) => prev.map((entry) => entry.key === row.key ? { ...entry, status: "sending" as const, error: "" } : entry));
-                            enqueueSend.mutate(
-                              { sessionId: row.sessionId, content: row.content, chainMode: row.chainMode, skillId: row.skillId, skillAuto: row.skillAuto, quotes: row.quotes, clientRequestKey: row.key, targetMemberIds: row.targetMemberIds },
-                              {
-                                onSuccess: () => setLocalQueueRows((prev) => prev.filter((entry) => entry.key !== row.key)),
-                                onError: (error) => setLocalQueueRows((prev) => prev.map((entry) => entry.key === row.key ? { ...entry, status: "failed" as const, error: humanizeError(error, "排队没存上") } : entry)),
-                              },
-                            );
+                            const token = row.sessionId + ":" + row.key;
+                            if (retryingLocalQueueRef.current.has(token)) return;
+                            retryingLocalQueueRef.current.add(token);
+                            setLocalQueueRows((prev) => prev.map((entry) => sameQueueRow(entry, row) ? { ...entry, status: "sending" as const, error: "" } : entry));
+                            enqueueSend.mutate({
+                              sessionId: row.sessionId, content: row.content, chainMode: row.chainMode,
+                              skillId: row.skillId, skillAuto: row.skillAuto, quotes: row.quotes,
+                              clientRequestKey: row.key, targetMemberIds: row.targetMemberIds, tracksLocalRow: true,
+                            });
                           }}>重试</button>
                         <button type="button" aria-label={`复制排队失败内容回输入框：${row.content}`} className="shrink-0 underline-offset-2 hover:underline"
                           onClick={() => {
+                            if (retryingLocalQueueRef.current.has(row.sessionId + ":" + row.key)) return;
+                            const recovered = mergeRecoveredQuotes(quoteDrafts, row.quotes, row.sessionId, MAX_QUOTES, quoteKeyOf);
+                            if (!recovered) {
+                              setSendError("引用未能全部放回输入框，失败行已保留。请先删掉几条当前引用再试。");
+                              return;
+                            }
                             setDrafts((prev) => ({ ...prev, [row.sessionId]: (prev[row.sessionId] ?? "").trim() ? `${row.content}\n${prev[row.sessionId]}` : row.content }));
-                            setQuoteDrafts((prev) => [...prev, ...row.quotes.filter((q) => !prev.some((entry) => quoteKeyOf(entry) === quoteKeyOf(q)))].slice(0, MAX_QUOTES));
-                            setLocalQueueRows((prev) => prev.filter((entry) => entry.key !== row.key));
+                            setQuoteDrafts(recovered);
+                            setLocalQueueRows((prev) => prev.filter((entry) => !sameQueueRow(entry, row)));
+                            setSendError("");
+                            setSendNotice("已把原文和引用复制回输入框，未发送。再次发送前请确认收件成员。");
                           }}>复制回输入框</button>
                       </>
                     )}
@@ -16594,6 +16645,7 @@ return true;
                     const sessionId = draftConflict.sessionId;
                     draftRevisionsRef.current.set(sessionId, draftConflict.serverRevision);
                     clearConflict(sessionId);
+                    draftConflictBlockedRef.current.delete(sessionId);
                     pendingDraftSavesRef.current.set(sessionId, { sessionId, draftText: drafts[sessionId] ?? "", targetMemberIds: selectedIds });
                     flushDraftSave(sessionId);
                   }}>保留我的</button>
@@ -16601,6 +16653,10 @@ return true;
                   onClick={() => {
                     const sessionId = draftConflict.sessionId;
                     draftRevisionsRef.current.set(sessionId, draftConflict.serverRevision);
+                    // Never let a stale pending save run with the new server revision.
+                    pendingDraftSavesRef.current.delete(sessionId);
+                    cancelDraftRetry(sessionId);
+                    draftConflictBlockedRef.current.delete(sessionId);
                     suppressMentionSync(sessionId, draftConflict.serverText);
                     setDrafts((prev) => ({ ...prev, [sessionId]: draftConflict.serverText }));
                     setSelectedIds(draftConflict.serverTargetIds);
@@ -16670,7 +16726,7 @@ return true;
                             ? `重新确认（已执行部分保留不重跑 · 配置 v${plan.configVersion}）`
                             : `首次待确认（未派发、未计费 · 配置 v${plan.configVersion}）`)
                           : plan.status === "running" ? "执行中（上游已开始，仍可能计费）"
-                          : plan.status === "done" ? "已完成（自动检查点没建上，可补建）"
+                          : plan.status === "done" ? `${closedPlanLabel}（自动检查点可补建）`
                           : pauseLabel(plan.pauseReason)}
                         {" · "}历史已用约 {Math.round(plan.actualTokens / 100) / 10}k{plan.actualEstimated ? "（含估算）" : ""} · 本次预计约 {Math.round(plan.steps.filter((st) => !["done", "skipped"].includes(st.status)).reduce((sum, st) => sum + st.estimatedTokens, 0) / 100) / 10}k token
                         {plan.budgetTokens !== null ? ` · 计划预算 ${Math.round(plan.budgetTokens / 1000)}k（已用约 ${Math.round(plan.actualTokens / 1000)}k、剩约 ${Math.max(0, Math.round((plan.budgetTokens - plan.actualTokens) / 1000))}k）` : " · 计划未设上限"}
@@ -16686,7 +16742,7 @@ return true;
                           {" · "}{step.toolsEnabled ? "工具开" : "工具关"}
                           {step.skillId !== null ? ` · 技能 ${(state.data?.skills ?? []).find((sk) => sk.id === step.skillId)?.name ?? `#${step.skillId}`}` : ""}
                           {step.contextScope ? ` · ${step.contextScope === "full" ? "完整会话" : step.contextScope === "member" ? "仅相关" : "仅问题"}` : ""}
-                          {" · "}{step.status === "done" ? `已完成（${step.replyMessageIds.length} 条产出）` : step.status === "failed" ? `失败（待补 ${step.failedMemberIds.length} 位成员）` : step.status}
+                          {" · "}{planStepStatusLabel(step.status, step.replyMessageIds.length, step.failedMemberIds.length)}
                           {step.outputMode === "rerun" ? " · 已选按新指令重跑全部成员（旧产出不移交）" : step.outputMode === "reuse" ? " · 已选保留旧成果，只补未完成成员" : ""}
                           {" · "}预计产物：{step.expectedOutput}
                           {step.error ? ` · ${step.error}` : ""}
@@ -16728,7 +16784,7 @@ return true;
                         )}
                         {plan.checkpointError && (
                           <button type="button" aria-label="补建计划检查点" disabled={createCheckpoint.isPending}
-                            onClick={() => { void api.createCheckpoint({ sessionId: plan.sessionId, title: `计划完成：${plan.title}`, note: "补建自动检查点；已发出的外部操作与费用不会回滚。", planId: plan.id }).then(() => { setSendNotice("检查点已补建。"); void invalidate(); }).catch((error: unknown) => setSendError(humanizeError(error, "检查点补建没成功"))); }}
+                            onClick={() => { void api.createCheckpoint({ sessionId: plan.sessionId, title: `计划收尾：${plan.title}`, note: "补建自动检查点；回复已归档，系统未自动验收产出。已发出的外部操作与费用不会回滚。", planId: plan.id }).then(() => { setSendNotice("检查点已补建。"); void invalidate(); }).catch((error: unknown) => setSendError(humanizeError(error, "检查点补建没成功"))); }}
                             className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px] disabled:opacity-50">补建检查点（{plan.checkpointError.slice(0, 40)}）</button>
                         )}
                         {plan.status !== "running" && plan.status !== "done" && <button type="button" aria-label="编辑计划步骤" onClick={() => setPlanEditorId(plan.id)} className="rounded-full border border-[var(--border)] px-3 py-1.5 text-[13px]">编辑计划</button>}

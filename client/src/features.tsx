@@ -1748,7 +1748,7 @@ export function PlanEditor({
     <Sheet label="编辑计划" onClose={onClose}>
       <h2 className="font-display text-xl font-semibold">编辑计划</h2>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-        保存后回到待确认（配置 v{baseVersion} → v{baseVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份。已完成与正在执行的步骤锁定保留、不会重复执行；部分成功步骤按最新成员名单重算待执行：换人只派新人，移除失败成员且成果齐全直接结算；改指令/模型/材料且已有成功产出时，要先选保留旧成果只补未完成、或按新指令重跑全部成员。
+        保存后回到待确认（配置 v{baseVersion} → v{baseVersion + 1}），确认的成员、模型、工具、技能、上下文范围与材料就是执行时用的那一份。已结算、已跳过与正在执行的步骤锁定保留、不会重复执行；部分成功步骤按最新成员名单重算待执行：换人只派新人，移除失败成员且成果齐全直接结算；改指令/模型/材料且已有成功产出时，要先选保留旧成果只补未完成、或按新指令重跑全部成员。
       </p>
       {remoteChanged && (
         <div role="alert" className="mt-3 rounded-2xl bg-[var(--warn-bg)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[var(--warn)]">
@@ -1782,7 +1782,7 @@ export function PlanEditor({
         {steps.map((step, index) => (
           <div key={index} className="rounded-2xl border border-[var(--border)] px-3.5 py-3">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.status === "running" ? "（正在执行，锁定）" : step.done ? "（已完成，保留）" : step.partial ? "（已有成功产出：按最新名单只补未成功成员；改输入需选旧成果处置）" : ""}</span>
+              <span className="text-[13px] font-semibold">第 {index + 1} 步{step.status === "running" ? "（正在执行，锁定）" : step.done ? (step.status === "skipped" ? "（已跳过，保留）" : "（已结算，保留；产出未自动验收）") : step.partial ? "（已有成功产出：按最新名单只补未成功成员；改输入需选旧成果处置）" : ""}</span>
               <span className="flex-1" />
               {!step.locked && (
                 <>

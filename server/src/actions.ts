@@ -20193,8 +20193,8 @@ async function advancePlans(ctx: Ctx): Promise<number> {
         const session = await loadSession(ctx, plan.sessionId).catch(() => null);
         const hasSummary = Boolean(session && session.contextSummary.trim() && session.summaryUpToMessageId !== null);
         await db.insert(schema.checkpoints).values({
-          sessionId: plan.sessionId, title: `计划完成：${plan.title}`,
-          note: hasSummary ? "计划全部步骤完成自动检查点（含摘要快照，可回滚摘要）。已发出的外部操作与费用不会因回滚而撤销。" : "计划全部步骤完成成果书签（当时无有效摘要，不能回滚摘要；可从成果位置分支）。已发出的外部操作与费用不会撤销。",
+          sessionId: plan.sessionId, title: `计划收尾：${plan.title}`,
+          note: hasSummary ? "计划收尾检查点（含摘要快照，可回滚摘要）。系统未自动验收产出。已发出的外部操作与费用不会因回滚而撤销。" : "计划收尾书签（当时无有效摘要，不能回滚摘要；可从回复位置分支）。系统未自动验收产出。已发出的外部操作与费用不会撤销。",
           messageId: evidence[evidence.length - 1] ?? null, planId: plan.id,
           evidenceMessageIds: JSON.stringify(evidence), kind: hasSummary ? "summary" : "bookmark",
           summaryVersion: hasSummary ? await latestSummaryVersion(ctx, plan.sessionId) : null,

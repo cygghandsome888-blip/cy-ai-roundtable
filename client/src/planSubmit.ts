@@ -60,3 +60,13 @@ export function clearSubmittedQuotes<Q extends { sessionId: number }>(
     (quote) => quote.sessionId !== sessionId || !submittedKeys.has(keyOf(quote)),
   );
 }
+
+// React stores a new selection object for each user choice. Equality by ID
+// would clear an intentional re-selection of the same skill during a request.
+export function clearSubmittedSelection<T extends object>(current: T | null, submitted: T | null): T | null {
+  return current === submitted ? null : current;
+}
+
+export function planFeedbackIsCurrent(sessionId: number, displayedSessionId: number | null): boolean {
+  return sessionId === displayedSessionId;
+}
